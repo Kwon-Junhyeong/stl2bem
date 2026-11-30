@@ -4,7 +4,6 @@ For each object it stores in data/<name>.npz:
   field     total pressure on a plane through the object (NaN inside the body), one frequency and direction
   surface   element values of the surface pressure, same frequency and direction
   spec_f, spec_p   (hollow objects) pressure at a point in the air inside, over frequency
-Pictures are made by export.py (rasters, animations) and the TeX files in docs/figures.
 
     python examples/gallery/run.py [--backend cupy] [--only star,boat] [--n 241]
 """

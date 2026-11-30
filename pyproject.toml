@@ -27,10 +27,9 @@ dependencies = ["numpy>=1.22", "scipy>=1.8", "h5py>=3.0", "tqdm"]
 [project.optional-dependencies]
 gpu = ["cupy-cuda12x"]                      # CUDA 12; for other CUDA versions install the matching CuPy
 prep = ["scikit-image>=0.19"]
-plot = ["matplotlib", "pillow"]
 sofa = ["sofar>=1.1"]
 crosscheck = ["bempp-cl>=0.4"]
-dev = ["pytest", "scikit-image>=0.19", "matplotlib", "pillow", "sofar>=1.1", "build", "twine"]
+dev = ["pytest", "scikit-image>=0.19", "sofar>=1.1", "build", "twine"]
 
 [project.urls]
 Repository = "https://github.com/Kwon-Junhyeong/stl2bem"

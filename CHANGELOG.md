@@ -6,8 +6,11 @@
   complex matrix returns a complex solution for real right-hand sides.
 - `double_layer` refuses targets that are not (T, 3) points and an `out` array of the wrong backend before
   the CUDA kernel reads them.
-- The gallery resonance figure is drawn from the same run as examples/gallery/results.json.
-- docs/figures/build.sh exits with an error when a figure fails to build.
+- The figure-making files are removed (docs/figures with its TeX sources, data and build script, the examples'
+  export.py and gallery/water_slice.py); the images in docs/img stay. The numbers of the sphere validation come
+  from examples/validation_sphere/summarize.py.
+- `stl2bem.viz` keeps the pressure on points and elements; the plotting helpers `animate_field` and
+  `section_segments` and the `plot` extra (matplotlib, pillow) are removed, as are images no document uses.
 
 ## 0.2.1
 

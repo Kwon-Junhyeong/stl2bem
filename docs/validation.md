@@ -1,7 +1,6 @@
 # Validation and results
 
-All numbers and figures on this page are produced by the scripts in [examples](../examples); the figures are drawn
-with pgfplots from their data (`bash docs/figures/build.sh`).
+All numbers on this page are produced by the scripts in [examples](../examples).
 
 ## Gallery
 

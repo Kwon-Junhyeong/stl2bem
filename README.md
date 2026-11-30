@@ -128,7 +128,7 @@ integrals of `kernels.py`, on CuPy or NumPy through `backend.py`.
 | | |
 |---|---|
 | Existing libraries | NumPy and SciPy (CPU linear algebra), CuPy with cuSOLVER (GPU QR), h5py (HDF5), sofar (SOFA), scikit-image (marching cubes in `stl2bem-prep`) |
-| This package | mesh checks, surface receivers, CHIEF point search, kernel integration, assembly and solve, command line, CAD merge, analysis and plotting tools |
+| This package | mesh checks, surface receivers, CHIEF point search, kernel integration, assembly and solve, command line, CAD merge, direction-finding analysis of the tables, pressure on points around the body |
 
 ## Interior resonances: CBIE with CHIEF points
 
@@ -246,8 +246,8 @@ keeps the CAD origin.
 | path | contents |
 |---|---|
 | `stl2bem/` | the package: `run.py` (command line), `stl_io.py`, `panels.py`, `chief.py`, `kernels.py`, `cuda_kernels.py` (GPU assembly), `bem_core.py`, `backend.py`, `prep.py` (`stl2bem-prep`), `analysis.py`, `analytic.py`, `shapes.py`, `sofa.py`, `viz.py` |
-| `examples/` | gallery, rigid-sphere validation, bempp-cl cross-check, benchmark; each writes the numbers and figures it reports |
-| `docs/` | `method.md` (equations), `validation.md` (all results), figures and their data |
+| `examples/` | gallery, rigid-sphere validation, bempp-cl cross-check, benchmark; each writes the numbers it reports |
+| `docs/` | `method.md` (equations), `validation.md` (all results), and the images in `docs/img` |
 | `tests/` | CPU tests run by continuous integration; `test_gpu.py` runs where a GPU is available |
 
 ## Citation

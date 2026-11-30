@@ -4,7 +4,7 @@ Stores in data/:
   field.npz        pressure on the plane y = 0 (exact and stl2bem), plane wave from +x, ka = 3.66
   ring.npz         surface pressure on a great circle at ka = 1, 3, 6 (exact, stl2bem, original code)
   convergence.json error versus element size, original code and stl2bem
-Pictures: export.py (rasters, animation) and docs/figures/*.tex. The sphere goes through an STL file in mm.
+The numbers quoted in the documents: summarize.py. The sphere goes through an STL file in mm.
 
     python examples/validation_sphere/run.py [--backend cupy|numpy]
 """
