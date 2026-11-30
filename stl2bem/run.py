@@ -21,6 +21,13 @@ from .panels import auto_panel_targets, load_mic_positions, map_to_elements, sur
 from .stl_io import build_mesh, valid_up_to_hz
 
 
+def _positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, not {text}")
+    return value
+
+
 def body_size(verts) -> float:
     """Largest dimension of the body (greatest distance between two vertices, through the convex hull)."""
     from scipy.spatial import ConvexHull
@@ -68,7 +75,7 @@ def build_parser():
                    help="point sources at this distance [m] on the direction grid (near field); "
                         "without it: plane waves (far field)")
     g.add_argument("--fs", type=float, default=16000.0, help="sampling rate [Hz]; frequencies are the FFT bins")
-    g.add_argument("--nfft", type=int, default=512, help="FFT length; nfft/2 + 1 frequencies from 0 to fs/2")
+    g.add_argument("--nfft", type=int, default=512, help="FFT length; the nfft // 2 + 1 bins k fs / nfft of a real FFT")
     g.add_argument("--c_sound", type=float, default=343.0, help="speed of sound [m/s]")
 
     g = p.add_argument_group("solver")
@@ -87,8 +94,11 @@ def build_parser():
                    help="auto: GPU if it can be used, otherwise CPU")
     g.add_argument("--precision", default=None, choices=["single", "double"], help="default: single")
     g.add_argument("--dtype", default="c64", choices=["c64", "c128"], help="older name of --precision")
-    g.add_argument("--doa_chunk", type=int, default=4096, help="directions solved at once (memory)")
+    g.add_argument("--doa_chunk", type=_positive_int, default=4096, help="directions solved at once (memory)")
     g.add_argument("--budget_mb", type=float, default=256.0, help="memory for assembly temporaries [MB]")
+    g.add_argument("--solve_per", default="auto", choices=["auto", "receiver", "direction"],
+                   help="one solve per receiver (transposed system) or per direction; auto: per receiver when "
+                        "there are fewer receivers than directions")
     g.add_argument("--tile", type=int, default=None, help=argparse.SUPPRESS)
 
     g = p.add_argument_group("output")
@@ -126,7 +136,7 @@ def main(argv=None):
         raise SystemExit("could not compute the element size")
 
     doa_grid, _, _ = spherical_doa_grid(args.n_az, args.n_el)
-    freqs = np.linspace(0, args.fs / 2, args.nfft // 2 + 1)
+    freqs = np.fft.rfftfreq(args.nfft, 1.0 / args.fs)            # the bins of a real FFT, also for odd nfft
     sources = None if args.source_distance is None else args.source_distance * doa_grid
     print(f"  doa      : {len(doa_grid)} ({args.n_az} x {args.n_el})"
           + (f", point sources at {args.source_distance:g} m" if sources is not None else ", plane waves"))
@@ -175,11 +185,15 @@ def main(argv=None):
 
     n_chief = len(pts) if use_chief else 0
     est = estimate_cost(len(mesh.centroids), n_chief, len(doa_grid), len(freqs),
-                        len(positions), args.doa_chunk, itemsize=8 if precision == "single" else 16, gpu=bk.gpu)
+                        len(positions), args.doa_chunk, itemsize=8 if precision == "single" else 16, gpu=bk.gpu,
+                        adjoint={"auto": None, "receiver": True, "direction": False}[args.solve_per],
+                        formulation=args.formulation, budget_mb=args.budget_mb,
+                        n_free=int(sources is None and float(freqs[0]) == 0.0),       # 0 Hz plane waves cost nothing
+                        incidence="plane" if sources is None else "point")
     t = est["seconds"]
     when = f"{t:.0f} s" if t < 120 else (f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
     print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, file ~ {est['file_mb']:.0f} MB, "
-          f"time ~ {when} "
+          f"solves per {'receiver' if est['adjoint'] else 'direction'}, time ~ {when} "
           f"({'RTX 4060 Ti' if bk.gpu else '20-thread CPU'} reference; fewer --n_az/--n_el or --nfft is faster)")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
@@ -217,7 +231,8 @@ def main(argv=None):
                 chief_points=pts if use_chief else None, use_chief=use_chief, c=args.c_sound,
                 doa_chunk=args.doa_chunk, precision=precision, backend=bk.name, integration=args.integration,
                 dyn_quad=args.dyn_quad, formulation=args.formulation, budget_mb=args.budget_mb,
-                extra_metadata=meta, resume=args.resume)
+                extra_metadata=meta, resume=args.resume,
+                adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per])
 
     written = [out_path]
     if args.free_field:

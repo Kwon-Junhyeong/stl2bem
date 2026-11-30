@@ -47,23 +47,64 @@ def spherical_doa_grid(n_az: int = 360, n_el: int = 181):
     return doa, az, el
 
 
-def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024, gpu=True):
-    """Rough peak memory (GB), solve time (s) and file size (MB) for N = n_elem elements, single precision.
+_RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", "n_doa", "n_freq",
+                   "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention", "incidence",
+                   "formulation", "adjoint", "setup_sha256", "solve_seconds"}
 
-    Memory: GPU 2.5 GB + 20 bytes x N^2, CPU 1.5 GB + 55 bytes x N^2 (examples/benchmark; generous for small
-    meshes, within a few percent above 10,000 elements). Time per frequency = assembly and factorization + one
-    solve per direction, fitted to the benchmark and to runs with 65,160 directions (box, 8 receivers): GPU RTX
-    4060 Ti, CPU i5-13500 (20 threads). Other machines scale accordingly; many receivers (field maps) add to it."""
-    N = n_elem
-    scale = itemsize / 8                              # double precision: twice the matrices
+
+def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024, gpu=True,
+                  adjoint=None, formulation="chief", budget_mb=256.0, n_free=0, incidence="plane"):
+    """Rough peak memory (GB = 10^9 bytes), solve time (s) and file size (MB) for N = n_elem elements, R = n_panel
+    receivers and D = n_doa directions or sources; n_free of the n_freq frequencies cost nothing (0 Hz plane waves).
+
+    adjoint=None picks the solve as solve_table(adjoint="auto") does: per receiver when R < D and the R x N receiver
+    rows fit budget_mb. Memory in bytes, single precision (double precision doubles the single-precision arrays),
+    B = min(doa_chunk, D) directions at a time, M = N + n_chief rows with CHIEF points, else N:
+      GPU   0.7 GB + system matrix 8 M N (factorized in place; Burton-Miller adds 8 N^2 for the hypersingular matrix
+            while it is added) + right-hand sides 8 N B per receiver, 24 M B per direction + receiver rows 16 R N
+            (8 R N per direction) + QR workspace 4096 M;
+      CPU   0.5 GB + matrices: with CHIEF 8 M N + 32 N^2 (A and A^H A in double), without (CBIE alone or
+            Burton-Miller, whose hypersingular matrix is freed before the LU copy) 16 N^2 + right-hand sides
+            12 N B per receiver, 40 M B per direction with CHIEF, 16 N B without + receiver rows as on the GPU +
+            the table of one frequency 8 R D.
+    Point sources (incidence="point") add their incident field, computed in double precision: about 88 N B bytes
+    on the GPU (the differences x - s and their squares, distances and phases) and 32 N B on the CPU (the field
+    before it is cast and the row blocks of the worker threads); Burton-Miller needs a second field, the normal
+    derivative. Small temporaries are not counted.
+    Against examples/benchmark (CHIEF, 8 receivers, 6,840 directions, GPU memory above what the process held before,
+    CPU peak resident memory): GPU +0.4 % to +5.1 % from 7,500 to 24,300 elements and +35 % at 4,800, CPU -4.9 % to
+    +7.5 % from 1,200 to 10,800. Burton-Miller and the solve per direction follow from the arrays above and were not
+    measured.
+    Time per frequency = assembly and factorization + a part per direction: a product of N terms per receiver when
+    solving per receiver, a solve when solving per direction. Fitted to examples/benchmark and
+    examples/benchmark/profile.json (CHIEF, 8 receivers, 6,840 and 65,160 directions): GPU RTX 4060 Ti, CPU i5-13500
+    (20 threads); -18 % to +18 % against the totals of profile.json. Other machines scale accordingly. tile is not
+    used (kept for compatibility)."""
+    N, R, D = n_elem, n_panel, n_doa
+    scale = itemsize / 8                              # double precision: twice the single-precision arrays
+    if adjoint is None:
+        adjoint = R < D and R * N * itemsize <= budget_mb * 2 ** 20
+    bm = formulation == "burton-miller"
+    lsq = n_chief > 0 and not bm
+    M = N + (n_chief if lsq else 0)
+    B = min(doa_chunk, D)
+    rec = (16 if adjoint else 8) * R * N
+    fields = ((2 if bm else 1) if incidence == "point" else 0) * N * B   # point-source fields
     if gpu:
-        mem_gb = 2.5 + scale * 20 * N ** 2 / 1e9
-        per_freq = 9.8e-9 * N ** 2.15 + 1.45e-12 * N ** 2 * n_doa
+        mat = 8 * M * N + (8 * N * N if bm else 0)
+        rhs = 8 * N * B if adjoint else 24 * M * B
+        mem = 0.7e9 + scale * (mat + rhs + rec + (4096 * M if lsq else 0)) + 88 * fields
+        per_freq = 1.2e-11 * N ** 2.7 + (2e-10 * N * D if adjoint else 1.2e-12 * N ** 2 * D)
     else:
-        mem_gb = 1.5 + scale * 55 * N ** 2 / 1e9
-        per_freq = 2.9e-11 * N ** 3 + 6.1e-10 * N ** 1.75 * n_doa
-    return {"memory_gb": mem_gb, "gpu_gb": mem_gb, "seconds": per_freq * max(n_freq - 1, 1),   # 0 Hz is free
-            "file_mb": n_panel * n_doa * n_freq * 8 / 1024 ** 2}
+        mat = scale * 8 * M * N + 32 * N * N if lsq else scale * 16 * N * N
+        if adjoint:
+            rhs = scale * 12 * N * B
+        else:
+            rhs = (scale * 8 + 32) * M * B if lsq else scale * 16 * N * B
+        mem = 0.5e9 + mat + rhs + scale * rec + 8 * R * D + 32 * fields
+        per_freq = 2e-11 * N ** 3 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
+    return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9, "seconds": per_freq * max(n_freq - n_free, 0),
+            "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint)}
 
 
 # Free field (reference without the body)
@@ -114,7 +155,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 chief_points=None, use_chief=True,
                 c=C_SOUND, doa_chunk=4096, precision="single", backend="auto",
                 integration="analytic", dyn_quad=1, budget_mb=256.0,
-                extra_metadata=None, resume=False, verbose=True, sources=None, formulation="chief"):
+                extra_metadata=None, resume=False, verbose=True, sources=None, formulation="chief",
+                adjoint="auto"):
     """Total pressure table p[receiver, doa, freq] written to an HDF5 file (panel-major layout).
 
     Incidence: plane waves from the unit directions doa_grid (D, 3), towards the source (far field); or, with
@@ -143,8 +185,15 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     chief.chief_points); a thin-walled body that has no point deep enough is solved with the CBIE alone, which is
     safe there (its irregular frequencies lie far above the band the mesh resolves). Pass chief_points to choose
     them yourself, or use_chief=False to switch CHIEF off.
+    Solves. The receiver values are linear in the surface solution, t x with t (R, N), and x = A^+ b. Per direction
+    (adjoint=False) every right-hand side b is solved, O(N^2) each. Per receiver (adjoint=True) the transposed system
+    is solved once for the R rows of t, W = t A^+, and every direction then costs the product W b, O(R N); the
+    result is the same up to rounding. "auto" (default) solves per receiver when there are fewer receivers than
+    directions and the R x N rows fit the memory budget (field maps with many points are solved per direction).
     `resume=True` continues an interrupted file.
     """
+    if int(doa_chunk) < 1:
+        raise ValueError(f"doa_chunk must be a positive integer, not {doa_chunk!r}")
     if (receivers is None) == (panel_indices is None):
         raise ValueError("give exactly one of receivers= or panel_indices=")
     if formulation not in ("chief", "burton-miller"):
@@ -203,6 +252,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         positions = np.asarray(centroids, np.float64)[panel_indices]
         mode = "element"
     R = len(positions)
+    if adjoint == "auto":
+        adjoint = R < n_doa and R * N * np.dtype(cdt).itemsize <= budget_mb * 2 ** 20
+    elif not isinstance(adjoint, bool):
+        raise ValueError(f"adjoint must be 'auto', True or False, not {adjoint!r}")
+    c_inc = {"element": 0, "representation": 1, "surface": 2}[mode]
 
     scheme = "BM" if bm else ("CHIEF" if use_chief else "CBIE")
     if verbose:
@@ -213,6 +267,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             print(f"          GPU not used: {bk.fallback_reason}")
         print(f"          backend={bk.name}, precision={precision}, integration={integration}"
               f"{f' (dynamic part {dyn_quad}-point)' if integration == 'analytic' else ''}, "
+              f"solves per {'receiver' if adjoint else 'direction'}, "
               f"file ~ {R * n_doa * n_freq * 8 / 1024 ** 2:.0f} MB")
 
     el = Elements(bk, verts, tris, centroids, normals, areas, dyn_quad=dyn_quad, real_dtype=rdt)
@@ -220,7 +275,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     src_g = bk.asarray(sources, dtype=np.float64) if incidence == "point" else None
     if incidence == "point" and verbose:
         edge = float(np.sqrt(2 * np.mean(areas)))
-        near = np.min(np.linalg.norm(np.asarray(centroids)[None] - sources[:, None], axis=2), axis=1)
+        cen = np.asarray(centroids, np.float64)
+        step = max(1, int(2 ** 22 // max(1, len(cen))))                 # about 100 MB of differences at a time
+        near = np.concatenate([np.linalg.norm(cen[None] - sources[s:s + step, None], axis=2).min(axis=1)
+                               for s in range(0, len(sources), step)])
         if (near < 2 * edge).any():
             print(f"          warning: {(near < 2 * edge).sum()} source(s) within two element sizes of the surface; "
                   f"the incident field varies across elements there (refine the mesh near them)")
@@ -241,6 +299,28 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     ridx_g = bk.asarray(r_idx) if mode == "surface" else None
     rw_g = bk.asarray(r_w, dtype=rdt) if mode == "surface" else None
 
+    # fingerprint of everything that decides the table, each array in the precision the solver uses it in, with its
+    # name, dtype and shape: a resumed file must come from exactly the same problem
+    import hashlib
+    sha = hashlib.sha256()
+    arrays = [("verts", verts, np.float64), ("tris", tris, np.int64), ("centroids", centroids, rdt),
+              ("normals", normals, rdt), ("areas", areas, rdt), ("freqs", freqs, np.float64),
+              ("positions", positions, rdt)]
+    arrays.append(("sources", sources, np.float64) if incidence == "point" else ("doa_grid", doa_grid, rdt))
+    if use_chief:
+        arrays.append(("chief_points", chief_points, rdt))
+    if mode == "surface":
+        arrays += [("receiver_index", r_idx, np.int64), ("receiver_weight", r_w, rdt)]
+    if mode == "element":
+        arrays.append(("panel_indices", panel_indices, np.int64))
+    for name, a, dt in arrays:
+        a = np.ascontiguousarray(np.asarray(a, dtype=dt), dtype=np.dtype(dt).newbyteorder("<"))
+        sha.update(f"{name}:{a.dtype.str}:{a.shape};".encode())
+        sha.update(a.tobytes())
+    sha.update(repr((float(c), bool(use_chief), int(dyn_quad) if integration == "analytic" else None, integration,
+                     formulation, precision, mode, incidence, bool(adjoint))).encode())
+    setup_sha = sha.hexdigest()
+
     buf = np.empty((R, n_doa), dtype=np.complex64)
     fmode = "a" if (resume and os.path.exists(out_h5_path)) else "w"
     t_start = time.time()
@@ -260,15 +340,16 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 f.create_dataset("panel_indices_in_full_mesh", data=panel_indices)
             if use_chief:
                 f.create_dataset("chief_points", data=np.asarray(chief_points, "float32"))
+            for key, val in (extra_metadata or {}).items():
+                if key not in _RESERVED_ATTRS:             # the solver's own attributes are never replaced
+                    f.attrs[key] = val
             f.attrs.update({
                 "c_sound": c, "use_chief": use_chief, "layout": "panel_major",
                 "n_panels": R, "n_full_mesh": N, "n_doa": n_doa, "n_freq": n_freq,
                 "receiver_mode": mode, "integration": integration, "dyn_quad": dyn_quad,
                 "precision": precision, "backend": bk.name, "convention": CONVENTION, "incidence": incidence,
-                "formulation": formulation,
+                "formulation": formulation, "adjoint": bool(adjoint), "setup_sha256": setup_sha,
             })
-            for key, val in (extra_metadata or {}).items():
-                f.attrs[key] = val
         else:                                           # resume only the same problem, never mix two tables
             if f["p"].shape != (R, n_doa, n_freq):
                 raise ValueError(f"cannot resume: existing table has shape {f['p'].shape}")
@@ -284,6 +365,18 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 old = old.decode() if isinstance(old, bytes) else old
                 if old is not None and old != val:
                     raise ValueError(f"cannot resume: {key} is {old!r} in the existing table, {val!r} now")
+            old = f.attrs.get("setup_sha256")
+            old = old.decode() if isinstance(old, bytes) else old
+            if old is None:
+                raise ValueError("cannot resume: the existing table has no setup fingerprint (written by an earlier "
+                                 "version), so its mesh, CHIEF points and receivers cannot be checked; start a new file")
+            if old != setup_sha:
+                raise ValueError("cannot resume: the mesh, CHIEF points, receivers, frequencies, directions or sources, "
+                                 "speed of sound or solver settings (dyn_quad, solves per receiver or direction) "
+                                 "differ from the existing table")
+            backends = str(f.attrs.get("backend", ""))
+            if bk.name not in backends.split("+"):          # record that the table was finished on another backend
+                f.attrs["backend"] = f"{backends}+{bk.name}" if backends else bk.name
 
         p_dset, done = f["p"], f["freq_done"][:]
         if verbose and done.sum():
@@ -300,18 +393,61 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 f["freq_done"][i] = 1
                 continue
             k = 2.0 * np.pi * freq / c
-            A = double_layer(k, cen_g, el, cdt, integration, exclude_self=True, budget_mb=budget_mb)
+            # system matrix [1/2 I + M; CHIEF rows], assembled in place (column-major on the GPU, factorized there)
+            A = bk.matrix(N + (len(chief_g) if use_chief else 0), N, cdt)
+            double_layer(k, cen_g, el, cdt, integration, exclude_self=True, budget_mb=budget_mb, out=A[:N])
             A[xp.arange(N), xp.arange(N)] += 0.5
             alpha = (-1j / k) if (bm and k > 0) else None   # k = 0 (point source, DC): the CBIE is unique
             if alpha is not None:
-                A += alpha * hypersingular(k, el, cdt, budget_mb=budget_mb)
+                H = hypersingular(k, el, cdt, budget_mb=budget_mb)
+                H *= alpha
+                A += H
+                del H
             if use_chief:
-                A = xp.vstack([A, double_layer(k, chief_g, el, cdt, integration, budget_mb=budget_mb)])
+                double_layer(k, chief_g, el, cdt, integration, budget_mb=budget_mb, out=A[N:])
                 fac = bk.lstsq_factor(A)
                 del A
             else:
                 lu = bk.lu_factor(A)
                 del A
+            if adjoint:
+                # receiver values = c_inc * p_inc(receivers) + t @ solution with t (R, N), so with W = t A^+ (t A^-1
+                # for the square system) every direction costs a product W b instead of a solve
+                if mode == "element":
+                    t = xp.zeros((R, N), dtype=cdt)
+                    t[xp.arange(R), pidx_g] = 1
+                else:
+                    t = -double_layer(k, rec_g, el, cdt, integration, budget_mb=budget_mb)
+                    if mode == "surface":
+                        t *= 2
+                        for kk in range(ridx_g.shape[1]):
+                            t[xp.arange(R), ridx_g[:, kk]] -= rw_g[:, kk]
+                if use_chief:
+                    W = bk.lstsq_adjoint(fac, t).astype(cdt, copy=False)
+                    del fac
+                else:
+                    W = bk.lu_adjoint(lu, t).astype(cdt, copy=False)
+                    del lu
+                del t
+                for d0 in range(0, n_doa, doa_chunk):
+                    d1 = min(d0 + doa_chunk, n_doa)
+                    b = incident(k, cen_g, d0, d1)
+                    if alpha is not None:
+                        b = b + alpha * incident_dn(k, d0, d1)
+                    out = W[:, :N] @ b
+                    del b
+                    if use_chief:
+                        out += W[:, N:] @ incident(k, chief_g, d0, d1)
+                    if c_inc:
+                        out += c_inc * incident(k, rec_g, d0, d1)
+                    buf[:, d0:d1] = bk.asnumpy(out).astype(np.complex64)
+                    del out
+                del W
+                p_dset[:, :, i] = buf
+                f["freq_done"][i] = 1
+                f.flush()
+                bk.free()
+                continue
             # receiver rows of M: all at once if they fit the budget, else in chunks (field maps: many points)
             needs_m = mode in ("representation", "surface")
             r_step = max(1, int(budget_mb * 2 ** 20 // (N * np.dtype(cdt).itemsize))) if needs_m else R

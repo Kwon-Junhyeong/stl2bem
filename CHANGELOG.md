@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.2.1
+
+Time per frequency, benchmark body with 8 microphones ([examples/benchmark/profile.json](examples/benchmark/profile.json)):
+GPU (RTX 4060 Ti), 10,800 elements: 15.2 s → 0.92 s with 65,160 directions, 5.9 s → 0.81 s with 6,840. CPU
+(20 threads), 7,500 elements, 65,160 directions: 232 s → 12.8 s. The tables are the same up to rounding.
+
+- **One solve per microphone.** The microphone values are linear in the surface solution, so the transposed system
+  is solved once per microphone, W = t A⁺, and every direction costs one product W b instead of a solve. Chosen
+  when there are fewer microphones than directions (`solve_table(..., adjoint="auto")`, `--solve_per auto`); field
+  maps with many points are still solved per direction. The output file records `adjoint`. See
+  [docs/method.md](docs/method.md#solves-per-receiver).
+- **Assembly in one CUDA kernel.** On the GPU the double-layer rows (matrix, CHIEF points, receivers) are computed by
+  one kernel, a thread per pair of target and element, and written straight into the system matrix, instead of
+  array expressions on (tile × N × 3) temporaries: 3.2 s → 0.006 s for 10,800 elements. `double_layer(...,
+  fused=False)` keeps the array expressions.
+- **QR in place, Q never formed.** The system matrix is assembled column-major and factorized in place (cuSOLVER
+  geqrf); Q is applied in blocks of 256 reflectors (unmqr). Factorization 1.45 s → 0.75 s for 10,800 elements, GPU
+  memory with CHIEF points about 0.7 GB + 8 bytes × N² plus the block of directions, instead of 2.5 GB + 20 bytes ×
+  N²: 24,300 elements took 6.0 GB and 8 s per frequency with 6,840 directions on an 8 GB GPU, where about 15,000 fit
+  before.
+- **CPU.** The Gram matrix of the normal equations is a Hermitian rank-k update (herk, half the arithmetic of the
+  general product), the incident fields use up to 16 threads, and Aᴴb no longer copies A for every block of directions.
+  RAM about 0.5 GB + 40 bytes × N² instead of 1.5 GB + 55 bytes × N².
+- The dry-run estimate is refitted. `examples/benchmark/profile_phases.py` splits the time of a frequency into
+  assembly, factorization, incident fields and solves; `tests/test_gpu.py` checks the GPU paths against the array
+  expressions and the CPU (skipped without a GPU).
+- **Resume checks the whole problem.** `solve_table` stores a SHA-256 fingerprint of the mesh, CHIEF points,
+  receivers, frequencies, directions or sources, speed of sound and solver settings, each array in the precision
+  the solver uses, and refuses to resume a table whose fingerprint differs or is missing (tables written before),
+  so two problems are never mixed in one file. `extra_metadata` cannot replace the solver's attributes.
+- **`--n_chief 0`** (`chief_points(n <= 0)`) places no CHIEF point; it placed one.
+- **Dry-run estimate.** `estimate_cost` picks the solve as `solve_table` does (receiver-row budget), counts the
+  CHIEF rows, the Burton-Miller matrix, the LU copy, the receiver rows, the QR workspace and the right-hand sides,
+  and only the frequencies that are solved; the dry run prints the chosen solve and compares free GPU memory in
+  GB (10⁹ bytes), the unit of the estimate.
+- The warning for point sources near the surface no longer builds a sources × elements × 3 array at once, and the
+  estimate counts the incident fields of point sources.
+- **`doa_chunk` must be positive.** A value of 0 or less wrote a table of uninitialized values marked done.
+- **Odd `--nfft`.** The frequencies are the bins k fs / nfft of a real FFT; for an odd nfft they ended at fs/2.
+
 ## 0.1.1
 
 - **Mesh check by the largest element.** The mesh report and the dry run derive the frequency limit from the longest
@@ -16,8 +56,7 @@
 
 stl2bem grew from an unreleased GPU solver ("original code" below): STL -> HDF5 tables of the total pressure at
 microphones, CBIE + CHIEF on the GPU (CuPy), one-point kernel integration, microphones snapped to the nearest
-element centroid. That code computed the microphone responses of a robot body in two earlier projects (see the
-README).
+element centroid.
 
 ### Solver
 - **Exact integration of the singular part.** The static part 1/(4 pi r) of the double-layer kernel is integrated

@@ -22,7 +22,7 @@ agree with simple estimates:
 |---|---|---|
 | mug (closed at the bottom) | 764 Hz | 775 Hz, quarter-wave resonance with end correction |
 | wine bottle | 144.5 Hz | about 160 Hz, Helmholtz resonator (crude neck model) |
-| elbow pipe (open at both ends) | 727, 1445, 2180, 2900 Hz | n × 727 Hz, open pipe with end corrections |
+| elbow pipe (open at both ends) | 1445 Hz refined around the strongest peak; 700, 2150 and 2900 Hz on the 50 Hz grid of the sweep | n × 727 Hz, open pipe with end corrections |
 
 ## Rigid sphere against the exact solution
 
@@ -84,11 +84,32 @@ The experimental Burton-Miller option of stl2bem is compared on the same data in
 
 Time and peak memory per frequency for a box with 8 microphones and 6,840 plane-wave directions (1 degree in
 azimuth, 10 degrees in elevation), assembly included ([examples/benchmark](../examples/benchmark)). GPU: RTX 4060
-Ti 8 GB. CPU: Intel Core i5-13500 (20 threads), NumPy/SciPy.
+Ti 8 GB. CPU: Intel Core i5-13500 (20 threads), NumPy/SciPy. Memory in GB (10⁹ bytes): on the GPU what the solve
+adds to the memory the process held before it, on the CPU the peak resident memory of the process.
 
 | elements | GPU time | GPU memory | CPU time | CPU memory |
 |---|---|---|---|---|
-| 1,200 | 0.07 s | 0.3 GB | 1.4 s | 0.8 GB |
-| 4,800 | 1.0 s | 1.6 GB | 13 s | 2.4 GB |
-| 10,800 | 5.6 s | 4.8 GB | 85 s | 7.4 GB |
-| 14,700 | 11 s | 6.7 GB | not run | |
+| 1,200 | 0.014 s | 0.13 GB | 0.45 s | 0.65 GB |
+| 4,800 | 0.12 s | 0.79 GB | 2.9 s | 1.6 GB |
+| 10,800 | 0.81 s | 2.0 GB | 26 s | 5.4 GB |
+| 14,700 | 1.9 s | 3.0 GB | not run | |
+| 24,300 | 8.0 s | 6.0 GB | not run | |
+
+Where the time of one frequency goes, with 8 microphones
+([profile_phases.py](../examples/benchmark/profile_phases.py), [profile.json](../examples/benchmark/profile.json)):
+
+| | elements | directions | assembly | factorization | solves per microphone | incident fields | rest (products and output) | total | 0.1.1 |
+|---|---|---|---|---|---|---|---|---|---|
+| GPU | 10,800 | 6,840 | 0.006 s | 0.75 s | 0.02 s | 0.01 s | 0.02 s | 0.81 s | 5.9 s |
+| GPU | 10,800 | 65,160 | 0.006 s | 0.75 s | 0.02 s | 0.10 s | 0.04 s | 0.92 s | 15.2 s |
+| CPU | 7,500 | 65,160 | 1.2 s | 7.8 s | 0.22 s | 3.1 s | 0.53 s | 12.8 s | 232 s |
+
+Version 0.2.1 solves for the microphones instead of the directions
+([method.md](method.md#solves-per-receiver)), assembles the matrix in one CUDA kernel, factorizes it in place
+without forming Q, and on the CPU forms the normal equations with a Hermitian rank-k update and computes the incident
+fields on up to 16 threads. The QR factorization is now nearly all of the GPU time. It grows as N³, and the matrix
+(8 bytes × N²) sets the largest mesh: 24,300 elements took 6.0 GB on the 8 GB GPU.
+
+The solve per microphone returns the table of the solve per direction up to rounding: in double precision the
+two agree to 10⁻⁹ of the largest value for every receiver mode, both formulations and point sources
+(tests/test_core.py), and GPU tables agree with CPU tables to 10⁻⁶ (tests/test_gpu.py).

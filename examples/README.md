@@ -42,4 +42,4 @@ in any CAD tool.
 | bell | 12,012 | 3.7 mm | 8.5 mm |
 | pipe | 6,040 | 4.0 mm | 5.6 mm |
 
-On an RTX 4060 Ti one gallery object takes 11 s (star) to 9 min (bell, with its frequency sweep).
+On an RTX 4060 Ti one gallery object takes 3 s (star) to 2 min (bell, with its frequency sweep).

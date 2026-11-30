@@ -74,23 +74,35 @@ def _dynamic_factor(xp, k, r, cdtype):
 
 def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "analytic",
                  exclude_self: bool = False, tile: int | None = None, budget_mb: float = 256.0,
-                 threads: int | None = None):
+                 threads: int | None = None, out=None, fused: bool = True):
     """M (T x N) on the backend: M[t, j] = - int_{T_j} dG/dn_y (x_t, y) dS_y.
 
     targets: (T, 3) evaluation points (backend array or NumPy). exclude_self: targets are the element centroids in
     element order; the diagonal is then the principal value over the flat element itself, which is zero.
+    out: a (T, N) array (any strides, e.g. rows of the system matrix) to fill instead of a new one.
+    On the GPU one CUDA kernel computes every pair (cuda_kernels; fused=False uses the array expressions below).
     On the CPU, row tiles are filled by `threads` worker threads (NumPy releases the GIL inside its loops);
     the memory budget is shared between them.
     """
+    if integration not in ("analytic", "centroid"):
+        raise ValueError(f"unknown integration {integration!r} (analytic or centroid)")
     bk, xp = el.bk, el.bk.xp
     x_all = bk.asarray(targets, dtype=el.real_dtype)
     T, N = x_all.shape[0], el.n
+    if exclude_self and T != N:
+        raise ValueError("exclude_self needs the element centroids as targets")
+    M = xp.empty((T, N), dtype=cdtype) if out is None else out
+    if M.shape != (T, N) or M.dtype != np.dtype(cdtype):
+        raise ValueError(f"out must be a ({T}, {N}) array of {np.dtype(cdtype)}")
+    if bk.gpu and fused:
+        from .cuda_kernels import double_layer_gpu, supported
+        if supported(el, M):
+            return double_layer_gpu(k, x_all, el, M, integration, exclude_self)
     if threads is None:
         threads = 1 if bk.gpu else max(1, min(16, os.cpu_count() or 1))
     if tile is None:
         per_pair = 160 if el.real_dtype == np.float32 else 320                       # bytes of temporaries
         tile = int(max(8, min(T, budget_mb * 2 ** 20 / threads // max(1, N * per_pair))))
-    M = xp.empty((T, N), dtype=cdtype)
     starts = list(range(0, T, tile))
     if threads > 1 and len(starts) > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -101,9 +113,8 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
         for t0 in starts:
             _fill_rows(k, x_all, el, M, t0, min(t0 + tile, T), cdtype, integration)
     if exclude_self:
-        if T != N:
-            raise ValueError("exclude_self needs the element centroids as targets")
-        xp.fill_diagonal(M, 0)
+        idx = xp.arange(N)
+        M[idx, idx] = 0
     return M
 
 
@@ -146,9 +157,29 @@ def _fill_rows(k, x_all, el, M, t0, t1, cdtype, integration):
     M[t0:t1] = blk
 
 
+def _by_rows(xp, n_rows, n_cols, cdtype, fill):
+    """(n_rows, n_cols) array whose rows r0:r1 are fill(r0, r1). On the CPU large arrays are filled in row chunks by
+    worker threads (NumPy releases the GIL inside its loops; the incident fields are otherwise one thread of
+    complex exponentials), on the GPU in one call."""
+    threads = max(1, min(16, os.cpu_count() or 1))
+    if xp is not np or threads == 1 or n_rows * n_cols < 2 ** 18:
+        return fill(0, n_rows).astype(cdtype, copy=False)
+    out = np.empty((n_rows, n_cols), dtype=cdtype)
+    step = -(-n_rows // (4 * threads))
+
+    def run(r0):
+        out[r0:r0 + step] = fill(r0, min(r0 + step, n_rows))
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(threads) as pool:
+        list(pool.map(run, range(0, n_rows, step)))
+    return out
+
+
 def plane_waves(k: float, doa, points, cdtype, xp):
     """(P, D) incident field exp(+jk d.x) at points (P, 3) for unit directions doa (D, 3), both backend arrays."""
-    return xp.exp((1j * k) * (points @ doa.T)).astype(cdtype)
+    ph = points @ doa.T
+    return _by_rows(xp, *ph.shape, cdtype, lambda r0, r1: xp.exp((1j * k) * ph[r0:r1]))
 
 
 def point_sources(k: float, sources, points, cdtype, xp):
@@ -157,11 +188,15 @@ def point_sources(k: float, sources, points, cdtype, xp):
     exp(+jk d.x) with d = s / r0, so point-source and plane-wave tables share one normalization."""
     x = points.astype(xp.float64)                     # double precision: r - r0 is a small difference of
     s = sources.astype(xp.float64)                    # large numbers when the source is far away
-    diff = x[:, None, :] - s[None, :, :]
-    r = xp.sqrt((diff * diff).sum(axis=2))
+    xs, xx = x @ s.T, (x * x).sum(axis=1)
     r0 = xp.sqrt((s * s).sum(axis=1))[None, :]
-    dr = ((x * x).sum(axis=1)[:, None] - 2 * (x @ s.T)) / (r + r0)      # r - r0 without cancellation
-    return ((r0 / r) * xp.exp((-1j * k) * dr)).astype(cdtype)
+
+    def fill(a, b):
+        diff = x[a:b, None, :] - s[None, :, :]
+        r = xp.sqrt((diff * diff).sum(axis=2))
+        dr = (xx[a:b, None] - 2 * xs[a:b]) / (r + r0)                   # r - r0 without cancellation
+        return (r0 / r) * xp.exp((-1j * k) * dr)
+    return _by_rows(xp, len(x), len(s), cdtype, fill)
 
 
 # Burton-Miller: hypersingular operator and normal derivatives of the incident field
@@ -306,7 +341,8 @@ def hypersingular(k: float, el: Elements, cdtype, tile: int | None = None, budge
 
 def plane_waves_dn(k: float, doa, points, normals, cdtype, xp):
     """(P, D) normal derivative of exp(+jk d.x): jk (n.d) exp(+jk d.x)."""
-    return ((1j * k) * (normals @ doa.T) * xp.exp((1j * k) * (points @ doa.T))).astype(cdtype)
+    nd, ph = normals @ doa.T, points @ doa.T
+    return _by_rows(xp, *ph.shape, cdtype, lambda r0, r1: (1j * k) * nd[r0:r1] * xp.exp((1j * k) * ph[r0:r1]))
 
 
 def point_sources_dn(k: float, sources, points, normals, cdtype, xp):
@@ -315,8 +351,11 @@ def point_sources_dn(k: float, sources, points, normals, cdtype, xp):
     x = points.astype(xp.float64)
     n = normals.astype(xp.float64)
     s = sources.astype(xp.float64)
-    diff = x[:, None, :] - s[None, :, :]
-    r = xp.sqrt((diff * diff).sum(axis=2))
-    rn = (diff * n[:, None, :]).sum(axis=2)
     p = point_sources(k, sources, points, np.complex128, xp)
-    return (p * (-1.0 / r - 1j * k) * rn / r).astype(cdtype)
+
+    def fill(a, b):
+        diff = x[a:b, None, :] - s[None, :, :]
+        r = xp.sqrt((diff * diff).sum(axis=2))
+        rn = (diff * n[a:b, None, :]).sum(axis=2)
+        return p[a:b] * (-1.0 / r - 1j * k) * rn / r
+    return _by_rows(xp, len(x), len(s), cdtype, fill)

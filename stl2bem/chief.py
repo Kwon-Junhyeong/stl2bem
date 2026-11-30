@@ -91,7 +91,10 @@ def chief_points(mesh, n: int = 20, seed: int = 0, oversample: int = 60,
     Points closer than `min_clearance` (default 0.75 x the mean element edge) to the nearest element centroid are
     therefore rejected; this distance stands in for the distance to the surface. Thin-walled
     bodies may have no admissible point; they also do not need any, because the irregular frequencies of a wall
-    of thickness t start near c / (2 t), far above the band a mesh resolves. An empty array then means CBIE only."""
+    of thickness t start near c / (2 t), far above the band a mesh resolves. An empty array then means CBIE only.
+    n <= 0 returns an empty array."""
+    if n <= 0:
+        return np.zeros((0, 3))
     rng = np.random.default_rng(seed)
     lo, hi = mesh.verts.min(0), mesh.verts.max(0)
     cand = rng.uniform(lo, hi, size=(max(n * oversample, 200), 3))

@@ -94,13 +94,31 @@ is exact in the far field but fails when the distance between elements is compar
 * *Original code*: the value of the element whose centroid is closest (`--receivers snap`), 2-4 mm away on typical
   meshes; first-order accurate.
 
-**Linear algebra.** For every frequency: assemble ½I + M (N×N) and the CHIEF rows (N_c×N), then
-* GPU: reduced QR (cuSOLVER) and back substitution;
+**Linear algebra.** For every frequency: assemble ½I + M (N×N) and the CHIEF rows (N_c×N) into one matrix A (on the
+GPU in one CUDA kernel, a thread per pair of target and element), then
+* GPU: Householder QR in place (cuSOLVER geqrf). Q is never formed; it is applied to the few columns that need it
+  (unmqr, in blocks of 256 reflectors);
 * CPU: normal equations AᴴA x = Aᴴb in double precision, Cholesky. Rounding error cond(A)²·10⁻¹⁶ stays far below the
-  error of the single-precision matrix for the moderate condition numbers of CHIEF-augmented systems;
+  error of the single-precision matrix for the moderate condition numbers of CHIEF-augmented systems. AᴴA is a
+  Hermitian rank-k update (herk);
 * without CHIEF: LU.
 
-All plane-wave directions are right-hand sides of the same factorization; only receiver rows are stored.
+## Solves per receiver
+
+The receiver values are linear in the surface solution x = A⁺b:
+
+    y = c p_inc(receivers) + t x,
+
+with t (R×N) the receiver rows: −M for field points (c = 1), −2M minus the jump weights of the corrected surface
+value for microphones on the surface (c = 2), the selected elements in snap mode (c = 0). Solving x for every
+plane-wave direction b costs O(N²) per direction. Instead, the transposed system is solved once for the R rows of t,
+
+    W = t A⁺:   W = (Q [R⁻ᴴ tᴴ; 0])ᴴ with QR,   W = (A G⁻¹ tᴴ)ᴴ with G = AᴴA,   W = t A⁻¹ (conjugate-transposed LU solve),
+
+and every direction then costs y = c p_inc + W b, O(R N). This is the adjoint, or transposed, solve: R solves per
+frequency instead of D. It is chosen when there are fewer receivers than directions and the R×N rows
+fit the memory budget (`adjoint="auto"`, `--solve_per auto`); field maps with many points are solved per direction.
+Both give the same table up to rounding (validation.md#performance). Only receiver rows are stored.
 
 ## Burton-Miller (experimental option)
 
@@ -124,7 +142,7 @@ the hypersingular operator N is collocated at the centroids:
 Comparison with the default on the gallery, both against bempp-cl
 (examples/crosscheck_bempp/formulations.py, results_formulations.json):
 
-| | CBIE + CHIEF (default) | Burton-Miller |
+| | default (CBIE + CHIEF; CBIE alone for the bottle and the pipe, which have no room for CHIEF points) | Burton-Miller |
 |---|---|---|
 | field on the slices, median difference | 0.010-0.42 % | 0.011-0.46 % |
 | thick bodies (star, boat) | reference | comparable |
@@ -150,15 +168,21 @@ mode: if CHIEF results look suspicious at some frequencies, solving with both fo
   `stl2bem-prep` (voxel union).
 * Thin plates: with exact static integration a plate thinner than the elements is no longer singular, but the CBIE
   of a body of vanishing thickness becomes ill-conditioned; check with two meshes.
+* Sharp resonances: single precision (the default) loses accuracy where the response peaks strongly, because small
+  rounding errors in the matrix are amplified there. Use `--precision double` near such peaks (twice the matrix
+  memory).
 
 ## Memory and time
 
-Dense matrices: memory ~ 3 N² × 8 bytes on the GPU (A, Q, R), ~ 3 N² × 16 bytes on the CPU (A, AᴴA in double).
-Time per frequency grows as N³ (factorization) + N²·D (D directions). Measured peak memory for N elements (single
-precision): GPU about 2.5 GB + 20 bytes × N², CPU about 1.5 GB + 55 bytes × N² (validation.md#performance); an
-8 GB GPU handles about 15,000 elements.
+Dense matrices: memory ~ N² × 8 bytes on the GPU (A, factorized in place), ~ N² × 40 bytes on the CPU (A in single,
+A and AᴴA in double). Time per frequency grows as N³ (factorization) + R·N·D for R receivers and D directions
+(N²·D when solving per direction). Memory for N elements with CHIEF points (single precision): GPU about 0.7 GB +
+8 bytes × N², CPU about 0.5 GB + 40 bytes × N², plus the block of directions solved at once; Burton-Miller needs
+8 bytes × N² more on the GPU (`estimate_cost`, validation.md#performance). 24,300 elements took 6.0 GB on an 8 GB
+GPU.
 Large bodies at high frequencies need fast multipole methods
-(e.g. NumCalc in Mesh2HRTF), which this package does not implement.
+(e.g. NumCalc in Mesh2HRTF), which this package does not implement. With the solves per receiver, an iterative
+solver on such a method would also need only R solves per frequency.
 
 ## References
 

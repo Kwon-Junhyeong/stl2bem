@@ -308,6 +308,99 @@ def test_resume_refuses_other_settings(tmp_path):
     with pytest.raises(ValueError, match="formulation"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn, resume=True,
                     formulation="burton-miller", **kw)
+    # same shapes, other problem: speed of sound, a moved mesh, the integration rule order
+    with pytest.raises(ValueError, match="speed of sound"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn, resume=True, c=340.0,
+                    **kw)
+    with pytest.raises(ValueError, match="mesh"):
+        solve_table(m.verts * 1.01, m.tris, m.centroids * 1.01, m.normals, m.areas * 1.0201, [500.0, 600.0], doa, fn,
+                    resume=True, **kw)
+    with pytest.raises(ValueError, match="dyn_quad"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn, resume=True,
+                    dyn_quad=3, **kw)
+    import h5py
+    with h5py.File(fn, "a") as f:                       # a table written before the fingerprint existed
+        del f.attrs["setup_sha256"]
+    with pytest.raises(ValueError, match="fingerprint"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn, resume=True, **kw)
+
+
+def test_no_chief_points_when_none_are_asked_for():
+    m = mesh_from_arrays(*icosphere(0.05, 2))
+    assert chief_points(m, n=0, use_gpu=False, verbose=False).shape == (0, 3)
+    assert chief_points(m, n=-1, use_gpu=False, verbose=False).shape == (0, 3)
+
+
+def test_estimate_cost_picks_the_solve_like_solve_table():
+    from stl2bem import estimate_cost
+    # 8 receivers, 6,840 directions: per receiver; 8 x 10,800 rows over a 0.5 MB budget, or more receivers than
+    # directions: per direction
+    assert estimate_cost(10800, 20, 6840, 2, 8, 4096, gpu=True)["adjoint"]
+    assert not estimate_cost(10800, 20, 6840, 2, 8, 4096, gpu=True, budget_mb=0.5)["adjoint"]
+    assert not estimate_cost(10800, 20, 6840, 2, 7000, 4096, gpu=True)["adjoint"]
+    chief = estimate_cost(10800, 20, 6840, 2, 8, 4096, gpu=True)["memory_gb"]
+    bm = estimate_cost(10800, 20, 6840, 2, 8, 4096, gpu=True, formulation="burton-miller")["memory_gb"]
+    N = 10800                       # Burton-Miller: + 8 N^2 (hypersingular matrix), no CHIEF rows, no QR workspace
+    assert np.isclose(bm - chief, (8 * N * N - 8 * 20 * N - 4096 * (N + 20)) / 1e9)
+
+
+def test_estimate_and_solve_table_agree_at_the_budget_boundary(tmp_path):
+    """Per receiver while the R x N rows fit budget_mb, per direction just below it: estimate_cost and solve_table
+    make the same choice."""
+    import h5py
+    from stl2bem import estimate_cost
+    m = mesh_from_arrays(*icosphere(0.05, 1))
+    rec = np.array([[0.1, 0.0, 0.0], [0.0, 0.1, 0.0]])
+    doa = np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
+    need_mb = len(rec) * len(m.tris) * 8 / 2 ** 20
+    for budget, expect in ((need_mb, True), (need_mb * (1 - 1e-6), False)):
+        fn = tmp_path / f"b{expect}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0], doa, str(fn), receivers=rec,
+                    use_chief=False, backend="numpy", verbose=False, budget_mb=budget)
+        with h5py.File(fn) as f:
+            assert bool(f.attrs["adjoint"]) == expect
+        assert estimate_cost(len(m.tris), 0, len(doa), 1, len(rec), 4096, gpu=False, budget_mb=budget)["adjoint"] == expect
+
+
+def test_resume_continues_an_interrupted_table(tmp_path):
+    """A table cut off after its first frequency is completed by resume and equals the uninterrupted one; a change
+    of the frequencies inside the old comparison tolerance is refused; extra_metadata cannot replace the
+    fingerprint."""
+    import h5py
+    m = mesh_from_arrays(*icosphere(0.05, 1))
+    kw = dict(receivers=np.array([[0.1, 0.0, 0.0], [0.0, 0.0, 0.1]]), use_chief=False, backend="numpy",
+              verbose=False, extra_metadata={"setup_sha256": "not the solver's"})
+    doa = np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
+    freqs = [300.0, 500.0, 700.0]
+    full, cut = str(tmp_path / "full.h5"), str(tmp_path / "cut.h5")
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, full, **kw)
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, cut, **kw)
+    with h5py.File(cut, "a") as f:                      # as if stopped after the first frequency
+        assert f.attrs["setup_sha256"] != "not the solver's"
+        f["p"][:, :, 1:] = 0
+        f["freq_done"][1:] = 0
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, cut, resume=True, **kw)
+    assert np.array_equal(load_table(cut).p, load_table(full).p)
+    with pytest.raises(ValueError, match="frequencies"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [300.0, 500.0, 700.0 * (1 + 1e-7)], doa, cut,
+                    resume=True, **kw)
+
+
+def test_command_line_without_chief_points(tmp_path):
+    """--n_chief 0 solves with the CBIE alone: no CHIEF points in the table."""
+    import h5py
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    v, t = icosphere(0.05, 2)
+    stl, mics = tmp_path / "s.stl", tmp_path / "mics.csv"
+    write_stl(stl, 1000 * v[t])
+    np.savetxt(mics, [[50.0, 0, 0], [0, 50.0, 0]], delimiter=",")
+    main(["--stl", str(stl), "--mics", str(mics), "--units", "mm", "--out", str(tmp_path / "out"), "--backend",
+          "numpy", "--n_chief", "0", "--fs", "2000", "--nfft", "4", "--n_az", "8", "--n_el", "3"])
+    tables = list((tmp_path / "out").glob("*.h5"))
+    assert len(tables) == 1 and "_cbie_" in tables[0].name
+    with h5py.File(tables[0]) as f:
+        assert not bool(f.attrs["use_chief"]) and "chief_points" not in f
 
 
 def test_command_line_needs_units(tmp_path):
@@ -380,3 +473,60 @@ def test_field_receivers_far_away(tmp_path):
     tab = load_table(fn)
     inc = np.exp(1j * 2 * np.pi * 300 / 343 * (far @ doa.T))
     assert np.abs(tab.p[:, :, 0] - inc).max() < 1e-3
+
+
+@pytest.mark.parametrize("case", ["surface", "burton-miller", "cbie", "field", "element", "point sources"])
+def test_solve_per_receiver_matches_per_direction(tmp_path, case):
+    """The transposed solve (one per receiver, W = t A^+) gives the table of one solve per direction, for every
+    receiver mode, both formulations, the CBIE alone and point sources; "auto" picks it when there are fewer
+    receivers than directions."""
+    import h5py
+    from stl2bem import spherical_doa_grid, surface_receivers
+    m = mesh_from_arrays(*box(0.2, 0.1, 0.05, 4))
+    rec, w, _ = surface_receivers(m.verts[[0, 7, 30, 55]] * 1.0, m, verbose=False)
+    doa = spherical_doa_grid(12, 5)[0]
+    kw = {"surface": dict(receivers=rec, receiver_elements=w),
+          "burton-miller": dict(receivers=rec, receiver_elements=w, formulation="burton-miller"),
+          "cbie": dict(receivers=rec, receiver_elements=w, use_chief=False),
+          "field": dict(receivers=np.array([[0.2, 0.05, 0.0], [0.0, 0.0, 0.15]])),
+          "element": dict(panel_indices=np.array([0, 25, 90])),
+          "point sources": dict(receivers=rec, receiver_elements=w, sources=doa[:20] * 0.4)}[case]
+    d = None if case == "point sources" else doa
+    common = dict(chief_points=chief_points(m, n=8, seed=0, use_gpu=False, verbose=False), backend="numpy",
+                  precision="double", verbose=False, **kw)
+    if case == "cbie":
+        common.pop("chief_points")
+    p = {}
+    for adj in ("auto", False):
+        fn = tmp_path / f"{adj}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [600.0, 1400.0], d, str(fn), adjoint=adj,
+                    **common)
+        with h5py.File(fn) as f:
+            assert bool(f.attrs["adjoint"]) == (adj == "auto")
+        p[adj] = load_table(fn).p
+    assert np.abs(p["auto"] - p[False]).max() < 1e-9 * np.abs(p[False]).max()
+
+
+def test_doa_chunk_must_be_positive(tmp_path):
+    m = mesh_from_arrays(*icosphere(0.05, 1))
+    for chunk in (0, -1):
+        with pytest.raises(ValueError, match="doa_chunk"):
+            solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0], np.array([[1.0, 0, 0]]),
+                        str(tmp_path / "t.h5"), receivers=np.array([[0.1, 0.0, 0.0]]), use_chief=False,
+                        backend="numpy", verbose=False, doa_chunk=chunk)
+
+
+def test_command_line_frequencies_are_the_fft_bins_also_for_odd_nfft(tmp_path):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    v, t = icosphere(0.05, 1)
+    stl, mics = tmp_path / "s.stl", tmp_path / "mics.csv"
+    write_stl(stl, 1000 * v[t])
+    np.savetxt(mics, [[50.0, 0, 0], [0, 50.0, 0]], delimiter=",")
+    main(["--stl", str(stl), "--mics", str(mics), "--units", "mm", "--out", str(tmp_path / "out"), "--backend",
+          "numpy", "--no_chief", "--fs", "2000", "--nfft", "5", "--n_az", "4", "--n_el", "3"])
+    tab = load_table(next((tmp_path / "out").glob("*.h5")))
+    assert np.allclose(tab.freqs, [0.0, 400.0, 800.0])
+    with pytest.raises(SystemExit):
+        main(["--stl", str(stl), "--mics", str(mics), "--units", "mm", "--out", str(tmp_path / "out"), "--doa_chunk",
+              "0", "--dry_run"])
