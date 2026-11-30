@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- CPU least squares of a real matrix keeps the imaginary part of complex right-hand sides and rows, and a
+  complex matrix returns a complex solution for real right-hand sides.
+- `double_layer` refuses targets that are not (T, 3) points and an `out` array of the wrong backend before
+  the CUDA kernel reads them.
+- The gallery resonance figure is drawn from the same run as examples/gallery/results.json.
+- docs/figures/build.sh exits with an error when a figure fails to build.
+
 ## 0.2.1
 
 Time per frequency, benchmark body with 8 microphones ([examples/benchmark/profile.json](examples/benchmark/profile.json)):

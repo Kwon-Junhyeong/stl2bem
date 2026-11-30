@@ -530,3 +530,23 @@ def test_command_line_frequencies_are_the_fft_bins_also_for_odd_nfft(tmp_path):
     with pytest.raises(SystemExit):
         main(["--stl", str(stl), "--mics", str(mics), "--units", "mm", "--out", str(tmp_path / "out"), "--doa_chunk",
               "0", "--dry_run"])
+
+
+def test_real_system_with_complex_right_hand_sides():
+    """CPU least squares of a real matrix keeps the imaginary part of complex right-hand sides and rows."""
+    rng = np.random.default_rng(2)
+    a = rng.standard_normal((30, 20))
+    b = rng.standard_normal((30, 3)) + 1j * rng.standard_normal((30, 3))
+    t = rng.standard_normal((2, 20)) + 1j * rng.standard_normal((2, 20))
+    fac = BK.lstsq_factor(a)
+    x = BK.lstsq_solve(fac, b)
+    assert np.allclose(x, np.linalg.lstsq(a, b, rcond=None)[0])
+    assert np.allclose(BK.lstsq_adjoint(fac, t) @ b, t @ x)
+    cfac = BK.lstsq_factor(a.astype(np.complex128))                  # complex system, real right-hand side
+    assert np.iscomplexobj(BK.lstsq_solve(cfac, b.real))
+
+
+def test_double_layer_rejects_targets_that_are_not_points():
+    m = mesh_from_arrays(*icosphere(0.05, 1))
+    with pytest.raises(ValueError, match="targets"):
+        double_layer(1.0, np.zeros((4, 2)), _elements(m), np.complex128, "analytic")

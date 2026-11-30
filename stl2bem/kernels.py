@@ -88,12 +88,14 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
         raise ValueError(f"unknown integration {integration!r} (analytic or centroid)")
     bk, xp = el.bk, el.bk.xp
     x_all = bk.asarray(targets, dtype=el.real_dtype)
+    if x_all.ndim != 2 or x_all.shape[1] != 3:
+        raise ValueError(f"targets must be a (T, 3) array of points, not {tuple(x_all.shape)}")
     T, N = x_all.shape[0], el.n
     if exclude_self and T != N:
         raise ValueError("exclude_self needs the element centroids as targets")
     M = xp.empty((T, N), dtype=cdtype) if out is None else out
-    if M.shape != (T, N) or M.dtype != np.dtype(cdtype):
-        raise ValueError(f"out must be a ({T}, {N}) array of {np.dtype(cdtype)}")
+    if not isinstance(M, xp.ndarray) or M.shape != (T, N) or M.dtype != np.dtype(cdtype):
+        raise ValueError(f"out must be a ({T}, {N}) {xp.__name__} array of {np.dtype(cdtype)}")
     if bk.gpu and fused:
         from .cuda_kernels import double_layer_gpu, supported
         if supported(el, M):

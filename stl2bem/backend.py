@@ -191,10 +191,13 @@ class Backend:
             _, q, r = fac
             return self._la.solve_triangular(r, q.conj().T @ b, lower=False)
         _, a64, c = fac
+        if a64.dtype.kind != "c" and np.iscomplexobj(b):         # real system, complex right-hand sides
+            return (self.lstsq_solve(fac, b.real) + 1j * self.lstsq_solve(fac, b.imag)).astype(b.dtype, copy=False)
+        out = np.result_type(b.dtype, np.complex64) if a64.dtype.kind == "c" else b.dtype
         b64 = np.asfortranarray(b, dtype=a64.dtype)
         rhs = (_sp_blas.zgemm(1.0, a64, b64, trans_a=2) if a64.dtype.kind == "c"
                else _sp_blas.dgemm(1.0, a64, b64, trans_a=1))                           # A^H b, no copy of A
-        return _sp_la.cho_solve(c, rhs, overwrite_b=True, check_finite=False).astype(b.dtype, copy=False)
+        return _sp_la.cho_solve(c, rhs, overwrite_b=True, check_finite=False).astype(out, copy=False)
 
     def lstsq_adjoint(self, fac, t):
         """W = t A^+ (k, m) for rows t (k, n) of the factored system, so that t x = W b for every right-hand side b:
@@ -211,6 +214,8 @@ class Backend:
             _, q, r = fac
             return (q @ self._la.solve_triangular(r, t.conj().T, trans=2, lower=False)).conj().T
         _, a64, c = fac
+        if a64.dtype.kind != "c" and np.iscomplexobj(t):         # real system, complex rows
+            return self.lstsq_adjoint(fac, t.real) + 1j * self.lstsq_adjoint(fac, t.imag)
         z = _sp_la.cho_solve(c, np.asarray(t, dtype=a64.dtype).conj().T, overwrite_b=True, check_finite=False)
         return (a64 @ z).conj().T
 
