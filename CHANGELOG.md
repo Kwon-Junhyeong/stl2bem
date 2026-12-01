@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- **Matrix-free iterative solver.** `--solver iterative` (`solve_table(..., solver="iterative", tol=1e-5,
+  maxiter=1000)`) solves the CBIE + CHIEF system (or the CBIE alone) by LSQR without forming the matrix. Its
+  products with the receiver rows (solves per receiver, the minimum-norm solutions of Aᴴw = tᴴ) or with a block of
+  directions (least squares per direction) are computed on the fly from the same entries as the assembly: on the GPU
+  by fused CUDA kernels that evaluate each entry and accumulate it into up to 16 columns, on the CPU by row tiles
+  that are assembled and discarded. Memory O(N k) for k columns instead of 8 bytes × N²; every iteration still
+  costs O(N²). Least squares with CHIEF rows stops on the normal-equation residual ‖Bᴴr‖/‖Bᴴb‖, because ‖Ax − b‖
+  levels off at the residual of the CHIEF rows. Right preconditioner: incomplete LU of the near-field part of the
+  CBIE block (pairs closer than two mean edges, entries computed on the fly, SuperLU with a minimum-degree
+  ordering). The table stores the iterations, residual estimate, products and convergence of every frequency
+  (`solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`). `estimate_cost(...,
+  solver="iterative", ka_max=...)` and the dry run give memory and time with an estimated iteration count.
+  Burton-Miller is not supported by it. See [docs/method.md](docs/method.md#iterative-solver),
+  `tests/test_iterative.py` and `examples/benchmark/iterative.py`. The direct solver is unchanged: its tables are
+  identical bit for bit.
+
 ## 0.2.2
 
 By default, version 0.2.2 evaluates surface microphones 1 nm above the mesh instead of 1 µm, and it computes the

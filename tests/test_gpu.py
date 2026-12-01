@@ -112,3 +112,77 @@ def test_in_place_qr_solves_a_vector():
     bk = Backend("cupy")
     x = cp.asnumpy(bk.lstsq_solve(bk.lstsq_factor(cp.asarray(a0, order="F")), cp.asarray(b0)))
     assert x.shape == (30,) and np.allclose(x, np.linalg.lstsq(a0, b0, rcond=None)[0])
+
+
+@pytest.mark.parametrize("real, integration, dyn_quad", [(np.float32, "analytic", 1), (np.float32, "analytic", 7),
+                                                         (np.float64, "analytic", 3), (np.float32, "centroid", 1)])
+def test_fused_products_match_the_assembled_matrix(real, integration, dyn_quad):
+    """The matrix-free kernels (A X and A^H Y, entries evaluated on the fly) against the matrix of the assembly
+    kernel, for 1 to 21 columns (two passes of the kernel), CBIE and CHIEF rows and receivers."""
+    import cupy as cp
+    from stl2bem import chief_points
+    from stl2bem.iterative import double_layer_apply
+    from stl2bem.kernels import Elements, double_layer
+    m = _box()
+    N = len(m.tris)
+    pts = chief_points(m, n=6, seed=0, use_gpu=False, verbose=False)
+    bk = Backend("cupy")
+    el = Elements(bk, m.verts, m.tris, m.centroids, m.normals, m.areas, dyn_quad=dyn_quad, real_dtype=real)
+    cdt = np.complex64 if real == np.float32 else np.complex128
+    k = 2 * np.pi * 2500 / 343
+    A = cp.empty((N + len(pts), N), cdt, order="F")
+    double_layer(k, m.centroids, el, cdt, integration, exclude_self=True, out=A[:N])
+    A[cp.arange(N), cp.arange(N)] += 0.5
+    double_layer(k, pts, el, cdt, integration, out=A[N:])
+    A = A.astype(cp.complex128)
+    rec = m.centroids[[0, 5, 9]] + 0.01 * m.normals[[0, 5, 9]]
+    Mr = double_layer(k, rec, el, cdt, integration).astype(cp.complex128)
+    tg = np.vstack([m.centroids, pts])
+    rng = np.random.default_rng(0)
+    tol = 2e-6 if real == np.float32 else 1e-13
+    for cols in (1, 8, 21):
+        X = cp.asarray(rng.standard_normal((N, cols)) + 1j * rng.standard_normal((N, cols)), dtype=cdt)
+        Y = cp.asarray(rng.standard_normal((len(tg), cols)) + 1j * rng.standard_normal((len(tg), cols)), dtype=cdt)
+        for got, ref in ((double_layer_apply(k, tg, el, X, cdt, integration, n_self=N, diag=0.5), A @ X),
+                         (double_layer_apply(k, tg, el, Y, cdt, integration, n_self=N, diag=0.5, adjoint=True),
+                          A.conj().T @ Y),
+                         (double_layer_apply(k, rec, el, X, cdt, integration), Mr @ X)):
+            assert float(cp.abs(got - ref).max()) < tol * float(cp.abs(ref).max()), cols
+
+
+def test_iterative_matches_direct_on_the_gpu(tmp_path):
+    """solver="iterative" on the GPU: a gallery body with sharp edges (star, 3,800 elements) in single precision,
+    tol 1e-5, against the direct solver (agreement 1e-4), per receiver and per direction; a sphere in double
+    precision, tol 1e-10 (agreement 1e-6); and the CPU iterative table."""
+    import h5py
+    from pathlib import Path
+    from stl2bem import (auto_panel_targets, build_mesh, chief_points, mesh_from_arrays, solve_table,
+                         spherical_doa_grid, surface_receivers)
+    from stl2bem.analysis import load_table
+    from stl2bem.shapes import icosphere
+    stl = Path(__file__).resolve().parents[1] / "examples" / "gallery" / "models" / "star.stl"
+    if not stl.exists():
+        pytest.skip("examples/gallery/models/star.stl not found")
+    star = build_mesh(stl, units="mm", verbose=False)
+    sphere = mesh_from_arrays(*icosphere(0.1, 3))
+    doa = spherical_doa_grid(12, 5)[0]
+    for m, freqs, precision, tol, agree, adjs in ((star, [800.0, 9000.0], "single", 1e-5, 1e-4, (True, False)),
+                                                  (sphere, [1200.0], "double", 1e-10, 1e-6, (True,))):
+        rec, w, _ = surface_receivers(auto_panel_targets(m, n=8), m, verbose=False)
+        kw = dict(receivers=rec, receiver_elements=w, precision=precision, verbose=False,
+                  chief_points=chief_points(m, n=20, seed=0, use_gpu=True, verbose=False))
+        ref_fn = tmp_path / "direct.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, str(ref_fn), backend="cupy", **kw)
+        ref = load_table(ref_fn).p
+        for adj in adjs:
+            fn = tmp_path / f"iter{adj}.h5"
+            solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, str(fn), backend="cupy",
+                        solver="iterative", tol=tol, adjoint=adj, **kw)
+            assert np.abs(load_table(fn).p - ref).max() < agree * np.abs(ref).max(), (precision, adj)
+            with h5py.File(fn) as f:
+                assert f["solver_converged"][:].all()
+        if precision == "double":
+            cpu = tmp_path / "cpu.h5"
+            solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, str(cpu), backend="numpy",
+                        solver="iterative", tol=tol, **kw)
+            assert np.abs(load_table(cpu).p - ref).max() < agree * np.abs(ref).max()

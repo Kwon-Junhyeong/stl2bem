@@ -171,15 +171,21 @@ stl2bem assembles the dense matrix once per frequency (on the GPU in one CUDA ke
 on the GPU; normal equations in double precision with Cholesky on the CPU; LU without CHIEF). The microphone values
 are linear in the surface solution, so instead of solving every direction stl2bem solves the transposed system once
 per microphone; each direction then costs one product, and the table is the same up to rounding
-([method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md#solves-per-receiver)). An iterative
-solver with a fast multipole method would need less memory on large meshes, and with solves per microphone only a
-few solves per frequency, but stl2bem does not implement one. The dense matrix sets the mesh size: with CHIEF
+([method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md#solves-per-receiver)). The dense
+matrix sets the mesh size: with CHIEF
 points about 0.7 GB + 8 bytes × N² of GPU memory or 0.5 GB + 40 bytes × N² of RAM for N elements, plus the block
 of directions solved at once; Burton-Miller needs 8 bytes × N² more on the GPU. Time grows as N³; 24,300 elements
 take 6.0 GB. The dry run prints the estimate for the chosen backend
 before a run. On one GPU one frequency with 65,160 directions takes 0.18 s for 4,800 elements and
 0.92 s for 10,800, and a desktop CPU takes 5.5 s for 4,800; version 0.1.1 took 2.6 s, 15 s and 106 s on the same machine
 ([examples/benchmark](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples/benchmark)).
+
+For meshes whose matrix does not fit, `--solver iterative` solves the same system by LSQR without storing it: the
+products with the few microphone rows are computed on the fly (on the GPU in fused CUDA kernels), with an incomplete
+LU of the near-field interactions as preconditioner. Memory then grows as N instead of N², but every iteration still
+costs O(N²) operations, and the number of iterations grows with frequency
+([method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md#iterative-solver)). A fast multipole
+method, which would also bring the time below N², is not implemented.
 
 ## Preparing CAD
 
@@ -245,7 +251,7 @@ keeps the CAD origin.
 
 | path | contents |
 |---|---|
-| `stl2bem/` | the package: `run.py` (command line), `stl_io.py`, `panels.py`, `chief.py`, `kernels.py`, `cuda_kernels.py` (GPU assembly), `bem_core.py`, `backend.py`, `prep.py` (`stl2bem-prep`), `analysis.py`, `analytic.py`, `shapes.py`, `sofa.py`, `viz.py` |
+| `stl2bem/` | the package: `run.py` (command line), `stl_io.py`, `panels.py`, `chief.py`, `kernels.py`, `cuda_kernels.py` (GPU assembly and matrix-free products), `bem_core.py`, `iterative.py` (matrix-free LSQR), `backend.py`, `prep.py` (`stl2bem-prep`), `analysis.py`, `analytic.py`, `shapes.py`, `sofa.py`, `viz.py` |
 | `examples/` | gallery, rigid-sphere validation, bempp-cl cross-check, benchmark; each writes the numbers it reports |
 | `docs/` | `method.md` (equations), `validation.md` (all results), and the images in `docs/img` |
 | `tests/` | CPU tests run by continuous integration; `test_gpu.py` runs where a GPU is available |

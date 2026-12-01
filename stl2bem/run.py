@@ -99,6 +99,11 @@ def build_parser():
     g.add_argument("--solve_per", default="auto", choices=["auto", "receiver", "direction"],
                    help="one solve per receiver (transposed system) or per direction; auto: per receiver when "
                         "there are fewer receivers than directions")
+    g.add_argument("--solver", default="direct", choices=["direct", "iterative"],
+                   help="direct: assemble and factorize the matrix (memory ~ N^2); iterative: matrix-free LSQR with a "
+                        "near-field preconditioner (memory ~ N, see docs/method.md)")
+    g.add_argument("--tol", type=float, default=1e-5, help="relative residual of --solver iterative")
+    g.add_argument("--maxiter", type=_positive_int, default=1000, help="iterations per solve of --solver iterative")
     g.add_argument("--tile", type=int, default=None, help=argparse.SUPPRESS)
 
     g = p.add_argument_group("output")
@@ -114,6 +119,10 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     t0 = time.time()
     name = args.name or Path(args.stl).stem
+    if args.solver == "iterative" and args.formulation != "chief":
+        raise SystemExit("--solver iterative solves the CHIEF formulation (or --no_chief), not Burton-Miller")
+    if args.solver == "iterative" and not 0 < args.tol < 1:
+        raise SystemExit(f"--tol must lie between 0 and 1, not {args.tol:g}")
     use_chief = not args.no_chief and args.formulation == "chief"
     precision = args.precision or ("double" if args.dtype == "c128" else "single")
     if args.sofa:
@@ -189,16 +198,23 @@ def main(argv=None):
                         adjoint={"auto": None, "receiver": True, "direction": False}[args.solve_per],
                         formulation=args.formulation, budget_mb=args.budget_mb,
                         n_free=int(sources is None and float(freqs[0]) == 0.0),       # 0 Hz plane waves cost nothing
-                        incidence="plane" if sources is None else "point")
+                        incidence="plane" if sources is None else "point", solver=args.solver,
+                        ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter)
     t = est["seconds"]
     when = f"{t:.0f} s" if t < 120 else (f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
     print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, file ~ {est['file_mb']:.0f} MB, "
           f"solves per {'receiver' if est['adjoint'] else 'direction'}, time ~ {when} "
           f"({'RTX 4060 Ti' if bk.gpu else '20-thread CPU'} reference; fewer --n_az/--n_el or --nfft is faster)")
+    if args.solver == "iterative":
+        print(f"             iterative solver: ~{est['iterations']:.0f} LSQR iterations per solve on average (an "
+              f"estimate: the real count depends on the body and on interior resonances), {est['columns']} "
+              f"column(s) per solve; near-field preconditioner ~ {est['nearfield_gb']:.2f} GB of RAM")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
+        grows = ("linearly with the element count" if args.solver == "iterative"
+                 else "with the square of the element count; --solver iterative needs memory ~ N")
         print(f"  [WARN] free GPU memory {free:.1f} GB < estimate {est['gpu_gb']:.1f} GB: use fewer elements "
-              f"or a smaller --doa_chunk (memory grows with the square of the element count)")
+              f"or a smaller --doa_chunk (memory grows {grows})")
 
     out = Path(args.out)
     if out.suffix == ".h5":
@@ -232,7 +248,8 @@ def main(argv=None):
                 doa_chunk=args.doa_chunk, precision=precision, backend=bk.name, integration=args.integration,
                 dyn_quad=args.dyn_quad, formulation=args.formulation, budget_mb=args.budget_mb,
                 extra_metadata=meta, resume=args.resume,
-                adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per])
+                adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
+                solver=args.solver, tol=args.tol, maxiter=args.maxiter)
 
     written = [out_path]
     if args.free_field:

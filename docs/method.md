@@ -127,6 +127,79 @@ frequency instead of D. It is chosen when there are fewer receivers than directi
 fit the memory budget (`adjoint="auto"`, `--solve_per auto`); field maps with many points are solved per direction.
 Both give the same table up to rounding (validation.md#performance). Only receiver rows are stored.
 
+## Iterative solver
+
+`--solver iterative` (`solve_table(..., solver="iterative", tol=1e-5, maxiter=1000)`) solves the same discrete
+system without forming it. With m = N + N_c rows (N_c CHIEF points), A = [½I + M; M_c] is m×N.
+
+**Formulation.** Per direction the solution is the least-squares solution x of A x = b. Per receiver the rows of
+W = t A⁺ are the minimum-norm solutions of
+
+    Aᴴ w_r = t_rᴴ ,        r = 1 … R,
+
+because A has full column rank: this system is consistent, and its minimum-norm solution lies in the range of A,
+where (t A⁺)ᴴ = A (AᴴA)⁻¹ tᴴ lies. Both are solved by LSQR (Paige & Saunders 1982), which needs only products with A
+and Aᴴ. The k right-hand sides of a solve (the R receiver rows, or a block of directions) iterate in lockstep, so
+that each product serves all of them; a column stops taking part in the products when it has converged.
+
+**Products on the fly.** Every product evaluates the entries again, the same entries as the assembly: static part
+exactly by the solid angle, smooth remainder by the 1-, 3- or 7-point rule, zero self term plus the jump ½ on the
+diagonal of the CBIE rows. On the GPU one CUDA kernel computes A X with a thread per row and another Aᴴ Y with a
+thread per element; each thread loops over the other index, evaluates the entry in registers and accumulates it
+into up to 16 columns. The sum is taken in chunks of 64 terms that are then added (two-level summation), so that
+the single-precision rounding error does not grow with N; the loop range is split across thread blocks whose
+partial sums are added at the end. On the CPU, row tiles of the matrix are assembled, multiplied and discarded.
+A product costs m·N entry evaluations and m·N·k multiply-adds, and needs O((m + N) k) memory. Receivers are
+evaluated the same way (per direction, p = p_inc − M p at the receivers is a product with their rows).
+
+**Stopping rule.** With CHIEF rows the system is inconsistent: ‖A x − b‖ levels off at the residual of the CHIEF
+rows, 10⁻⁵ to 10⁻³ of ‖b‖, so a test on the residual would stop too early or never. The solve per direction stops
+when the normal-equation residual is small,
+
+    ‖Bᴴ r‖ / ‖Bᴴ b‖ ≤ tol,        r = b − B y,  B = A P⁻¹ (preconditioned operator, below),
+
+relative to its starting value. SciPy's `lsqr(atol=...)` compares ‖Bᴴ r‖ with atol ‖B‖ ‖r‖ instead (‖B‖ estimated
+in the Frobenius norm), a looser test on these systems. The square CBIE (no CHIEF points) and the solve per receiver
+are consistent and stop on ‖b − B y‖ / ‖b‖ ≤ tol. Both quantities are LSQR's recurrence estimates and cost no extra
+product. With
+single-precision products the true residual levels off near 10⁻⁶; tol = 10⁻⁵ (default) is above that, smaller
+tolerances need `--precision double`.
+
+**Preconditioner.** Right preconditioning by P, an incomplete LU factorization of the near-field matrix S:
+
+    S_ij = A_ij  for elements i ≠ j whose centroids are closer than 2 mean edges,        S_ii = ½,
+
+about 35 entries per row. Per direction LSQR solves min ‖A P⁻¹ y − b‖ and x = P⁻¹ y. Per receiver it solves
+P⁻ᴴ Aᴴ w = P⁻ᴴ tᴴ, which has the same solutions as Aᴴ w = tᴴ, so LSQR started from zero still returns the
+minimum-norm one. The entries of S are computed for the near pairs only (the same formulas, no N² array), the
+factorization is SuperLU's incomplete LU (`scipy.sparse.linalg.spilu`, drop tolerance 10⁻³, fill factor 1,
+minimum-degree ordering of S + Sᵀ; the factors hold about as many entries as S) on the CPU, and each application
+moves the k columns to the CPU and back.
+S holds the strongest interactions, between neighbors across sharp edges and the two faces of thin parts; on smooth
+bodies it changes little. Diagonal (Jacobi) scaling would do nothing: the CBIE diagonal is exactly ½.
+
+**Cost.** Per frequency, with k columns per solve (k = R per receiver; per direction a block of directions sized by
+`budget_mb`), n_it iterations and s = 1 in single, 2 in double precision:
+
+| | |
+|---|---|
+| time | setup O(N) (near-field entries and ILU) + n_it × 2 products × (m N evaluations + m N k multiply-adds) + n_it × 2 preconditioner solves O(35 N k) |
+| GPU memory | Krylov vectors (double precision) and product buffers 16 (3m + 5N) k + 16 s (m + N + R) k bytes, receiver rows and W 8 s R (N + m) bytes, the directions evaluated at once (limited by `budget_mb`); no N² term |
+| RAM | near-field matrix and its factors, about 2 kB per element |
+
+The iteration count grows with ka and near the interior resonances of the body; `estimate_cost` and the dry run use
+12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), an estimate. The table stores the actual count,
+the final residual estimate, the number of products and whether every solve converged for each frequency
+(`solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`).
+
+**Direct or iterative.** The direct solver pays one factorization, O(N³) time and 8 N² bytes, after which each
+receiver or direction is cheap; while the matrix fits the device it is usually as fast or faster. The iterative
+solver replaces the factorization by n_it × 2 products of O(N²) time each and needs no N² memory, so it reaches
+meshes far beyond the memory limit of the direct solver, but its time still grows as N² per product (there is no
+fast multipole method), and a solve per direction is a full iterative solve for every block of directions. It
+covers CBIE + CHIEF and the CBIE alone, not Burton-Miller, whose hypersingular kernel would cost several times more
+per product and has no fused kernel.
+
 ## Burton-Miller (experimental option)
 
 `--formulation burton-miller` (`solve_table(..., formulation="burton-miller")`) replaces CHIEF by the
@@ -186,13 +259,15 @@ A and AᴴA in double). Time per frequency grows as N³ (factorization) + R·N·
 (N²·D when solving per direction). Memory for N elements with CHIEF points (single precision): GPU about 0.7 GB +
 8 bytes × N², CPU about 0.5 GB + 40 bytes × N², plus the block of directions solved at once; Burton-Miller needs
 8 bytes × N² more on the GPU (`estimate_cost`, validation.md#performance). 24,300 elements take 6.0 GB.
-Large bodies at high frequencies need fast multipole methods
-(e.g. NumCalc in Mesh2HRTF), which this package does not implement. With the solves per receiver, an iterative
-solver on such a method would also need only R solves per frequency.
+The iterative solver (above) needs no N² memory but still O(N²) time per product. Large
+bodies at high frequencies need fast multipole methods (e.g. NumCalc in Mesh2HRTF), which this package does not
+implement; with the solves per receiver, such a method would also need only R solves per frequency.
 
 ## References
 
 * H. A. Schenck, "Improved integral formulation for acoustic radiation problems", J. Acoust. Soc. Am. 44(1), 1968.
+* C. C. Paige, M. A. Saunders, "LSQR: an algorithm for sparse linear equations and sparse least squares", ACM
+  Trans. Math. Softw. 8(1), 1982.
 * A. Van Oosterom, J. Strackee, "The solid angle of a plane triangle", IEEE Trans. Biomed. Eng. 30(2), 1983.
 * D. A. Dunavant, "High degree efficient symmetrical Gaussian quadrature rules for the triangle",
   Int. J. Numer. Meth. Eng. 21, 1985.
