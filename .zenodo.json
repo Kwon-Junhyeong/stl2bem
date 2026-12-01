@@ -1,0 +1,19 @@
+{
+  "title": "stl2bem: sound scattering by rigid objects from STL files",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "mit-license",
+  "creators": [
+    {
+      "name": "Kwon, Junhyeong"
+    }
+  ],
+  "keywords": [
+    "acoustics",
+    "boundary element method",
+    "scattering",
+    "microphone array",
+    "array manifold"
+  ],
+  "description": "<p>stl2bem uses the boundary element method to compute the total sound pressure at microphones on a rigid object in free space. It takes a closed STL mesh with specified units and microphone positions, and computes the complex pressure over frequency for a grid of plane-wave directions or a set of point-source positions. It stores the responses in HDF5 and can export them to SOFA (AES69).</p>\n<p>The default boundary integral formulation uses constraints at interior points (CHIEF) where the geometry allows. It integrates the static part of the double-layer kernel exactly and evaluates microphones at their projected positions on the surface. An experimental Burton–Miller formulation is also available.</p>\n<p>For a rigid-sphere field map (5,120 triangles, wavenumber times radius 3.7), the median absolute pressure difference from the exact series solution was 8.6 × 10<sup>−4</sup> of the incident amplitude. Differences were larger near the sphere surface. Across field slices for six CAD models, median differences from the independent BEM library bempp-cl were about 0.01–0.4%, normalized by the larger of the reference pressure magnitude and the incident amplitude.</p>\n<p>The dense system matrix requires memory proportional to the square of the number of mesh elements. Factoring it at each frequency takes work proportional to the cube of that count, and processing more source directions or positions adds work. The command-line dry run checks the mesh and estimates memory use and runtime. The solver runs on a CPU with NumPy and SciPy or on an NVIDIA GPU with CuPy.</p>\n<p>See the <a href=\"https://github.com/Kwon-Junhyeong/stl2bem#readme\">README for usage</a>, the <a href=\"https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md\">validation notes</a>, and the <a href=\"https://github.com/Kwon-Junhyeong/stl2bem/blob/main/CHANGELOG.md\">changelog</a>. Cite the DOI of the version you used. The <a href=\"https://doi.org/10.5281/zenodo.24376763\">concept DOI</a> identifies stl2bem across versions.</p>"
+}
