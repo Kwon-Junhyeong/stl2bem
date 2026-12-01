@@ -14,9 +14,14 @@
 
 ## 0.2.1
 
-Time per frequency, benchmark body with 8 microphones ([examples/benchmark/profile.json](examples/benchmark/profile.json)):
-GPU (RTX 4060 Ti), 10,800 elements: 15.2 s → 0.92 s with 65,160 directions, 5.9 s → 0.81 s with 6,840. CPU
-(20 threads), 7,500 elements, 65,160 directions: 232 s → 12.8 s. The tables are the same up to rounding.
+Version 0.2.1 can solve once per microphone at each frequency and reuse those solves across source directions. In
+double-precision CPU tests in v0.2.1, the saved results from the per-microphone and per-direction solves differed by
+less than 10⁻⁹ of the largest reference magnitude. In a 1 kHz benchmark on a box with 8 microphones, the default
+solver reduced time per frequency by factors of about 7–17 on the GPU and 5–19 on the CPU compared with v0.1.1. Both
+backends were profiled with 4,800 and 7,500 triangles, and the GPU was also profiled with 10,800. Each mesh was tested
+with 6,840 and 65,160 plane-wave directions. The hardware was an RTX 4060 Ti and an Intel Core i5-13500 (20 threads).
+See the [solver validation](docs/validation.md#performance) and
+[timing profiles](examples/benchmark/profile.json).
 
 - **One solve per microphone.** The microphone values are linear in the surface solution, so the transposed system
   is solved once per microphone, W = t A⁺, and every direction costs one product W b instead of a solve. Chosen
