@@ -23,6 +23,8 @@ The residuals are LSQR's recurrence estimates. With single-precision products th
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import math
 import time
 
@@ -123,6 +125,23 @@ def pair_entries(k: float, el, rows, cols, cdtype, integration: str = "analytic"
     return out
 
 
+@functools.lru_cache(maxsize=1)
+def _blas_controller():
+    try:
+        from threadpoolctl import ThreadpoolController
+        return ThreadpoolController()
+    except Exception:                                 # threadpoolctl is optional
+        return None
+
+
+def _one_blas_thread():
+    """Context with BLAS limited to one thread (if threadpoolctl is installed). SuperLU calls BLAS on small blocks,
+    where more threads only add overhead: on a busy multi-core machine the incomplete factorization took 7 times
+    longer with all threads."""
+    ctl = _blas_controller()
+    return ctl.limit(limits=1, user_api="blas") if ctl is not None else contextlib.nullcontext()
+
+
 class NearFieldILU:
     """Right preconditioner P ~ the near-field part S of the CBIE block 1/2 I + M: S[i, j] = A[i, j] for the given
     element pairs and the diagonal 1/2; incomplete LU (scipy spilu) in double precision on the CPU.
@@ -140,7 +159,8 @@ class NearFieldILU:
         S = sp.csc_matrix((np.concatenate([np.full(N, 0.5, np.complex128), vals]),
                            (np.concatenate([diag, rows]), np.concatenate([diag, cols]))), shape=(N, N))
         self.nnz_per_row = S.nnz / max(N, 1)
-        self.ilu = spla.spilu(S, drop_tol=drop_tol, fill_factor=fill_factor, permc_spec=ordering)
+        with _one_blas_thread():
+            self.ilu = spla.spilu(S, drop_tol=drop_tol, fill_factor=fill_factor, permc_spec=ordering)
         self.fill = (self.ilu.L.nnz + self.ilu.U.nnz) / max(S.nnz, 1)
         self.bk = el.bk
         self.seconds = time.perf_counter() - t0
@@ -150,8 +170,9 @@ class NearFieldILU:
         # some SciPy builds (seen with trans="N" and 60 columns)
         v = np.asarray(self.bk.asnumpy(V), dtype=np.complex128)
         out = np.empty_like(v)
-        for c0 in range(0, v.shape[1], 8):
-            out[:, c0:c0 + 8] = self.ilu.solve(np.asfortranarray(v[:, c0:c0 + 8]), trans=trans)
+        with _one_blas_thread():
+            for c0 in range(0, v.shape[1], 8):
+                out[:, c0:c0 + 8] = self.ilu.solve(np.asfortranarray(v[:, c0:c0 + 8]), trans=trans)
         return self.bk.asarray(out)
 
     def solve(self, V):

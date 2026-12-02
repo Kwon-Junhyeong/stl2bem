@@ -118,9 +118,9 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
 
 def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
     """Rough LSQR iterations of one solve with the near-field preconditioner at ka (k times half the largest
-    dimension of the body): (12 + 3 ka) at tol = 1e-5, proportional to log(1/tol). An estimate from the gallery and
-    sphere runs of examples/benchmark/iterative.py: smooth bodies need fewer, frequencies close to an interior
-    resonance up to about twice as many."""
+    dimension of the body): (12 + 3 ka) at tol = 1e-5, proportional to log(1/tol). An estimate from the runs of
+    examples/benchmark/iterative.py: it fits the gallery star, a sphere needs about half; bodies with thin walls need
+    several times more (the gallery boat: 85 at 1 kHz, 300-400 at 6 kHz; docs/method.md#iterative-solver)."""
     return (12.0 + 3.0 * max(float(ka), 0.0)) * math.log10(1.0 / tol) / 5.0
 
 

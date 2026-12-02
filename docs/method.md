@@ -130,75 +130,62 @@ Both give the same table up to rounding (validation.md#performance). Only receiv
 ## Iterative solver
 
 `--solver iterative` (`solve_table(..., solver="iterative", tol=1e-5, maxiter=1000)`) solves the same discrete
-system without forming it. With m = N + N_c rows (N_c CHIEF points), A = [½I + M; M_c] is m×N.
+system without forming it. A = [½I + M; M_c] has m = N + N_c rows (N_c CHIEF points).
 
-**Formulation.** Per direction the solution is the least-squares solution x of A x = b. Per receiver the rows of
-W = t A⁺ are the minimum-norm solutions of
+**Formulation.** Per direction x is the least-squares solution of A x = b. Per receiver the rows of W = t A⁺ are the
+minimum-norm solutions of Aᴴ w_r = t_rᴴ (A has full column rank, so the system is consistent, and (t A⁺)ᴴ =
+A (AᴴA)⁻¹ tᴴ lies in the range of A). Both are solved by LSQR (Paige & Saunders 1982), which needs only products
+with A and Aᴴ. The k right-hand sides of a solve (the R receiver rows, or a block of directions) iterate in
+lockstep so that each product serves all of them; converged columns drop out of the products.
 
-    Aᴴ w_r = t_rᴴ ,        r = 1 … R,
+**Products on the fly.** Each product evaluates the entries again, exactly as the assembly does (solid angle,
+1/3/7-point remainder, zero self term plus ½). On the GPU a CUDA kernel computes A X with a thread per row, another
+Aᴴ Y with a thread per element; each thread loops over the other index and accumulates the entries into up to 16
+columns, summing in chunks of 64 terms (two-level summation) so that the single-precision rounding error does not
+grow with N. On the CPU, row tiles are assembled, multiplied and discarded. A product costs m N entry evaluations
+plus m N k multiply-adds and O((m + N) k) memory. Receivers per direction (p = p_inc − M p) are products too.
 
-because A has full column rank: this system is consistent, and its minimum-norm solution lies in the range of A,
-where (t A⁺)ᴴ = A (AᴴA)⁻¹ tᴴ lies. Both are solved by LSQR (Paige & Saunders 1982), which needs only products with A
-and Aᴴ. The k right-hand sides of a solve (the R receiver rows, or a block of directions) iterate in lockstep, so
-that each product serves all of them; a column stops taking part in the products when it has converged.
+**Stopping rule.** With CHIEF rows the system is inconsistent and ‖A x − b‖ levels off at the residual of the CHIEF
+rows (10⁻⁵ to 10⁻³ of ‖b‖), so the solve per direction stops on the normal-equation residual relative to its start,
 
-**Products on the fly.** Every product evaluates the entries again, the same entries as the assembly: static part
-exactly by the solid angle, smooth remainder by the 1-, 3- or 7-point rule, zero self term plus the jump ½ on the
-diagonal of the CBIE rows. On the GPU one CUDA kernel computes A X with a thread per row and another Aᴴ Y with a
-thread per element; each thread loops over the other index, evaluates the entry in registers and accumulates it
-into up to 16 columns. The sum is taken in chunks of 64 terms that are then added (two-level summation), so that
-the single-precision rounding error does not grow with N; the loop range is split across thread blocks whose
-partial sums are added at the end. On the CPU, row tiles of the matrix are assembled, multiplied and discarded.
-A product costs m·N entry evaluations and m·N·k multiply-adds, and needs O((m + N) k) memory. Receivers are
-evaluated the same way (per direction, p = p_inc − M p at the receivers is a product with their rows).
+    ‖Bᴴ r‖ / ‖Bᴴ b‖ ≤ tol,        r = b − B y,  B = A P⁻¹ (preconditioned, below);
 
-**Stopping rule.** With CHIEF rows the system is inconsistent: ‖A x − b‖ levels off at the residual of the CHIEF
-rows, 10⁻⁵ to 10⁻³ of ‖b‖, so a test on the residual would stop too early or never. The solve per direction stops
-when the normal-equation residual is small,
-
-    ‖Bᴴ r‖ / ‖Bᴴ b‖ ≤ tol,        r = b − B y,  B = A P⁻¹ (preconditioned operator, below),
-
-relative to its starting value. SciPy's `lsqr(atol=...)` compares ‖Bᴴ r‖ with atol ‖B‖ ‖r‖ instead (‖B‖ estimated
-in the Frobenius norm), a looser test on these systems. The square CBIE (no CHIEF points) and the solve per receiver
-are consistent and stop on ‖b − B y‖ / ‖b‖ ≤ tol. Both quantities are LSQR's recurrence estimates and cost no extra
-product. With
-single-precision products the true residual levels off near 10⁻⁶; tol = 10⁻⁵ (default) is above that, smaller
+SciPy's `lsqr(atol=...)` compares ‖Bᴴ r‖ with atol ‖B‖ ‖r‖ instead, a looser test on these systems. The square CBIE
+(no CHIEF points) and the solve per receiver are consistent and stop on ‖b − B y‖ / ‖b‖ ≤ tol. Both are LSQR's
+recurrence estimates (no extra product). Single-precision products level the true residual off near 10⁻⁶: smaller
 tolerances need `--precision double`.
 
-**Preconditioner.** Right preconditioning by P, an incomplete LU factorization of the near-field matrix S:
+**Preconditioner.** Right preconditioning by an incomplete LU of the near-field matrix S, S_ij = A_ij for elements
+whose centroids are closer than 2 mean edges (about 35 per row) and S_ii = ½: LSQR on A P⁻¹ with x = P⁻¹ y per
+direction, on P⁻ᴴ Aᴴ w = P⁻ᴴ tᴴ per receiver (same solutions as Aᴴ w = tᴴ, so LSQR from zero still returns the
+minimum-norm one). Only the near pairs are evaluated; the factorization is SuperLU's `spilu` on the CPU (drop
+tolerance 10⁻³, fill factor 1, minimum-degree ordering of S + Sᵀ: factors about as large as S), and each
+application moves the k columns to the CPU and back. It cut the iterations by 20-45 % on the gallery star and
+changes nothing on a sphere. Jacobi scaling would do nothing (the CBIE diagonal is exactly ½).
 
-    S_ij = A_ij  for elements i ≠ j whose centroids are closer than 2 mean edges,        S_ii = ½,
-
-about 35 entries per row. Per direction LSQR solves min ‖A P⁻¹ y − b‖ and x = P⁻¹ y. Per receiver it solves
-P⁻ᴴ Aᴴ w = P⁻ᴴ tᴴ, which has the same solutions as Aᴴ w = tᴴ, so LSQR started from zero still returns the
-minimum-norm one. The entries of S are computed for the near pairs only (the same formulas, no N² array), the
-factorization is SuperLU's incomplete LU (`scipy.sparse.linalg.spilu`, drop tolerance 10⁻³, fill factor 1,
-minimum-degree ordering of S + Sᵀ; the factors hold about as many entries as S) on the CPU, and each application
-moves the k columns to the CPU and back.
-S holds the strongest interactions, between neighbors across sharp edges and the two faces of thin parts; on smooth
-bodies it changes little. Diagonal (Jacobi) scaling would do nothing: the CBIE diagonal is exactly ½.
-
-**Cost.** Per frequency, with k columns per solve (k = R per receiver; per direction a block of directions sized by
-`budget_mb`), n_it iterations and s = 1 in single, 2 in double precision:
+**Cost.** Per frequency, with n_it iterations and s = 1 (single) or 2 (double precision):
 
 | | |
 |---|---|
-| time | setup O(N) (near-field entries and ILU) + n_it × 2 products × (m N evaluations + m N k multiply-adds) + n_it × 2 preconditioner solves O(35 N k) |
-| GPU memory | Krylov vectors (double precision) and product buffers 16 (3m + 5N) k + 16 s (m + N + R) k bytes, receiver rows and W 8 s R (N + m) bytes, the directions evaluated at once (limited by `budget_mb`); no N² term |
-| RAM | near-field matrix and its factors, about 2 kB per element |
+| time | setup O(N) + n_it × 2 × (m N entry evaluations + m N k multiply-adds + a preconditioner solve O(35 N k)) |
+| GPU memory | 16 (3m + 5N) k + 16 s (m + N + R) k bytes (Krylov vectors in double precision, product buffers) + 8 s R (N + m) (receiver rows and W) + the directions evaluated at once (limited by `budget_mb`); no N² term |
+| RAM | near-field matrix and factors, about 2 kB per element |
 
-The iteration count grows with ka and near the interior resonances of the body; `estimate_cost` and the dry run use
-12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), an estimate. The table stores the actual count,
-the final residual estimate, the number of products and whether every solve converged for each frequency
+**Iterations.** They grow with ka (a = half the largest dimension) and near interior resonances; `estimate_cost`
+and the dry run assume 12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), which fits the gallery star
+and overestimates a sphere. Thin walls need many more: the gallery boat (walls down to 1.4 mm, mean edge 3.8 mm) took
+85 iterations at 1 kHz and 300-400 at 6 kHz, alike with 0, 20 or 60 CHIEF points and with an exact LU of S. LSQR
+follows the spread of the singular values, which nearly coincident faces widen; restarted GMRES needed 5-15 times
+fewer products on the square CBIE of the same body but does not solve the CHIEF least-squares problem and is not
+implemented. The table stores, per frequency, the iterations, final residual estimate, products and convergence
 (`solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`).
 
-**Direct or iterative.** The direct solver pays one factorization, O(N³) time and 8 N² bytes, after which each
-receiver or direction is cheap; while the matrix fits the device it is usually as fast or faster. The iterative
-solver replaces the factorization by n_it × 2 products of O(N²) time each and needs no N² memory, so it reaches
-meshes far beyond the memory limit of the direct solver, but its time still grows as N² per product (there is no
-fast multipole method), and a solve per direction is a full iterative solve for every block of directions. It
-covers CBIE + CHIEF and the CBIE alone, not Burton-Miller, whose hypersingular kernel would cost several times more
-per product and has no fused kernel.
+**Direct or iterative.** The direct solver pays one O(N³) factorization and 8 N² bytes, after which receivers and
+directions are cheap; while the matrix fits it is usually as fast or faster, and it is the better choice for
+thin-walled bodies. The iterative solver needs no N² memory and reaches far larger meshes, but each product still
+costs O(N²) (no fast multipole method), and solving per direction repeats the iterations for every block of
+directions. Burton-Miller is not supported: its hypersingular kernel has no fused product kernel and would cost
+several times more per product.
 
 ## Burton-Miller (experimental option)
 
