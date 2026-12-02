@@ -8,7 +8,7 @@ from stl2bem import chief_points, estimate_cost, mesh_from_arrays, rigid_sphere,
 from stl2bem import surface_receivers
 from stl2bem.analysis import load_table
 from stl2bem.backend import Backend
-from stl2bem.iterative import (IterativeSystem, NearFieldILU, double_layer_apply, lsqr, mean_edge,
+from stl2bem.iterative import (IterativeSystem, NearFieldILU, double_layer_apply, gmres, lsqr, mean_edge,
                                nearfield_pairs, pair_entries)
 from stl2bem.kernels import Elements, double_layer
 from stl2bem.shapes import box, icosphere
@@ -80,10 +80,12 @@ def test_preconditioner_is_the_near_field_matrix():
     assert np.allclose(P.solve(S @ v), v) and np.allclose(P.solve_h(S.conj().T @ v), v)
 
 
+@pytest.mark.parametrize("krylov", ["lsqr", "gmres"])
 @pytest.mark.parametrize("case", ["surface", "cbie", "field", "element", "point sources"])
-def test_iterative_matches_direct(tmp_path, case):
+def test_iterative_matches_direct(tmp_path, case, krylov):
     """Tables of the iterative solver against the direct one, solves per receiver and per direction: in double
-    precision (tol 1e-10) to the rounding of the stored complex64 table, in single precision (tol 1e-5) to 1e-4."""
+    precision (tol 1e-10) to the rounding of the stored complex64 table, in single precision (tol 1e-5) to 1e-4.
+    LSQR solves the CHIEF least squares, GMRES the square CBIE: its reference is the direct CBIE alone."""
     m = _box()
     rec, w, _ = surface_receivers(m.verts[[0, 7, 30, 55]] * 1.0, m, verbose=False)
     doa = spherical_doa_grid(12, 5)[0]
@@ -94,16 +96,17 @@ def test_iterative_matches_direct(tmp_path, case):
           "element": dict(panel_indices=np.array([0, 25, 90]), chief_points=pts),
           "point sources": dict(receivers=rec, receiver_elements=w, chief_points=pts, sources=doa[:20] * 0.4)}[case]
     d = None if case == "point sources" else doa
+    ref_kw = dict(kw, use_chief=False, chief_points=None) if krylov == "gmres" else kw
     for precision, tol, agree in (("double", 1e-10, 1e-6), ("single", 1e-5, 1e-4)):
         fn = tmp_path / f"direct_{precision}.h5"
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [0.0, 600.0, 1400.0], d, str(fn),
-                    backend="numpy", precision=precision, verbose=False, **kw)
+                    backend="numpy", precision=precision, verbose=False, **ref_kw)
         ref = load_table(fn).p
         for adj in (True, False):
             fn = tmp_path / f"iter_{precision}_{adj}.h5"
             solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [0.0, 600.0, 1400.0], d, str(fn),
                         backend="numpy", precision=precision, verbose=False, adjoint=adj, solver="iterative", tol=tol,
-                        **kw)
+                        krylov=krylov, **kw)
             p = load_table(fn).p
             assert np.abs(p - ref).max() < agree * np.abs(ref).max(), (precision, adj)
             with h5py.File(fn) as f:
@@ -112,6 +115,73 @@ def test_iterative_matches_direct(tmp_path, case):
                 assert (f["solver_iterations"][1:] > 0).all() and (f["solver_products"][1:] > 0).all()
                 if case != "point sources":                    # 0 Hz plane waves are not solved
                     assert f["solver_iterations"][0] == -1
+                assert (f["solver_krylov"][1:] == krylov.encode()).all()
+                assert np.isnan(f["solver_chief_residual"][1:]).all() == (krylov == "lsqr" or case == "cbie")
+
+
+def test_gmres_solves_square_systems():
+    rng = np.random.default_rng(3)
+    A = rng.standard_normal((80, 80)) + 1j * rng.standard_normal((80, 80)) + 20 * np.eye(80)
+    b = rng.standard_normal((80, 3)) + 1j * rng.standard_normal((80, 3))
+    b[:, 1] = 0
+    for restart in (5, 100):                                            # restarted and not
+        x, its, res, prods = gmres(lambda V: A @ V, b, 1e-12, 500, restart, np)
+        assert np.allclose(x, np.linalg.solve(A, b), rtol=1e-10, atol=1e-12)
+        assert its[1] == 0 and (res <= 1e-12).all()
+
+
+def test_automatic_krylov_choice(tmp_path, monkeypatch):
+    """auto: LSQR for a body without thin walls, GMRES without CHIEF points; with thin walls and CHIEF points GMRES,
+    except where the probe solution misses the CHIEF rows (here forced on a sphere at its first interior resonance,
+    ka = pi, where the CBIE alone is wrong): LSQR there, and the table matches the direct CHIEF solution."""
+    from stl2bem import iterative
+    a = 0.1
+    m = mesh_from_arrays(*icosphere(a, 3))
+    rec, w, _ = surface_receivers(m.verts[[0, 40, 300]] * 1.0, m, verbose=False)
+    doa = spherical_doa_grid(12, 5)[0]
+    pts = chief_points(m, n=12, seed=0, use_gpu=False, verbose=False)
+    freqs = [k * 343 / (2 * np.pi * a) for k in (1.0, np.pi)]
+    kw = dict(receivers=rec, receiver_elements=w, backend="numpy", precision="double", verbose=False)
+
+    def run(name, **extra):
+        fn = tmp_path / f"{name}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, str(fn), **kw, **extra)
+        with h5py.File(fn) as f:
+            return load_table(fn).p, f["solver_krylov"][:] if "solver_krylov" in f else None, dict(f.attrs)
+
+    p, used, attrs = run("auto", chief_points=pts, solver="iterative", tol=1e-10)
+    assert attrs["thin_fraction"] == 0 and (used == b"lsqr").all()
+    _, used, _ = run("cbie", use_chief=False, solver="iterative", tol=1e-10)
+    assert (used == b"gmres").all()
+    monkeypatch.setattr(iterative, "THIN_FRACTION", 0.0)                 # treat the sphere as thin-walled
+    p, used, _ = run("thin", chief_points=pts, solver="iterative", tol=1e-10)
+    assert list(used) == [b"gmres", b"lsqr"]
+    ref, _, _ = run("direct", chief_points=pts)
+    assert np.abs(p[:, :, 1] - ref[:, :, 1]).max() < 1e-6 * np.abs(ref).max()          # LSQR at the resonance
+    assert np.abs(p[:, :, 0] - ref[:, :, 0]).max() < 1e-4 * np.abs(ref).max()          # CBIE close to CHIEF
+
+
+def test_surface_receivers_do_not_depend_on_the_evaluation_height(tmp_path):
+    """The corrected surface value holds at zero height; with the receiver rows in double precision a nanometre
+    height works in single precision too, and the table no longer depends on it."""
+    a = 0.1
+    m = mesh_from_arrays(*icosphere(a, 2))
+    mics = np.random.default_rng(0).normal(size=(4, 3))
+    mics = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
+    doa = spherical_doa_grid(12, 5)[0]
+    pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
+    p = {}
+    for precision, offset in (("double", 1e-11), ("double", 1e-9), ("single", 1e-9), ("double", 1e-6)):
+        rec, w, _ = surface_receivers(mics, m, offset=offset, verbose=False)
+        fn = tmp_path / f"{precision}{offset}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [3000.0], doa, str(fn), receivers=rec,
+                    receiver_elements=w, chief_points=pts, backend="numpy", precision=precision, verbose=False)
+        p[precision, offset] = load_table(fn).p
+    ref = p["double", 1e-11]
+    scale = np.abs(ref).max()
+    assert np.abs(p["double", 1e-9] - ref).max() < 1e-5 * scale       # the error grows linearly with the height
+    assert np.abs(p["single", 1e-9] - ref).max() < 3e-5 * scale
+    assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale        # the old default height: visibly off
 
 
 def test_iterative_rigid_sphere(tmp_path):
@@ -182,6 +252,8 @@ def test_estimate_cost_of_the_iterative_solver():
             > it[0]["iterations"])
     per_dir = estimate_cost(20000, solver="iterative", ka_max=10.0, adjoint=False, **kw)
     assert not per_dir["adjoint"] and per_dir["seconds"] > it[0]["seconds"]
+    gm = estimate_cost(20000, solver="iterative", ka_max=10.0, krylov="gmres", **kw)
+    assert gm["krylov"] == "gmres" and gm["seconds"] < it[0]["seconds"]   # one product per iteration, not two
     with pytest.raises(ValueError, match="solver"):
         estimate_cost(20000, solver="gmres", **kw)
 

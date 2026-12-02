@@ -186,3 +186,32 @@ def test_iterative_matches_direct_on_the_gpu(tmp_path):
             solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, str(cpu), backend="numpy",
                         solver="iterative", tol=tol, **kw)
             assert np.abs(load_table(cpu).p - ref).max() < agree * np.abs(ref).max()
+
+
+def test_gmres_on_the_gpu_matches_the_direct_cbie(tmp_path):
+    """krylov="gmres" solves the square CBIE (the CHIEF points only feed the probe): on the gallery star it returns the
+    table of the direct solver with the CBIE alone, per receiver and per direction, and records the probe residual."""
+    import h5py
+    from pathlib import Path
+    from stl2bem import auto_panel_targets, build_mesh, chief_points, solve_table, spherical_doa_grid
+    from stl2bem import surface_receivers
+    from stl2bem.analysis import load_table
+    stl = Path(__file__).resolve().parents[1] / "examples" / "gallery" / "models" / "star.stl"
+    if not stl.exists():
+        pytest.skip("examples/gallery/models/star.stl not found")
+    m = build_mesh(stl, units="mm", verbose=False)
+    rec, w, _ = surface_receivers(auto_panel_targets(m, n=8), m, verbose=False)
+    doa = spherical_doa_grid(12, 5)[0]
+    kw = dict(receivers=rec, receiver_elements=w, verbose=False, backend="cupy")
+    ref_fn = tmp_path / "cbie.h5"
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [800.0, 6000.0], doa, str(ref_fn), use_chief=False,
+                **kw)
+    ref = load_table(ref_fn).p
+    pts = chief_points(m, n=20, seed=0, use_gpu=False, verbose=False)
+    for adj in (True, False):
+        fn = tmp_path / f"gmres{adj}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [800.0, 6000.0], doa, str(fn), chief_points=pts,
+                    solver="iterative", krylov="gmres", adjoint=adj, **kw)
+        assert np.abs(load_table(fn).p - ref).max() < 1e-4 * np.abs(ref).max()
+        with h5py.File(fn) as f:
+            assert (f["solver_krylov"][:] == b"gmres").all() and (f["solver_chief_residual"][:] < 1e-2).all()

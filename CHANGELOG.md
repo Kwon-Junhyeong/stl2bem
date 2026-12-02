@@ -19,9 +19,19 @@
   directions, single precision, tol 10⁻⁵) the tables agree with the direct solver to 1.3 × 10⁻⁵ (sphere) and
   8 × 10⁻⁵ (gallery star and boat) of the largest value; a sphere of 202,800 elements took 88-100 s per frequency
   in 0.7 GB of GPU memory, where the matrix alone would take 330 GB. Bodies with thin walls need many iterations
-  (gallery boat: 85-487, up to 13 times the direct time), see
+  (gallery boat: 85-487 with LSQR, up to 13 times the direct time), see
   [docs/validation.md](docs/validation.md#iterative-solver). The direct solver is unchanged: its tables are
   identical bit for bit.
+- **GMRES for the square CBIE and thin walls.** `solve_table(..., solver="iterative", krylov="auto")` (`--krylov`)
+  solves the square CBIE by restarted GMRES (same products and preconditioner) when there are no CHIEF points, or
+  when at least 25 % of the elements lie in thin walls, where LSQR is slow: on the gallery boat, mug and bell
+  GMRES took 14-41, 19-54 and 21-41 iterations where LSQR took 70-717, 94-902 and 91-376. With CHIEF points it
+  first solves a probe field and falls back to LSQR at frequencies where that solution misses the CHIEF rows by
+  more than 2 × 10⁻³ (an interior resonance, where the CBIE alone is wrong). Accepted GMRES tables differed from
+  the CHIEF least-squares ones by at most 6 × 10⁻⁴ of the largest value; on the boat above 6 kHz most frequencies
+  fall back and stay slow. `krylov="lsqr"` or `"gmres"` forces one method. The table records the method and the
+  probe residual per frequency (`solver_krylov`, `solver_chief_residual`). See
+  [docs/method.md](docs/method.md#iterative-solver) and `examples/benchmark/thin_walls.py`.
 
 ## 0.2.2
 

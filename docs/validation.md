@@ -159,6 +159,34 @@ table against the series solution (the direct tables have the same errors to two
   the factorization is cheap and the direct solver is faster.
 * Thin walls slow LSQR down: the boat needs 85-487 iterations, 1.7-13 times the direct time
   ([method.md](method.md#iterative-solver)).
-* 58,800 and 202,800 elements, whose matrices alone would take 28 GB and 330 GB, ran in 0.7 GB. The error against
-  the series solution falls with the element size up to 58,800 elements but hardly from there to 202,800
-  (2.3 × 10⁻⁴ → 1.9 × 10⁻⁴ at ka = π); the cause of this floor was not investigated.
+* 58,800 and 202,800 elements, whose matrices alone would take 28 GB and 330 GB, ran in 0.7 GB.
+* The errors in this table were computed with the microphones 1 µm above the surface (the default then). From
+  58,800 to 202,800 elements they hardly fell (2.3 × 10⁻⁴ → 1.9 × 10⁻⁴ at ka = π). The cause was the height: the
+  corrected surface value holds in the limit of zero height and its error grows linearly with it
+  ([method.md](method.md#discretization)). With 1 nm and the receiver rows in double precision
+  ([results_receiver_height.json](../examples/benchmark/results_receiver_height.json), same runs otherwise) the
+  error follows the square of the element size again:
+
+| elements | ka = π, 1 µm | ka = π, 1 nm | ka = 7.33, 1 µm | ka = 7.33, 1 nm |
+|---|---|---|---|---|
+| 4,800 | 2.04 × 10⁻³ | 2.02 × 10⁻³ | 5.70 × 10⁻³ | 5.60 × 10⁻³ |
+| 10,092 | 1.04 × 10⁻³ | 1.05 × 10⁻³ | 2.85 × 10⁻³ | 2.87 × 10⁻³ |
+| 58,800 | 2.26 × 10⁻⁴ | 1.67 × 10⁻⁴ | 6.02 × 10⁻⁴ | 4.71 × 10⁻⁴ |
+| 202,800 | 1.87 × 10⁻⁴ | 5.02 × 10⁻⁵ | 4.31 × 10⁻⁴ | 1.41 × 10⁻⁴ |
+
+  From 58,800 to 202,800 elements the error now falls by 3.3 at both ka, the ratio of the squared element sizes
+  being 3.4.
+
+Thin walls ([thin_walls.py](../examples/benchmark/thin_walls.py), [thin_walls.json](../examples/benchmark/thin_walls.json),
+360 directions, 8 microphones): LSQR against GMRES on the square CBIE over frequency sweeps, same test conditions.
+
+| body | thin walls | CHIEF points | LSQR iterations | GMRES iterations (accepted) | GMRES vs CHIEF least squares, accepted | rejected frequencies |
+|---|---|---|---|---|---|---|
+| star (3,800) | 8 % | 20 | 13-50 | 7-15 | ≤ 4 × 10⁻⁵ | 8.5, 10.5, 12.5 kHz (up to 2.2 × 10⁻³) |
+| boat (9,912) | 35 % | 20 | 70-717 | 14-41 | ≤ 4.1 × 10⁻⁴ | 5, 6-9.5 kHz (up to 2.7 × 10⁻²) |
+| mug (8,400) | 83 % | 5 | 94-902 | 19-54 | ≤ 1.1 × 10⁻⁴ | 6.5-7.5, 8.5-9.5 kHz (up to 5.6 × 10⁻⁴) |
+| bell (12,012) | 92 % | 7 | 91-376 | 21-41 | ≤ 6.1 × 10⁻⁴ | 6, 6.5 kHz (up to 6.3 × 10⁻⁴) |
+
+"Accepted": the probe solution misses the CHIEF rows by at most 2 × 10⁻³ (`krylov="auto"` keeps GMRES there; the
+star is not thin-walled, so `auto` uses LSQR for it). Total time of the sweeps: boat 220 s with LSQR and 102 s with
+GMRES (19 frequencies), mug 210 s and 39 s, bell 131 s and 31 s.

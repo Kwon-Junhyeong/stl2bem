@@ -72,7 +72,8 @@ def child(args):
         return mem
     cp.cuda.set_allocator(malloc)
     doa, _, _ = spherical_doa_grid(360, 19)
-    kw = dict(backend="cupy", verbose=False, solver=args.solver, tol=args.tol, doa_chunk=args.doa_chunk)
+    kw = dict(backend="cupy", verbose=False, solver=args.solver, tol=args.tol, doa_chunk=args.doa_chunk,
+              budget_mb=args.budget_mb)
     small = mesh_from_arrays(*cube_sphere(6))                           # warm-up: kernels compiled, libraries loaded
     rec, w, _ = surface_receivers(small.verts[:8] * 1.0, small, verbose=False)
     solve_table(small.verts, small.tris, small.centroids, small.normals, small.areas, [1000.0], doa,
@@ -134,6 +135,7 @@ def main():
     ap.add_argument("--solvers", default="direct,iterative")
     ap.add_argument("--tol", type=float, default=1e-5)
     ap.add_argument("--doa_chunk", type=int, default=1024)
+    ap.add_argument("--budget_mb", type=float, default=256.0)
     ap.add_argument("--pool_limit_gb", type=float, default=None, help="limit of CuPy's memory pool (shared GPU)")
     ap.add_argument("--note", default="", help="test conditions to record, e.g. other jobs on the GPU")
     ap.add_argument("--out", default=os.path.join(HERE, "results_iterative.json"))
@@ -156,6 +158,7 @@ def main():
             for solver in args.solvers.split(","):
                 cmd = [sys.executable, os.path.abspath(__file__), "--child", "--mesh", mesh, "--solver", solver,
                        "--freqs", args.freqs, "--tol", str(args.tol), "--doa_chunk", str(args.doa_chunk),
+                       "--budget_mb", str(args.budget_mb),
                        "--tmp", tmp] + (["--pool_limit_gb", str(args.pool_limit_gb)] if args.pool_limit_gb else [])
                 subprocess.run(cmd, check=True)                 # one GPU process at a time
                 res = json.load(open(os.path.join(tmp, f"{solver}.json")))

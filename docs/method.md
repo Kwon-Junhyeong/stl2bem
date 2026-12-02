@@ -129,14 +129,16 @@ Both give the same table up to rounding (validation.md#performance). Only receiv
 
 ## Iterative solver
 
-`--solver iterative` (`solve_table(..., solver="iterative", tol=1e-5, maxiter=1000)`) solves the same discrete
-system without forming it. A = [½I + M; M_c] has m = N + N_c rows (N_c CHIEF points).
+`--solver iterative` (`solve_table(..., solver="iterative", tol=1e-5, maxiter=1000, krylov="auto")`) solves the
+same discrete system without forming it. A = [½I + M; M_c] has m = N + N_c rows (N_c CHIEF points).
 
 **Formulation.** Per direction x is the least-squares solution of A x = b. Per receiver the rows of W = t A⁺ are the
 minimum-norm solutions of Aᴴ w_r = t_rᴴ (A has full column rank, so the system is consistent, and (t A⁺)ᴴ =
 A (AᴴA)⁻¹ tᴴ lies in the range of A). Both are solved by LSQR (Paige & Saunders 1982), which needs only products
-with A and Aᴴ. The k right-hand sides of a solve (the R receiver rows, or a block of directions) iterate in
-lockstep so that each product serves all of them; converged columns drop out of the products.
+with A and Aᴴ. Without CHIEF rows, or by choice (below), the square CBIE C = ½I + M is solved by restarted GMRES
+instead: C x = b per direction, Cᴴ w_r = t_rᴴ per receiver (restart length within `budget_mb`, 10 to 60). The k
+right-hand sides of a solve (the R receiver rows, or a block of directions) iterate in lockstep so that each product
+serves all of them; converged columns drop out of the products.
 
 **Products on the fly.** Each product evaluates the entries again, exactly as the assembly does (solid angle,
 1/3/7-point remainder, zero self term plus ½). On the GPU a CUDA kernel computes A X with a thread per row, another
@@ -145,8 +147,9 @@ columns, summing in chunks of 64 terms (two-level summation) so that the single-
 grow with N. On the CPU, row tiles are assembled, multiplied and discarded. A product costs m N entry evaluations
 plus m N k multiply-adds and O((m + N) k) memory. Receivers per direction (p = p_inc − M p) are products too.
 
-**Stopping rule.** With CHIEF rows the system is inconsistent and ‖A x − b‖ levels off at the residual of the CHIEF
-rows (10⁻⁵ to 10⁻³ of ‖b‖), so the solve per direction stops on the normal-equation residual relative to its start,
+**Stopping rule.** GMRES stops on the true relative residual ‖b − C x‖ / ‖b‖ ≤ tol. With CHIEF rows the system is
+inconsistent and ‖A x − b‖ levels off at the residual of the CHIEF
+rows (10⁻⁵ to 10⁻³ of ‖b‖), so LSQR per direction stops on the normal-equation residual relative to its start,
 
     ‖Bᴴ r‖ / ‖Bᴴ b‖ ≤ tol,        r = b − B y,  B = A P⁻¹ (preconditioned, below);
 
@@ -173,16 +176,36 @@ changes nothing on a sphere. Jacobi scaling would do nothing (the CBIE diagonal 
 
 **Iterations.** They grow with ka (a = half the largest dimension) and near interior resonances; `estimate_cost`
 and the dry run assume 12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), which fits the gallery star
-and overestimates a sphere. Thin walls need many more: the gallery boat (walls down to 1.4 mm, mean edge 3.8 mm) took
-85 iterations at 1 kHz and 300-400 at 6 kHz, alike with 0, 20 or 60 CHIEF points and with an exact LU of S. LSQR
-follows the spread of the singular values, which nearly coincident faces widen; restarted GMRES needed 5-15 times
-fewer products on the square CBIE of the same body but does not solve the CHIEF least-squares problem and is not
-implemented. The table stores, per frequency, the iterations, final residual estimate, products and convergence
-(`solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`).
+and overestimates a sphere. Thin walls make LSQR slow: it follows the spread of the singular values of A, which
+nearly coincident faces widen, whereas GMRES follows the eigenvalues of the second-kind operator. On the gallery
+(examples/benchmark/thin_walls.json) LSQR took 70-717 iterations on the boat, 94-902 on the mug and 91-376 on the
+bell, alike with 0, 20 or 60 CHIEF points and with an exact LU of S; GMRES on the square CBIE took 14-41, 19-54
+and 21-41 at the frequencies the check below accepts (two products per LSQR iteration, one per GMRES iteration).
+
+**Krylov method.** GMRES solves the square CBIE without the CHIEF rows, so close to an interior resonance of the
+body it returns the contaminated CBIE solution. `krylov="auto"` (default) therefore uses
+
+* GMRES when there are no CHIEF points (the same CBIE alone as the direct solver);
+* GMRES with the CHIEF rows as a check when the body has thin walls, i.e. at least 25 % of the elements have a
+  near-field partner (closer than 2 mean edges) facing the other way behind them (star 8 %, boat 35 %, mug 83 %,
+  bell 92 %, bottle and pipe 97-98 %, convex bodies 0): a probe field of four plane waves is solved first, and when
+  its solution misses the CHIEF rows by ρ = ‖M_c x − b_c‖ / ‖b_c‖ > 2 × 10⁻³, or needs more than 200 iterations,
+  that frequency is solved by LSQR;
+* LSQR otherwise.
+
+A table from the GMRES branch is the CBIE solution, not the CHIEF least-squares one. At the frequencies the check
+accepted, the two differed by at most 6 × 10⁻⁴ of the largest value on the gallery bodies (usually 10⁻⁵ to 10⁻⁴),
+below the discretization error of these meshes; at the rejected ones by up to 2.7 × 10⁻² (boat), and 3.6 × 10⁻² on
+a sphere at ka = π. That difference was 0.01 to 5 times ρ, so the threshold is empirical.
+On the boat above 6 kHz most frequencies are rejected and LSQR remains slow; no preconditioner tried (near-field
+ILU or exact LU, wider near field) helped there. `krylov="lsqr"` always gives the CHIEF least-squares table,
+`krylov="gmres"` always the CBIE one. The table stores, per frequency, the method, iterations, final residual
+estimate, products, convergence and probe residual (`solver_krylov`, `solver_iterations`, `solver_residual`,
+`solver_products`, `solver_converged`, `solver_chief_residual`).
 
 **Direct or iterative.** The direct solver pays one O(N³) factorization and 8 N² bytes, after which receivers and
-directions are cheap; while the matrix fits it is usually as fast or faster, and it is the better choice for
-thin-walled bodies. The iterative solver needs no N² memory and reaches far larger meshes, but each product still
+directions are cheap; while the matrix fits it is usually as fast or faster, and it gives the CHIEF least-squares
+table at every frequency. The iterative solver needs no N² memory and reaches far larger meshes, but each product still
 costs O(N²) (no fast multipole method), and solving per direction repeats the iterations for every block of
 directions. Burton-Miller is not supported: its hypersingular kernel has no fused product kernel and would cost
 several times more per product.

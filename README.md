@@ -182,8 +182,9 @@ before a run. On one GPU one frequency with 65,160 directions takes 0.18 s for 4
 
 For meshes whose matrix does not fit, `--solver iterative` solves the same system by LSQR without storing it: the
 products with the few microphone rows are computed on the fly (on the GPU in fused CUDA kernels), with an incomplete
-LU of the near-field interactions as preconditioner. Memory then grows as N instead of N², but every iteration still
-costs O(N²) operations, and the number of iterations grows with frequency
+LU of the near-field interactions as preconditioner (LSQR for the CHIEF least squares; GMRES on the surface equation
+for thin-walled bodies, checked against the CHIEF points). Memory then grows as N instead of N², but every iteration
+still costs O(N²) operations, and the number of iterations grows with frequency
 ([method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md#iterative-solver)). A fast multipole
 method, which would also bring the time below N², is not implemented.
 

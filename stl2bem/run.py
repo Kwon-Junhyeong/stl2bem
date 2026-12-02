@@ -104,6 +104,9 @@ def build_parser():
                         "near-field preconditioner (memory ~ N, see docs/method.md)")
     g.add_argument("--tol", type=float, default=1e-5, help="relative residual of --solver iterative")
     g.add_argument("--maxiter", type=_positive_int, default=1000, help="iterations per solve of --solver iterative")
+    g.add_argument("--krylov", default="auto", choices=["auto", "lsqr", "gmres"],
+                   help="method of --solver iterative: LSQR (least squares with the CHIEF rows), GMRES (square CBIE, "
+                        "CHIEF rows as a check); auto: GMRES for thin-walled bodies or without CHIEF points")
     g.add_argument("--tile", type=int, default=None, help=argparse.SUPPRESS)
 
     g = p.add_argument_group("output")
@@ -193,20 +196,30 @@ def main(argv=None):
         print(f"  receivers: {len(receivers)} field points")
 
     n_chief = len(pts) if use_chief else 0
+    krylov = args.krylov
+    if args.solver == "iterative" and krylov == "auto":           # as solve_table chooses it
+        from .iterative import NEARFIELD_RADIUS, THIN_FRACTION, mean_edge, nearfield_pairs, thin_fraction
+        pairs = nearfield_pairs(mesh.centroids, NEARFIELD_RADIUS * mean_edge(mesh.verts, mesh.tris))
+        thin = thin_fraction(mesh.normals, mesh.centroids, pairs)
+        krylov = "gmres" if (n_chief == 0 or thin >= THIN_FRACTION) else "lsqr"
+        print(f"  krylov   : {krylov} ({100 * thin:.0f} % of the elements in thin walls"
+              f"{', no CHIEF points' if n_chief == 0 else ''})")
     est = estimate_cost(len(mesh.centroids), n_chief, len(doa_grid), len(freqs),
                         len(positions), args.doa_chunk, itemsize=8 if precision == "single" else 16, gpu=bk.gpu,
                         adjoint={"auto": None, "receiver": True, "direction": False}[args.solve_per],
                         formulation=args.formulation, budget_mb=args.budget_mb,
                         n_free=int(sources is None and float(freqs[0]) == 0.0),       # 0 Hz plane waves cost nothing
                         incidence="plane" if sources is None else "point", solver=args.solver,
-                        ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter)
+                        ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter,
+                        krylov=krylov)
     t = est["seconds"]
     when = f"{t:.0f} s" if t < 120 else (f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
     print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, file ~ {est['file_mb']:.0f} MB, "
           f"solves per {'receiver' if est['adjoint'] else 'direction'}, time ~ {when} "
           f"({'RTX 4060 Ti' if bk.gpu else '20-thread CPU'} reference; fewer --n_az/--n_el or --nfft is faster)")
     if args.solver == "iterative":
-        print(f"             iterative solver: ~{est['iterations']:.0f} LSQR iterations per solve on average (an "
+        print(f"             iterative solver: ~{est['iterations']:.0f} {krylov.upper()} iterations per solve on "
+              f"average (an "
               f"estimate: the real count depends on the body and on interior resonances), {est['columns']} "
               f"column(s) per solve; near-field preconditioner ~ {est['nearfield_gb']:.2f} GB of RAM")
     free = bk.free_memory_gb()
@@ -249,7 +262,7 @@ def main(argv=None):
                 dyn_quad=args.dyn_quad, formulation=args.formulation, budget_mb=args.budget_mb,
                 extra_metadata=meta, resume=args.resume,
                 adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
-                solver=args.solver, tol=args.tol, maxiter=args.maxiter)
+                solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov)
 
     written = [out_path]
     if args.free_field:

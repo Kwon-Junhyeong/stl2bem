@@ -36,6 +36,37 @@ NEARFIELD_RADIUS = 2.0           # near-field radius of the preconditioner, in m
 ILU_DROP_TOL = 1e-3              # scipy spilu settings of the preconditioner: factors about as large as S;
 ILU_FILL_FACTOR = 1.0            # the minimum-degree ordering of S + S^T (S is structurally symmetric) factorizes
 ILU_ORDERING = "MMD_AT_PLUS_A"   # 10-25 times faster than SuperLU's default COLAMD, with the same iterations
+THIN_FRACTION = 0.25             # krylov="auto": GMRES when at least this fraction of the elements lies in thin walls
+CHIEF_RESIDUAL_MAX = 2e-3        # ... unless its probe solution misses the CHIEF rows by more (a resonance): LSQR
+PROBE_MAXITER = 200              # ... or the probe needs more GMRES iterations than this
+
+
+def thin_fraction(normals, centroids, pairs) -> float:
+    """Fraction of the elements in thin walls: elements with a near-field partner (pairs) that faces the other way
+    (normals at more than 120 degrees) and lies behind it, across the material."""
+    rows, cols = pairs
+    if len(rows) == 0:
+        return 0.0
+    nrm, cen = np.asarray(normals, np.float64), np.asarray(centroids, np.float64)
+    opposite = (nrm[rows] * nrm[cols]).sum(1) < -0.5
+    behind = ((cen[cols] - cen[rows]) * nrm[rows]).sum(1) < 0
+    thin = np.zeros(len(nrm), bool)
+    thin[rows[opposite & behind]] = True
+    return float(thin.mean())
+
+
+_PROBE_DIRS = np.array([[1.0, 0.3, 0.2], [-0.4, 1.0, 0.1], [0.2, -0.5, 1.0], [-0.7, -0.6, -0.4]])
+_PROBE_WEIGHTS = np.array([1.0, 0.8j, -0.6, 0.5 - 0.5j])
+
+
+def probe_field(k, centroids, chief, cdtype, xp):
+    """A physical right-hand side (M, 1): four plane waves with fixed weights at the element centroids and the CHIEF
+    points. A solution of the square CBIE for it should satisfy the CHIEF rows up to the discretization error."""
+    from .kernels import plane_waves
+    d = xp.asarray(_PROBE_DIRS / np.linalg.norm(_PROBE_DIRS, axis=1, keepdims=True), dtype=centroids.dtype)
+    w = xp.asarray(_PROBE_WEIGHTS)
+    pts = xp.concatenate([centroids, xp.asarray(chief, dtype=centroids.dtype)])
+    return (plane_waves(k, d, pts, np.complex128, xp) @ w)[:, None]
 
 
 def mean_edge(verts, tris) -> float:
@@ -252,16 +283,109 @@ def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp):
     return x, its, res, products
 
 
+# GMRES ---------------------------------------------------------------------------------------------------------------
+
+def gmres(op, b, tol: float, maxiter: int, restart: int, xp):
+    """Restarted GMRES(restart) for the columns of b (n, k) of a square system in lockstep: op(V) = B V for V (n, a).
+    Arnoldi with classical Gram-Schmidt and one reorthogonalization; complex Givens rotations on the host. Within a
+    cycle every column keeps iterating until all have converged (its own solution uses only the steps up to its own
+    convergence); the true residual is computed at every restart, and converged columns leave the products from the
+    next cycle on. Stops a column when ||b - B x|| / ||b|| <= tol or after maxiter iterations.
+    Returns x (n, k), iterations (k,), relative residuals (k,), products."""
+    n, k = b.shape
+    b = xp.asarray(b, dtype=np.complex128)
+
+    def colnorm(a):
+        return np.asarray(xp.asnumpy(xp.linalg.norm(a, axis=0)) if xp is not np else np.linalg.norm(a, axis=0),
+                          np.float64)
+
+    def host(a):
+        return xp.asnumpy(a) if xp is not np else a
+
+    bnorm = colnorm(b)
+    x = xp.zeros((n, k), dtype=np.complex128)
+    r = b.copy()
+    beta = bnorm.copy()
+    res = np.where(bnorm > 0, 1.0, 0.0)
+    its = np.zeros(k, np.int64)
+    products = 0
+    active = bnorm > 0
+    m = max(1, int(restart))
+    while active.any():
+        act = np.nonzero(active)[0]
+        a = len(act)
+        sel = slice(None) if a == k else xp.asarray(act)
+        V = xp.empty((m + 1, n, a), dtype=np.complex128)
+        V[0] = r[:, sel] / xp.asarray(beta[act])[None, :]
+        H = np.zeros((m + 1, m, a), np.complex128)
+        cs, sn = np.zeros((m, a)), np.zeros((m, a), np.complex128)
+        g = np.zeros((m + 1, a), np.complex128)
+        g[0] = beta[act]
+        steps = np.zeros(a, np.int64)                   # Arnoldi steps each column uses
+        alive = np.ones(a, bool)
+        budget = np.minimum(m, maxiter - its[act])
+        for j in range(m):
+            if not alive.any():
+                break
+            w = op(V[j])
+            products += 1
+            for _ in range(2):                          # CGS2
+                h = xp.einsum("inc,nc->ic", V[:j + 1].conj(), w)
+                w -= xp.einsum("inc,ic->nc", V[:j + 1], h)
+                H[:j + 1, j] += host(h)
+            hn = colnorm(w)
+            H[j + 1, j] = hn
+            V[j + 1] = w / xp.asarray(np.where(hn > 0, hn, 1.0))[None, :]
+            for i in range(j):                          # previous rotations
+                t1 = cs[i] * H[i, j] + sn[i] * H[i + 1, j]
+                H[i + 1, j] = -np.conj(sn[i]) * H[i, j] + cs[i] * H[i + 1, j]
+                H[i, j] = t1
+            aa, bb = H[j, j].copy(), H[j + 1, j].copy()
+            rho = np.sqrt(np.abs(aa) ** 2 + np.abs(bb) ** 2)
+            rho_s = np.where(rho > 0, rho, 1.0)
+            zero = np.abs(aa) == 0
+            c_ = np.where(zero, 0.0, np.abs(aa) / rho_s)
+            s_ = np.where(zero, 1.0 + 0j, aa / np.where(zero, 1.0, np.abs(aa)) * np.conj(bb) / rho_s)
+            cs[j], sn[j] = c_, s_
+            H[j, j] = c_ * aa + s_ * bb
+            H[j + 1, j] = 0
+            g[j + 1] = -np.conj(s_) * g[j]
+            g[j] = c_ * g[j]
+            steps[alive] = j + 1
+            its[act[alive]] += 1
+            est = np.abs(g[j + 1]) / bnorm[act]
+            alive &= ~((est <= tol) | (steps >= budget) | (hn == 0))
+        upd = xp.zeros((n, a), dtype=np.complex128)
+        for c in range(a):                              # x += V y with R y = g, per column
+            jc = int(steps[c])
+            if jc:
+                y = np.linalg.solve(np.triu(H[:jc, :jc, c]), g[:jc, c])
+                upd[:, c] = xp.einsum("in,i->n", V[:jc, :, c], xp.asarray(y))
+        del V
+        x[:, sel] += upd
+        r[:, sel] = b[:, sel] - op(x[:, sel])           # true residual at the restart
+        products += 1
+        beta[act] = colnorm(r[:, sel])
+        res[act] = beta[act] / bnorm[act]
+        active[act] = (res[act] > tol) & (its[act] < maxiter)
+    return x, its, res, products
+
+
 # The system [1/2 I + M; M_chief] at one frequency ---------------------------------------------------------------------
 
 class IterativeSystem:
-    """Products with A = [1/2 I + M; M_chief] (M x N) and the preconditioned LSQR solves of solve_table.
+    """Products with A = [1/2 I + M; M_chief] (M x N) and the preconditioned Krylov solves of solve_table.
 
     chief: (N_c, 3) backend array of CHIEF points or None. pairs: nearfield_pairs(...) for the preconditioner, None
-    for no preconditioner. Statistics of all solves are accumulated in `stats`."""
+    for no preconditioner. krylov: "lsqr" (least squares with the CHIEF rows) or "gmres" (the square CBIE rows only;
+    the CHIEF rows, if any, are then only evaluated by chief_residual). Statistics of all solves are accumulated in
+    `stats`."""
 
     def __init__(self, k, el, chief, cdtype, integration="analytic", pairs=None, tol=1e-5, maxiter=1000,
-                 budget_mb=256.0):
+                 budget_mb=256.0, krylov="lsqr"):
+        if krylov not in ("lsqr", "gmres"):
+            raise ValueError(f"unknown krylov {krylov!r} (lsqr or gmres)")
+        self.krylov = krylov
         bk, xp = el.bk, el.bk.xp
         self.k, self.el, self.cdt, self.integration, self.budget_mb = k, el, cdtype, integration, budget_mb
         self.xp = xp
@@ -284,6 +408,33 @@ class IterativeSystem:
         return double_layer_apply(self.k, self.targets, self.el, Y, self.cdt, self.integration, n_self=self.N,
                                   diag=0.5, adjoint=True, budget_mb=self.budget_mb).astype(np.complex128)
 
+    def A_sq(self, X):
+        """(1/2 I + M) X: the square CBIE rows."""
+        return double_layer_apply(self.k, self.el.centroids, self.el, X, self.cdt, self.integration, n_self=self.N,
+                                  diag=0.5, budget_mb=self.budget_mb).astype(np.complex128)
+
+    def AH_sq(self, Y):
+        return double_layer_apply(self.k, self.el.centroids, self.el, Y, self.cdt, self.integration, n_self=self.N,
+                                  diag=0.5, adjoint=True, budget_mb=self.budget_mb).astype(np.complex128)
+
+    def restart(self, columns):
+        """GMRES restart length: the Krylov basis, 16 (restart + 1) N columns bytes, within budget_mb; 10 to 60."""
+        return int(min(60, max(10, self.budget_mb * 2 ** 20 // (16 * self.N * max(columns, 1)) - 1)))
+
+    def chief_residual(self, x, b):
+        """max over columns of ||M_chief x - b_chief|| / ||b_chief|| for solutions x (N, m) of right-hand sides b
+        (M, m): how far a solution of the square CBIE misses the interior equation (large near the interior
+        resonances, where the CBIE alone is not unique). 0 without CHIEF points."""
+        if self.M == self.N:
+            return 0.0
+        xp = self.xp
+        b = xp.asarray(b, dtype=np.complex128)[self.N:]
+        hx = double_layer_apply(self.k, self.targets[self.N:], self.el, x, self.cdt, self.integration,
+                                budget_mb=self.budget_mb).astype(np.complex128)
+        num = xp.linalg.norm(hx - b, axis=0)
+        den = xp.linalg.norm(b, axis=0)
+        return float((num / xp.where(den > 0, den, 1)).max())
+
     def _record(self, its, res, products):
         s = self.stats
         s["iterations"] = max(s["iterations"], int(its.max()) if len(its) else 0)
@@ -292,16 +443,33 @@ class IterativeSystem:
         s["products"] += int(products)
 
     def solve(self, b):
-        """Least-squares solution x (N, m) of A x = b for b (M, m): LSQR on A P^-1, x = P^-1 y."""
+        """Least-squares solution x (N, m) of A x = b for b (M, m): LSQR on A P^-1, x = P^-1 y. With krylov="gmres":
+        the solution of the square CBIE rows, GMRES on (1/2 I + M) P^-1."""
         P = self.P
+        if self.krylov == "gmres":
+            b = self.xp.asarray(b, dtype=np.complex128)[:self.N]
+            y, its, res, prods = gmres(lambda V: self.A_sq(P.solve(V)), b, self.tol, self.maxiter,
+                                       self.restart(b.shape[1]), self.xp)
+            self._record(its, res, prods)
+            return P.solve(y)
         y, its, res, prods = lsqr(lambda V: self.A(P.solve(V)), lambda U: P.solve_h(self.AH(U)), b, self.N,
                                   self.tol, self.maxiter, consistent=self.M == self.N, xp=self.xp)
         self._record(its, res, prods)
         return P.solve(y)
 
     def adjoint(self, t):
-        """W = t A^+ (R, M) for rows t (R, N): minimum-norm solutions of A^H w = t^H, LSQR on P^-H A^H."""
+        """W = t A^+ (R, M) for rows t (R, N): minimum-norm solutions of A^H w = t^H, LSQR on P^-H A^H. With
+        krylov="gmres": W = t (1/2 I + M)^-1, GMRES on (1/2 I + M)^H P^-H with w = P^-H z, and zero columns for the
+        CHIEF rows."""
         P = self.P
+        if self.krylov == "gmres":
+            th = self.xp.asarray(t, dtype=np.complex128).conj().T
+            z, its, res, prods = gmres(lambda V: self.AH_sq(P.solve_h(V)), th, self.tol, self.maxiter,
+                                       self.restart(th.shape[1]), self.xp)
+            self._record(its, res, prods)
+            W = self.xp.zeros((th.shape[1], self.M), dtype=np.complex128)
+            W[:, :self.N] = P.solve_h(z).conj().T
+            return W
         rhs = P.solve_h(self.xp.asarray(t, dtype=np.complex128).conj().T)
         w, its, res, prods = lsqr(lambda V: P.solve_h(self.AH(V)), lambda U: self.A(P.solve(U)), rhs, self.M,
                                   self.tol, self.maxiter, consistent=True, xp=self.xp)

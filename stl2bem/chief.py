@@ -32,7 +32,7 @@ def _hit_count(origins, d, v0, e1, e2, xp):
     inv = xp.where(ok, 1.0 / xp.where(ok, det, 1.0), 0.0)
 
     cnt = xp.zeros(len(origins), dtype=xp.int32)
-    step = max(1, int(1e7 // max(len(v0), 1)))
+    step = max(1, int(2e6 // max(len(v0), 1)))       # about 150 MB of temporaries per chunk
     for i in range(0, len(origins), step):
         tv = origins[i:i + step, None, :] - v0[None, :, :]
         u = xp.einsum("ptk,tk->pt", tv, pv) * inv

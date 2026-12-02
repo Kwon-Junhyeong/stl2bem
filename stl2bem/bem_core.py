@@ -51,15 +51,17 @@ def spherical_doa_grid(n_az: int = 360, n_el: int = 181):
 _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", "n_doa", "n_freq",
                    "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention", "incidence",
                    "formulation", "adjoint", "setup_sha256", "solve_seconds", "solver", "solver_method",
-                   "solver_tol", "solver_maxiter", "preconditioner", "nearfield_radius_m"}
+                   "solver_tol", "solver_maxiter", "preconditioner", "nearfield_radius_m", "krylov",
+                   "thin_fraction"}
 
 
 def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024, gpu=True,
                   adjoint=None, formulation="chief", budget_mb=256.0, n_free=0, incidence="plane",
-                  solver="direct", ka_max=None, tol=1e-5, maxiter=1000):
+                  solver="direct", ka_max=None, tol=1e-5, maxiter=1000, krylov="lsqr"):
     """Rough peak memory (GB = 10^9 bytes), solve time (s) and file size (MB) for N = n_elem elements, R = n_panel
     receivers and D = n_doa directions or sources; n_free of the n_freq frequencies cost nothing (0 Hz plane waves).
-    solver="iterative": see _estimate_iterative (ka_max, tol and maxiter are used only there).
+    solver="iterative": see _estimate_iterative (ka_max, tol, maxiter and krylov, the method solve_table would use,
+    "lsqr" or "gmres", are used only there).
 
     adjoint=None picks the solve as solve_table(adjoint="auto") does: per receiver when R < D and the R x N receiver
     rows fit budget_mb. Memory in bytes, single precision (double precision doubles the single-precision arrays),
@@ -90,7 +92,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         adjoint = R < D and R * N * itemsize <= budget_mb * 2 ** 20
     if solver == "iterative":
         return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb, n_free,
-                                   incidence, ka_max, tol, maxiter)
+                                   incidence, ka_max, tol, maxiter, krylov)
     if solver != "direct":
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     bm = formulation == "burton-miller"
@@ -125,7 +127,7 @@ def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
 
 
 def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb, n_free, incidence,
-                        ka_max, tol, maxiter):
+                        ka_max, tol, maxiter, krylov="lsqr"):
     """Memory and time of solve_table(solver="iterative"); bytes, M = N + n_chief rows, K columns per solve (R per
     receiver; per direction the block that fits budget_mb, as solve_table chooses it), s = 1 in single and 2 in
     double precision:
@@ -138,7 +140,8 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     about 2 kB per element (nearfield_gb). Memory is O(N K): no N x N array is formed.
     Time per frequency = setup (near-field entries and ILU) + iterations x 2 products (A and A^H) x (product +
     preconditioner) + the products W b per direction as in the direct solve per receiver. A product costs M N
-    (4e-11 + 6e-12 k) s for k <= 16 columns per pass on the GPU, M N (6e-8 + 1e-10 k) s on the CPU; the
+    (4e-11 + 6e-12 k) s for k <= 16 columns per pass on the GPU, M N (6e-8 + 1e-10 k) s on the CPU; GMRES needs one
+    product per iteration and a probe solve of one column, LSQR two products per iteration; the
     iterations are *estimated* by iterations_estimate at the mean ka of a band from 0 to ka_max (ka_max = 10 when not
     given), at most maxiter. The real count depends on the body and on interior resonances; solve_table stores it
     (solver_iterations)."""
@@ -171,11 +174,15 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
 
     precond = lambda k: 2e-9 * nnz * k + 1e-3                                    # ILU solve, transfers
     setup = 2.5e-7 * nnz
-    per_freq = setup + solves * 2 * its * (product(K) + precond(K))
+    if krylov == "gmres":                             # one product per iteration, a probe solve of one column
+        per_freq = setup + solves * its * (product(K) + precond(K)) + its * (product(1) + precond(1))
+    else:                                             # LSQR: two products per iteration
+        per_freq = setup + solves * 2 * its * (product(K) + precond(K))
     per_freq += (2e-10 if gpu else 9e-9) * N * D if adjoint else solves * R * N * 1e-10
     return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9 if gpu else 0.0, "seconds": per_freq * max(n_freq - n_free, 0),
             "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint), "solver": "iterative",
-            "iterations": its, "iterations_estimated": True, "nearfield_gb": 2e3 * N / 1e9, "columns": K}
+            "iterations": its, "iterations_estimated": True, "nearfield_gb": 2e3 * N / 1e9, "columns": K,
+            "krylov": krylov}
 
 
 # Free field (reference without the body)
@@ -227,7 +234,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 c=C_SOUND, doa_chunk=4096, precision="single", backend="auto",
                 integration="analytic", dyn_quad=1, budget_mb=256.0,
                 extra_metadata=None, resume=False, verbose=True, sources=None, formulation="chief",
-                adjoint="auto", solver="direct", tol=1e-5, maxiter=None):
+                adjoint="auto", solver="direct", tol=1e-5, maxiter=None, krylov="auto"):
     """Total pressure table p[receiver, doa, freq] written to an HDF5 file (panel-major layout).
 
     Incidence: plane waves from the unit directions doa_grid (D, 3), towards the source (far field); or, with
@@ -265,10 +272,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     (stl2bem.iterative): the matrix is never stored, its products with the receiver rows or a block of directions are
     computed on the fly (on the GPU in fused CUDA kernels), memory O(N k) for k columns; right preconditioner: an
     incomplete LU of the near-field part of the CBIE block. Stops at the relative residual tol (the normal-equation
-    residual for least squares with CHIEF rows) or after maxiter iterations (default 1000); the iterations, residual
-    estimate, number of products and convergence of every frequency are stored with the table (solver_iterations,
-    solver_residual, solver_products, solver_converged). CHIEF or the CBIE alone, not Burton-Miller. See
-    docs/method.md#iterative-solver.
+    residual for least squares with CHIEF rows) or after maxiter iterations (default 1000). krylov: "lsqr" (least
+    squares with the CHIEF rows), "gmres" (restarted GMRES on the square CBIE rows; with CHIEF points a probe solution
+    measures how far it misses the CHIEF rows) or "auto" (default): GMRES without CHIEF points or when at least
+    THIN_FRACTION of the elements lie in thin walls, where LSQR is slow, falling back to LSQR at a frequency whose
+    probe misses the CHIEF rows by more than CHIEF_RESIDUAL_MAX (an interior resonance); LSQR otherwise. The Krylov
+    method, iterations, residual estimate, products, convergence and probe residual of every frequency are stored
+    with the table (solver_krylov, solver_iterations, solver_residual, solver_products, solver_converged,
+    solver_chief_residual). CHIEF or the CBIE alone, not Burton-Miller. See docs/method.md#iterative-solver.
     `resume=True` continues an interrupted file.
     """
     if int(doa_chunk) < 1:
@@ -284,6 +295,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if formulation != "chief":
             raise ValueError("solver='iterative' solves the CHIEF formulation (or the CBIE alone), not Burton-Miller")
         maxiter = 1000 if maxiter is None else int(maxiter)
+        if krylov not in ("auto", "lsqr", "gmres"):
+            raise ValueError(f"unknown krylov {krylov!r} (auto, lsqr or gmres)")
         if not (0 < float(tol) < 1) or maxiter < 1:
             raise ValueError(f"tol must lie in (0, 1) and maxiter be positive, not tol={tol!r}, maxiter={maxiter!r}")
     bm = formulation == "burton-miller"
@@ -365,9 +378,15 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
 
     el = Elements(bk, verts, tris, centroids, normals, areas, dyn_quad=dyn_quad, real_dtype=rdt)
     if iterative:                                     # element pairs of the near-field preconditioner (geometry only)
-        from .iterative import NEARFIELD_RADIUS, IterativeSystem, double_layer_apply, mean_edge, nearfield_pairs
+        from .iterative import (CHIEF_RESIDUAL_MAX, NEARFIELD_RADIUS, PROBE_MAXITER, THIN_FRACTION, IterativeSystem,
+                                double_layer_apply, mean_edge, nearfield_pairs, probe_field, thin_fraction)
         nf_radius = NEARFIELD_RADIUS * mean_edge(verts, tris)
         nf_pairs = nearfield_pairs(centroids, nf_radius)
+        thin = thin_fraction(normals, centroids, nf_pairs)
+        if krylov == "auto":                          # GMRES on the square CBIE where LSQR is slow (stl2bem.iterative)
+            krylov_used = "gmres" if (not use_chief or thin >= THIN_FRACTION) else "lsqr"
+        else:
+            krylov_used = krylov
     doa_g = bk.asarray(doa_grid, dtype=rdt)
     src_g = bk.asarray(sources, dtype=np.float64) if incidence == "point" else None
     if incidence == "point" and verbose:
@@ -443,9 +462,24 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             del out
 
     def solve_iterative(k):
-        """One frequency with the matrix-free solver (stl2bem.iterative): fills buf, returns the solver statistics."""
+        """One frequency with the matrix-free solver (stl2bem.iterative): fills buf, returns the solver statistics.
+        GMRES solves the square CBIE rows; with CHIEF points it first solves a probe field and measures how far the
+        solution misses the CHIEF rows (chief_residual); with krylov="auto" a frequency whose probe misses them by
+        more than CHIEF_RESIDUAL_MAX (an interior resonance close by) is solved by LSQR with the CHIEF rows."""
+        method = krylov_used
         system = IterativeSystem(k, el, chief_g if use_chief else None, cdt, integration, pairs=nf_pairs, tol=tol,
-                                 maxiter=maxiter, budget_mb=budget_mb)
+                                 maxiter=maxiter, budget_mb=budget_mb, krylov=method)
+        chief_res = float("nan")
+        if method == "gmres" and use_chief:
+            bp = probe_field(k, el.centroids, chief_g, cdt, xp)
+            system.maxiter = min(maxiter, PROBE_MAXITER)       # GMRES slows down close to a resonance
+            chief_res = system.chief_residual(system.solve(bp), bp)
+            system.maxiter = maxiter
+            probe_ok = system.stats["converged"]
+            system.stats.update(iterations=0, residual=0.0, converged=True)  # the probe's products stay counted
+            if krylov == "auto" and (chief_res > CHIEF_RESIDUAL_MAX or not probe_ok):
+                method = system.krylov = "lsqr"
+        system.stats.update(krylov=method, chief_residual=chief_res)
         if adjoint:
             W = system.adjoint(receiver_rows(k)).astype(cdt, copy=False)
             # directions at a time: their incident fields (N + N_c + R values each, 88 bytes per element for the
@@ -456,6 +490,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             return system.stats
         # per direction: directions in blocks whose Krylov vectors (complex128) and products fit budget_mb
         per_column = 16 * (3 * system.M + 5 * N) + 2 * np.dtype(cdt).itemsize * (system.M + N + R)
+        if method == "gmres":
+            per_column += 16 * 11 * N                 # Krylov basis of at least 10 vectors
         step = int(max(1, min(doa_chunk, budget_mb * 2 ** 20 // per_column)))
         for d0 in range(0, n_doa, step):
             d1 = min(d0 + step, n_doa)
@@ -463,6 +499,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             if use_chief:
                 b = xp.vstack([b, incident(k, chief_g, d0, d1)])
             sol = system.solve(b)
+            if method == "gmres" and use_chief:
+                system.stats["chief_residual"] = max(system.stats["chief_residual"], system.chief_residual(sol, b))
             del b
             if mode == "element":
                 out = sol[pidx_g, :]
@@ -501,7 +539,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     sha.update(repr((float(c), bool(use_chief), int(dyn_quad) if integration == "analytic" else None, integration,
                      formulation, precision, mode, incidence, bool(adjoint))).encode())
     if iterative:                                     # the direct solver keeps the fingerprint of earlier versions
-        sha.update(repr(("iterative", float(tol), int(maxiter))).encode())
+        sha.update(repr(("iterative", float(tol), int(maxiter), krylov)).encode())
     setup_sha = sha.hexdigest()
 
     fmode = "a" if (resume and os.path.exists(out_h5_path)) else "w"
@@ -535,11 +573,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             if iterative:
                 f.attrs.update({"solver": "iterative", "solver_method": "LSQR", "solver_tol": float(tol),
                                 "solver_maxiter": maxiter, "preconditioner": "near-field ILU",
-                                "nearfield_radius_m": nf_radius})
+                                "nearfield_radius_m": nf_radius, "krylov": krylov, "thin_fraction": thin})
                 f.create_dataset("solver_iterations", data=np.full(n_freq, -1, dtype=np.int32))
                 f.create_dataset("solver_residual", data=np.full(n_freq, np.nan))
                 f.create_dataset("solver_products", data=np.zeros(n_freq, dtype=np.int64))
                 f.create_dataset("solver_converged", data=np.zeros(n_freq, dtype="u1"))
+                f.create_dataset("solver_krylov", data=np.zeros(n_freq, dtype="S5"))
+                f.create_dataset("solver_chief_residual", data=np.full(n_freq, np.nan))
         else:                                           # resume only the same problem, never mix two tables
             if f["p"].shape != (R, n_doa, n_freq):
                 raise ValueError(f"cannot resume: existing table has shape {f['p'].shape}")
@@ -586,13 +626,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             if iterative:
                 stats = solve_iterative(k)
                 p_dset[:, :, i] = buf
-                for key in ("iterations", "residual", "products", "converged"):
-                    f[f"solver_{key}"][i] = stats[key]
+                for key in ("iterations", "residual", "products", "converged", "krylov", "chief_residual"):
+                    f[f"solver_{key}"][i] = stats[key].encode() if key == "krylov" else stats[key]
                 f["freq_done"][i] = 1
                 f.flush()
                 bk.free()
                 if verbose:
-                    it.set_postfix(iterations=stats["iterations"], residual=f"{stats['residual']:.1e}")
+                    it.set_postfix(krylov=stats["krylov"], iterations=stats["iterations"],
+                                   residual=f"{stats['residual']:.1e}")
                     if not stats["converged"]:
                         tqdm.write(f"          warning: {freq:.1f} Hz did not reach tol={tol:g} in {maxiter} "
                                    f"iterations (residual {stats['residual']:.1e})")
