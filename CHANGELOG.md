@@ -2,41 +2,57 @@
 
 ## 0.2.2
 
-Version 0.2.2 evaluates microphones on the surface 1 nm above it instead of 1 µm, and computes their rows from
-double-precision coordinates. The corrected surface value that stl2bem uses for these microphones holds in the
-limit of zero height, and in version 0.2.1 the 1 µm height added an error that grew linearly with the height. On
-the 1,280-element rigid sphere of the validation it amounted to 6 × 10⁻⁵ (500 Hz) and 1.8 × 10⁻⁴ (2 kHz) of the
-mean pressure, and to up to 3 × 10⁻³ of the largest value at single microphones; surface-microphone tables computed
-with 0.2.1 change by that amount. The error hardly falls with the element size (mean 1.3 × 10⁻⁴ with 5,120
-elements at 2 kHz), so it would dominate on fine meshes. The rigid-sphere validation was recomputed: the mean
-errors moved in the last digit (5,120 elements at 500 Hz: 0.036 % → 0.037 %; at these element sizes the height
-error happened to offset a little of the discretization error), and the largest error of the field map near the
-surface fell from 0.94 to 0.05. Tests check that tables no longer depend on the height and that single and double
-precision agree. See the [solver validation](docs/validation.md#rigid-sphere-against-the-exact-solution) and
+By default, version 0.2.2 evaluates surface microphones 1 nm above the mesh instead of 1 µm, and it computes the
+surface's contribution at microphones and field points from double-precision coordinates, also in single-precision
+runs. The surface correction that stl2bem applies to these microphones is derived for zero height, and the error of
+evaluating just above the mesh grows roughly in proportion to the height. This error falls much more slowly with
+the element size than the discretization error, so the change matters most on fine meshes. On the sphere meshes of
+the validation the mean errors against the exact solution increased slightly (1,280 elements at 2 kHz: 0.74 % →
+0.75 %; 5,120 elements at 500 Hz: 0.036 % → 0.037 %), because the old height happened to offset a little of the
+discretization error. Near the surface the improvement is large: on the field map of the 5,120-element sphere at
+2 kHz, the largest error fell from 0.94 to 0.05 of the incident amplitude. See the
+[solver validation](docs/validation.md#rigid-sphere-against-the-exact-solution) and
 [method](docs/method.md#discretization).
 
+Tables computed with 0.2.1 change: on the 1,280-element sphere, the mean change of the surface-microphone table was
+about 6 × 10⁻⁵ (500 Hz) and 1.8 × 10⁻⁴ (2 kHz) of the mean pressure magnitude, and the largest change of a single
+entry (one microphone and one direction) 3 × 10⁻³ of the largest magnitude, at 2 kHz; with 5,120 elements at 2 kHz
+the mean change was 1.3 × 10⁻⁴. To regenerate a 0.2.1 surface-microphone table with the new defaults, start a new
+output file: resuming a 0.2.1 file may be refused because the setup changed, and where it is accepted the
+frequencies already computed keep their 0.2.1 values.
+
 - **Microphones 1 nm above the surface.** `surface_receivers`, `project_to_surface` and `--surface_offset` default
-  to 1e-9 m instead of 1e-6 m.
-- **Receiver rows from double-precision coordinates.** In single precision `solve_table` now computes the rows of
-  surface microphones and field points from double-precision coordinates, both when solving per microphone and per
-  direction (a nanometre is below the rounding of single-precision coordinates). Field points within micrometres of
-  the surface were also affected by that rounding: the largest difference of the sphere's field map near the
-  surface fell from 0.94 to 0.05 of the incident amplitude, its median (8.6 × 10⁻⁴) did not change.
-- **Unchanged:** element values (`--receivers snap`), double-precision tables of receivers given with an explicit
-  height, and the gallery resonances, which use a field point inside the cavity (bottle, pipe and mug at their
-  peaks: relative changes below 10⁻⁷). Other single-precision tables change at the level of rounding (3 × 10⁻⁷ in
-  the tests). The bempp-cl comparison of surface levels uses element values and is unaffected; its field maps use
-  field points and were not recomputed.
-- Updated: docs/validation.md (sphere table and field map), examples/validation_sphere/results.json and
-  results.md, docs/img/fig_sphere_accuracy.png (the stl2bem points move by less than a pixel or two).
-- Also in this version, from the main branch since 0.2.1: CPU least squares of a real matrix keeps the imaginary
-  part of complex right-hand sides and rows, and a complex matrix returns a complex solution for real right-hand
-  sides; `double_layer` refuses targets that are not (T, 3) points and an `out` array of the wrong backend before
-  the CUDA kernel reads them; the figure-making files are removed (docs/figures with its TeX sources, data and
-  build script, the examples' export.py and gallery/water_slice.py; the images in docs/img stay, and the numbers of
-  the sphere validation come from examples/validation_sphere/summarize.py); `stl2bem.viz` keeps the pressure on
-  points and elements, and the plotting helpers `animate_field` and `section_segments` and the `plot` extra
-  (matplotlib, pillow) are removed, as are images no document uses.
+  to 1e-9 m instead of 1e-6 m (`--surface_offset` still takes metres; the projection message now prints the
+  height in nanometres).
+- **Double-precision receiver rows.** In single-precision runs `solve_table` computes the double-layer rows of
+  surface microphones and field points from double-precision coordinates, when solving per microphone and per
+  direction; per direction, these rows are processed in smaller batches when the memory budget requires it. A
+  nanometre is below the rounding of single-precision coordinates, and the same rounding put field points very close
+  to an element on its wrong side, which caused the old 0.94 maximum of the field map; its median (8.6 × 10⁻⁴ of the
+  incident amplitude) is unchanged.
+- **Tests.** On the test sphere, for both ways of solving, the 1 nm double-precision table differs from a 0.01 nm
+  reference by less than 10⁻⁵ of the largest reference magnitude and the 1 nm single-precision table by less than
+  3 × 10⁻⁵; the new defaults are checked.
+- **Unchanged:** element values (`--receivers snap`); the gallery resonances, whose pressure at the cavity probe
+  changed by less than 10⁻⁷ at the checked peak frequencies of the bottle, pipe and mug; the bempp-cl comparison of
+  surface levels, which uses element values (its field maps were not recomputed).
+- **Updated documents:** the sphere validation numbers in docs/validation.md, examples/validation_sphere/results.json
+  and results.md, and the surface-pressure and convergence figure docs/img/fig_sphere_accuracy.png; the field-map
+  illustration docs/img/fig_sphere_field.png is from the earlier run. The README and the method guide describe
+  memory use and timings without hardware model names.
+- **Also in this version, from the main branch since 0.2.1:**
+  - CPU least squares keeps the imaginary parts when a real matrix meets complex right-hand sides or complex
+    adjoint rows, and a complex matrix gives a complex solution for real right-hand sides. `double_layer` checks,
+    on both backends, that the targets are (T, 3) points and that a given output array belongs to the selected
+    backend before assembly.
+  - The figure-building files are removed (docs/figures with its TeX sources, data and build script, the examples'
+    export scripts and examples/gallery/water_slice.py), as are three unused images (fig_gallery.png,
+    social_preview.png, sphere_wave.gif); examples/validation_sphere/summarize.py produces the numerical summaries
+    of that example. `stl2bem.viz` keeps the pressure on points and elements; the plotting helpers
+    `animate_field` and `section_segments` and the `plot` extra are removed, and matplotlib and Pillow are no
+    longer in the `dev` extra.
+  - The gallery resonance figure uses the run reported in examples/gallery/results.json; Zenodo deposit metadata
+    (.zenodo.json) was added and the introduction of the 0.2.1 entry below revised.
 
 ## 0.2.1
 
