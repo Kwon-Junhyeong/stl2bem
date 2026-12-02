@@ -15,7 +15,12 @@
   (`solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`). `estimate_cost(...,
   solver="iterative", ka_max=...)` and the dry run give memory and time with an estimated iteration count.
   Burton-Miller is not supported by it. See [docs/method.md](docs/method.md#iterative-solver),
-  `tests/test_iterative.py` and `examples/benchmark/iterative.py`. The direct solver is unchanged: its tables are
+  `tests/test_iterative.py` and `examples/benchmark/iterative.py`. In that benchmark (8 microphones, 6,840
+  directions, single precision, tol 10⁻⁵) the tables agree with the direct solver to 1.3 × 10⁻⁵ (sphere) and
+  8 × 10⁻⁵ (gallery star and boat) of the largest value; a sphere of 202,800 elements took 88-100 s per frequency
+  in 0.7 GB of GPU memory, where the matrix alone would take 330 GB. Bodies with thin walls need many iterations
+  (gallery boat: 85-487, up to 13 times the direct time), see
+  [docs/validation.md](docs/validation.md#iterative-solver). The direct solver is unchanged: its tables are
   identical bit for bit.
 
 ## 0.2.2

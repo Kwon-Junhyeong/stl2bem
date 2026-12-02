@@ -120,3 +120,45 @@ fields on up to 16 threads. The QR factorization is now nearly all of the GPU ti
 The solve per microphone returns the table of the solve per direction up to rounding: in double precision the
 two agree to 10⁻⁹ of the largest value for every receiver mode, both formulations and point sources
 (tests/test_core.py), and GPU tables agree with CPU tables to 10⁻⁶ (tests/test_gpu.py).
+
+### Iterative solver
+
+`--solver iterative` against the direct solver on meshes the direct solver still holds, then on larger spheres
+([examples/benchmark/iterative.py](../examples/benchmark/iterative.py),
+[results_iterative.json](../examples/benchmark/results_iterative.json)). Rigid sphere of radius 0.1 m (cube-sphere
+mesh, 12 n² triangles) and two gallery models, 8 microphones on the surface, 6,840 plane-wave directions, 20 CHIEF
+points, single precision, solves per microphone, tol = 10⁻⁵. Time per frequency, assembly or near-field setup
+included; memory: peak of CuPy's memory pool. Test conditions: RTX 4060 Ti 8 GB shared with long-running jobs of
+other users (about 100 % utilization before the runs), pool limited to 1.1 GB; repeated runs differed by up to a
+factor of 2. Agreement: max |p_iterative − p_direct| / max |p_direct|; error: mean relative error of the iterative
+table against the series solution (the direct tables have the same errors to two digits).
+
+| body | elements | f (Hz) | ka | direct | iterative | iterations | agreement | error |
+|---|---|---|---|---|---|---|---|---|
+| sphere | 4,800 | 1,000 | 1.83 | 0.23 s, 0.21 GB | 0.23 s, 0.10 GB | 7 | 1.2e-06 | 1.1e-03 |
+| sphere | 4,800 | 1,715 | 3.14 | 0.14 s, 0.21 GB | 0.37 s, 0.10 GB | 11 | 9.8e-06 | 2.0e-03 |
+| sphere | 4,800 | 2,453 | 4.49 | 0.19 s, 0.21 GB | 0.38 s, 0.10 GB | 19 | 2.5e-06 | 3.0e-03 |
+| sphere | 4,800 | 4,000 | 7.33 | 0.21 s, 0.21 GB | 0.31 s, 0.10 GB | 17 | 1.2e-05 | 5.7e-03 |
+| sphere | 10,092 | 1,000 | 1.83 | 1.31 s, 0.86 GB | 0.59 s, 0.21 GB | 7 | 8.3e-07 | 5.6e-04 |
+| sphere | 10,092 | 1,715 | 3.14 | 1.02 s, 0.86 GB | 0.43 s, 0.21 GB | 11 | 3.3e-06 | 1.0e-03 |
+| sphere | 10,092 | 2,453 | 4.49 | 1.00 s, 0.86 GB | 0.89 s, 0.21 GB | 19 | 5.9e-06 | 1.5e-03 |
+| sphere | 10,092 | 4,000 | 7.33 | 0.99 s, 0.86 GB | 0.78 s, 0.21 GB | 17 | 1.3e-05 | 2.8e-03 |
+| gallery star | 3,800 | 1,000 | - | 0.16 s, 0.13 GB | 0.23 s, 0.08 GB | 13 | 7.1e-05 | - |
+| gallery star | 3,800 | 4,000 | - | 0.18 s, 0.13 GB | 0.31 s, 0.08 GB | 21 | 8.2e-05 | - |
+| gallery star | 3,800 | 8,000 | - | 0.18 s, 0.13 GB | 0.61 s, 0.08 GB | 34 | 6.4e-05 | - |
+| gallery boat | 9,912 | 1,000 | - | 1.61 s, 0.83 GB | 2.74 s, 0.20 GB | 85 | 4.1e-05 | - |
+| gallery boat | 9,912 | 4,000 | - | 1.34 s, 0.83 GB | 8.93 s, 0.20 GB | 266 | 5.0e-05 | - |
+| gallery boat | 9,912 | 8,000 | - | 1.36 s, 0.83 GB | 17.75 s, 0.20 GB | 487 | 6.2e-05 | - |
+| sphere | 58,800 | 1,715 | 3.14 | - | 8.00 s, 0.68 GB | 13 | - | 2.3e-04 |
+| sphere | 58,800 | 4,000 | 7.33 | - | 10.22 s, 0.68 GB | 15 | - | 6.0e-04 |
+| sphere | 202,800 | 1,715 | 3.14 | - | 87.76 s, 0.70 GB | 12 | - | 1.9e-04 |
+| sphere | 202,800 | 4,000 | 7.33 | - | 100.04 s, 0.70 GB | 16 | - | 4.3e-04 |
+
+* The tables agree to 1.3 × 10⁻⁵ (spheres) and 8 × 10⁻⁵ (star, boat) of the largest value.
+* At 10,092 elements the iterative solver is about as fast as the direct one with a quarter of the memory; at 4,800
+  the factorization is cheap and the direct solver is faster.
+* Thin walls slow LSQR down: the boat needs 85-487 iterations, 1.7-13 times the direct time
+  ([method.md](method.md#iterative-solver)).
+* 58,800 and 202,800 elements, whose matrices alone would take 28 GB and 330 GB, ran in 0.7 GB. The error against
+  the series solution falls with the element size up to 58,800 elements but hardly from there to 202,800
+  (2.3 × 10⁻⁴ → 1.9 × 10⁻⁴ at ka = π); the cause of this floor was not investigated.

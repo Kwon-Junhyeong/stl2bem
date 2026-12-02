@@ -7,7 +7,7 @@ Each example writes its numerical results with `run.py` (into `data/` and `resul
 | [gallery](gallery) | six CAD objects from Fusion (star, toy boat, mug, wine bottle, bell, elbow pipe): pressure on a slice, on the surface, and inside the cavities over frequency |
 | [validation_sphere](validation_sphere) | rigid sphere against the exact series solution: field map, surface pressure at ka = 1, 3, 6, convergence with the element size, comparison with the original code |
 | [crosscheck_bempp](crosscheck_bempp) | the gallery meshes solved again with bempp-cl (Burton-Miller, P1 elements): field differences, surface levels, the two resonances. Needs `pip install bempp-cl` (separate environment recommended). `formulations.py` compares both stl2bem formulations with bempp-cl |
-| [benchmark](benchmark) | time and peak memory per frequency against the element count, CPU and GPU |
+| [benchmark](benchmark) | time and peak memory per frequency against the element count, CPU and GPU; `iterative.py`: the iterative solver against the direct one, and large meshes |
 
 ```bash
 python examples/gallery/run.py --backend cupy          # or --backend numpy (slower), --only star,mug
@@ -19,6 +19,7 @@ python examples/crosscheck_bempp/resonance.py                  # bempp-cl enviro
 python examples/crosscheck_bempp/verify_peak.py                # bempp-cl environment
 python examples/crosscheck_bempp/formulations.py --backend cupy  # CHIEF vs Burton-Miller
 python examples/benchmark/run.py --backend cupy && python examples/benchmark/run.py --backend numpy
+python examples/benchmark/iterative.py                  # iterative vs direct solver (GPU)
 ```
 
 ## Gallery models

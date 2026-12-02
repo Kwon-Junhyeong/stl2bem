@@ -138,7 +138,7 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     about 2 kB per element (nearfield_gb). Memory is O(N K): no N x N array is formed.
     Time per frequency = setup (near-field entries and ILU) + iterations x 2 products (A and A^H) x (product +
     preconditioner) + the products W b per direction as in the direct solve per receiver. A product costs M N
-    (6e-11 + 1.2e-11 k) s for k <= 16 columns per pass on the GPU, M N (6e-8 + 1e-10 k) s on the CPU; the
+    (4e-11 + 6e-12 k) s for k <= 16 columns per pass on the GPU, M N (6e-8 + 1e-10 k) s on the CPU; the
     iterations are *estimated* by iterations_estimate at the mean ka of a band from 0 to ka_max (ka_max = 10 when not
     given), at most maxiter. The real count depends on the body and on interior resonances; solve_table stores it
     (solver_iterations)."""
@@ -167,10 +167,10 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
         if not gpu:
             return M * N * (6e-8 + 1e-10 * k) * s
         passes = [min(16, k - c) for c in range(0, k, 16)]
-        return M * N * sum(6e-11 + 1.2e-11 * kc for kc in passes) * (4.0 if s > 1 else 1.0)
+        return M * N * sum(4e-11 + 6e-12 * kc for kc in passes) * (4.0 if s > 1 else 1.0)
 
     precond = lambda k: 2e-9 * nnz * k + 1e-3                                    # ILU solve, transfers
-    setup = 1e-6 * nnz
+    setup = 2.5e-7 * nnz
     per_freq = setup + solves * 2 * its * (product(K) + precond(K))
     per_freq += (2e-10 if gpu else 9e-9) * N * D if adjoint else solves * R * N * 1e-10
     return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9 if gpu else 0.0, "seconds": per_freq * max(n_freq - n_free, 0),

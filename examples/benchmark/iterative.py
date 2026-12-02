@@ -9,8 +9,11 @@ memory is the peak of CuPy's memory pool (arrays in use, without the CUDA contex
 Agreement: max |p_iterative - p_direct| / max |p_direct| over the table; sphere error: mean |p - p_exact| /
 mean |p_exact| against the series solution at the exact microphone positions.
 
-    python examples/benchmark/iterative.py --mesh cs20,cs29 --freqs 1000,1715,2453,4000 --solvers direct,iterative
-    python examples/benchmark/iterative.py --mesh cs70 --freqs 4000 --solvers iterative --pool_limit_gb 1.1
+    python examples/benchmark/iterative.py --mesh cs20,cs29 --freqs 1000,1715,2453,4000
+    python examples/benchmark/iterative.py --mesh star,boat --freqs 1000,4000,8000
+    python examples/benchmark/iterative.py --mesh cs70,cs130 --freqs 1715,4000 --solvers iterative
+
+(results_iterative.json: these runs with --pool_limit_gb 1.1 on a GPU shared with other jobs.)
 """
 from __future__ import annotations
 
