@@ -127,7 +127,7 @@ def solid_angle(x: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> n
     return 2 * np.arctan2(trip, den)
 
 
-def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-6,
+def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-9,
                       verbose: bool = True):
     """Microphones on the surface: evaluation points and the elements they touch, for the corrected surface value.
 
@@ -162,9 +162,12 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
     return pts, (idx, wt), dist
 
 
-def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-6,
+def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-9,
                        verbose: bool = True):
     """Closest surface point of each microphone, moved `offset` meters outwards along that element's normal.
+    The corrected surface value holds in the limit of zero height and its error grows linearly with the offset
+    (1 um moved single microphones of a 1,280-element sphere by up to 3e-3 at ka = 3.7), so the default is 1 nm;
+    solve_table evaluates the receiver rows from double-precision coordinates for that reason.
 
     Returns (evaluation points (R, 3), element index (R,), distance of the given point to the surface (R,)).
     Raises if a point is farther than max_dist from the surface (wrong units or coordinates)."""
@@ -184,5 +187,5 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
     pts, elem, dist = np.asarray(pts), np.asarray(elem, np.int64), np.asarray(dist)
     if verbose:
         print(f"  receivers: {len(pts)} projected onto the surface, mean distance {dist.mean() * 1000:.2f} mm, "
-              f"maximum {dist.max() * 1000:.2f} mm (evaluated {offset * 1e6:g} um outside)")
+              f"maximum {dist.max() * 1000:.2f} mm (evaluated {offset * 1e9:g} nm outside)")
     return pts, elem, dist

@@ -550,3 +550,40 @@ def test_double_layer_rejects_targets_that_are_not_points():
     m = mesh_from_arrays(*icosphere(0.05, 1))
     with pytest.raises(ValueError, match="targets"):
         double_layer(1.0, np.zeros((4, 2)), _elements(m), np.complex128, "analytic")
+
+
+@pytest.mark.parametrize("adjoint", [True, False])
+def test_surface_receivers_do_not_depend_on_the_evaluation_height(tmp_path, adjoint):
+    """The corrected surface value holds at zero height and its error grows linearly with the height. With the
+    receiver rows from double-precision coordinates a nanometre works in single precision too: the table no longer
+    depends on the height, solved per receiver or per direction."""
+    from stl2bem import spherical_doa_grid, surface_receivers
+    a = 0.1
+    m = mesh_from_arrays(*icosphere(a, 2))
+    mics = np.random.default_rng(0).normal(size=(4, 3))
+    mics = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
+    doa = spherical_doa_grid(12, 5)[0]
+    pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
+    p = {}
+    for precision, offset in (("double", 1e-11), ("double", 1e-9), ("single", 1e-9), ("double", 1e-6)):
+        rec, w, _ = surface_receivers(mics, m, offset=offset, verbose=False)
+        fn = tmp_path / f"{precision}{offset}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [3000.0], doa, str(fn), receivers=rec,
+                    receiver_elements=w, chief_points=pts, backend="numpy", precision=precision, verbose=False,
+                    adjoint=adjoint)
+        p[precision, offset] = load_table(fn).p
+    ref = p["double", 1e-11]
+    scale = np.abs(ref).max()
+    assert np.abs(p["double", 1e-9] - ref).max() < 1e-5 * scale       # linear in the height: 1.6e-6 here
+    assert np.abs(p["single", 1e-9] - ref).max() < 3e-5 * scale       # single precision, same height
+    assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale       # the height of 0.2.1: visibly off
+
+
+def test_default_surface_height_is_one_nanometre():
+    import inspect
+    from stl2bem import project_to_surface, surface_receivers
+    from stl2bem.run import build_parser
+    assert inspect.signature(surface_receivers).parameters["offset"].default == 1e-9
+    assert inspect.signature(project_to_surface).parameters["offset"].default == 1e-9
+    args = build_parser().parse_args(["--stl", "x.stl", "--units", "mm"])
+    assert args.surface_offset == 1e-9

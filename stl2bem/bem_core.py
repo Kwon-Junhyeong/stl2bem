@@ -167,7 +167,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     Geometry in meters (verts (V, 3), tris (N, 3), centroids / normals / areas per element, normals outward).
     Receivers, one of:
       receivers (R, 3) alone                  : exterior points, p = p_inc - M p ('field');
-      receivers + receiver_elements (R,)      : points on the surface (projected, 1 um outside) and the element
+      receivers + receiver_elements (R,)      : points on the surface (projected, 1 nm outside) and the element
                                                 each lies on ('surface', see below);
       panel_indices (R,)                      : the constant value of these elements (legacy 'snap').
 
@@ -298,6 +298,20 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     pidx_g = bk.asarray(panel_indices) if mode == "element" else None
     ridx_g = bk.asarray(r_idx) if mode == "surface" else None
     rw_g = bk.asarray(r_w, dtype=rdt) if mode == "surface" else None
+    # Receiver rows from double-precision geometry: a surface receiver is evaluated a nanometre above its element
+    # (panels.surface_receivers), far below the rounding of single-precision coordinates, and the corrected surface
+    # value 2 (p_inc - M p) - p_j holds in the limit of zero height (its error grows linearly with the height). Only
+    # R x N entries; in double precision these are the arrays of the system.
+    if mode != "element" and rdt != np.float64:
+        el_rec = Elements(bk, verts, tris, centroids, normals, areas, dyn_quad=dyn_quad, real_dtype=np.float64)
+    else:
+        el_rec = el
+    rec64 = bk.asarray(positions, dtype=np.float64)
+
+    def receiver_matrix(k, r0=0, r1=None):
+        """M (rows r0:r1 of the receivers, N), computed from double-precision geometry, in the solver's dtype."""
+        return double_layer(k, rec64[r0:r1], el_rec, np.complex128 if el_rec is not el else cdt, integration,
+                            budget_mb=budget_mb).astype(cdt, copy=False)
 
     # fingerprint of everything that decides the table, each array in the precision the solver uses it in, with its
     # name, dtype and shape: a resumed file must come from exactly the same problem
@@ -417,7 +431,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                     t = xp.zeros((R, N), dtype=cdt)
                     t[xp.arange(R), pidx_g] = 1
                 else:
-                    t = -double_layer(k, rec_g, el, cdt, integration, budget_mb=budget_mb)
+                    t = -receiver_matrix(k)
                     if mode == "surface":
                         t *= 2
                         for kk in range(ridx_g.shape[1]):
@@ -450,10 +464,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 continue
             # receiver rows of M: all at once if they fit the budget, else in chunks (field maps: many points)
             needs_m = mode in ("representation", "surface")
-            r_step = max(1, int(budget_mb * 2 ** 20 // (N * np.dtype(cdt).itemsize))) if needs_m else R
+            r_step = max(1, int(budget_mb * 2 ** 20 // (N * 16))) if needs_m else R   # rows in complex128
             r_chunks = [(r0, min(r0 + r_step, R)) for r0 in range(0, R, r_step)]
-            Mrec = (double_layer(k, rec_g, el, cdt, integration, budget_mb=budget_mb)
-                    if needs_m and len(r_chunks) == 1 else None)
+            Mrec = receiver_matrix(k) if needs_m and len(r_chunks) == 1 else None
 
             for d0 in range(0, n_doa, doa_chunk):
                 d1 = min(d0 + doa_chunk, n_doa)
@@ -469,8 +482,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 if not needs_m:
                     buf[:, d0:d1] = bk.asnumpy(sol[pidx_g, :]).astype(np.complex64)
                 for r0, r1 in (r_chunks if needs_m else []):
-                    Mc = Mrec if Mrec is not None else double_layer(k, rec_g[r0:r1], el, cdt, integration,
-                                                                    budget_mb=budget_mb)
+                    Mc = Mrec if Mrec is not None else receiver_matrix(k, r0, r1)
                     out = incident(k, rec_g[r0:r1], d0, d1) - Mc @ sol
                     if mode == "surface":
                         out = 2 * out

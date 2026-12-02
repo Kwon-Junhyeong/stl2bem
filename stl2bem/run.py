@@ -66,7 +66,7 @@ def build_parser():
                         "in the air; snap: value of the nearest element, as in the original code")
     g.add_argument("--max_receiver_dist", "--max_panel_dist", dest="max_receiver_dist", type=float, default=0.05,
                    help="largest allowed distance between a given receiver and the surface [m]")
-    g.add_argument("--surface_offset", type=float, default=1e-6, help="evaluation height above the surface [m]")
+    g.add_argument("--surface_offset", type=float, default=1e-9, help="evaluation height above the surface [m]")
 
     g = p.add_argument_group("sources and frequencies")
     g.add_argument("--n_az", type=int, default=360, help="azimuths of the direction grid (0 to 360 deg)")

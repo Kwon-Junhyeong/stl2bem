@@ -1,16 +1,42 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
-- CPU least squares of a real matrix keeps the imaginary part of complex right-hand sides and rows, and a
-  complex matrix returns a complex solution for real right-hand sides.
-- `double_layer` refuses targets that are not (T, 3) points and an `out` array of the wrong backend before
-  the CUDA kernel reads them.
-- The figure-making files are removed (docs/figures with its TeX sources, data and build script, the examples'
-  export.py and gallery/water_slice.py); the images in docs/img stay. The numbers of the sphere validation come
-  from examples/validation_sphere/summarize.py.
-- `stl2bem.viz` keeps the pressure on points and elements; the plotting helpers `animate_field` and
-  `section_segments` and the `plot` extra (matplotlib, pillow) are removed, as are images no document uses.
+Version 0.2.2 evaluates microphones on the surface 1 nm above it instead of 1 µm, and computes their rows from
+double-precision coordinates. The corrected surface value that stl2bem uses for these microphones holds in the
+limit of zero height, and in version 0.2.1 the 1 µm height added an error that grew linearly with the height. On
+the 1,280-element rigid sphere of the validation it amounted to 6 × 10⁻⁵ (500 Hz) and 1.8 × 10⁻⁴ (2 kHz) of the
+mean pressure, and to up to 3 × 10⁻³ of the largest value at single microphones; surface-microphone tables computed
+with 0.2.1 change by that amount. The error hardly falls with the element size (mean 1.3 × 10⁻⁴ with 5,120
+elements at 2 kHz), so it would dominate on fine meshes. The rigid-sphere validation was recomputed: the mean
+errors moved in the last digit (5,120 elements at 500 Hz: 0.036 % → 0.037 %; at these element sizes the height
+error happened to offset a little of the discretization error), and the largest error of the field map near the
+surface fell from 0.94 to 0.05. Tests check that tables no longer depend on the height and that single and double
+precision agree. See the [solver validation](docs/validation.md#rigid-sphere-against-the-exact-solution) and
+[method](docs/method.md#discretization).
+
+- **Microphones 1 nm above the surface.** `surface_receivers`, `project_to_surface` and `--surface_offset` default
+  to 1e-9 m instead of 1e-6 m.
+- **Receiver rows from double-precision coordinates.** In single precision `solve_table` now computes the rows of
+  surface microphones and field points from double-precision coordinates, both when solving per microphone and per
+  direction (a nanometre is below the rounding of single-precision coordinates). Field points within micrometres of
+  the surface were also affected by that rounding: the largest difference of the sphere's field map near the
+  surface fell from 0.94 to 0.05 of the incident amplitude, its median (8.6 × 10⁻⁴) did not change.
+- **Unchanged:** element values (`--receivers snap`), double-precision tables of receivers given with an explicit
+  height, and the gallery resonances, which use a field point inside the cavity (bottle, pipe and mug at their
+  peaks: relative changes below 10⁻⁷). Other single-precision tables change at the level of rounding (3 × 10⁻⁷ in
+  the tests). The bempp-cl comparison of surface levels uses element values and is unaffected; its field maps use
+  field points and were not recomputed.
+- Updated: docs/validation.md (sphere table and field map), examples/validation_sphere/results.json and
+  results.md, docs/img/fig_sphere_accuracy.png (the stl2bem points move by less than a pixel or two).
+- Also in this version, from the main branch since 0.2.1: CPU least squares of a real matrix keeps the imaginary
+  part of complex right-hand sides and rows, and a complex matrix returns a complex solution for real right-hand
+  sides; `double_layer` refuses targets that are not (T, 3) points and an `out` array of the wrong backend before
+  the CUDA kernel reads them; the figure-making files are removed (docs/figures with its TeX sources, data and
+  build script, the examples' export.py and gallery/water_slice.py; the images in docs/img stay, and the numbers of
+  the sphere validation come from examples/validation_sphere/summarize.py); `stl2bem.viz` keeps the pressure on
+  points and elements, and the plotting helpers `animate_field` and `section_segments` and the `plot` extra
+  (matplotlib, pillow) are removed, as are images no document uses.
 
 ## 0.2.1
 

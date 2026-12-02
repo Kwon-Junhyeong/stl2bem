@@ -32,9 +32,11 @@ other model ([examples/validation_sphere](../examples/validation_sphere), number
 
 Exact solution, stl2bem and their difference (5,120 elements, ka = 3.7, 53,062 grid points). The median difference
 is 8.6 × 10⁻⁴ of the incident amplitude and 99.8 % of the points are below 10⁻². The largest differences, up to
-0.94, are at the 118 points within 1 mm of the sphere: the field formula used for the map does not hold on the
-surface itself, which is why microphones on the surface use a corrected formula (next figure). From 2 mm, a quarter
-of an element, outward the largest difference is 0.015.
+0.05, are at the 118 points within 1 mm of the sphere: the field formula used for the map is only first-order
+accurate on the surface itself, which is why microphones on the surface use a corrected formula (next figure). From
+2 mm, a quarter of an element, outward the largest difference is 0.015. (Up to version 0.2.1 the largest difference
+near the surface was 0.94: the rows of these points were computed from single-precision coordinates, which put
+points closer to the surface than their rounding on the wrong side of an element.)
 
 ![sphere accuracy](img/fig_sphere_accuracy.png)
 
@@ -45,8 +47,14 @@ integration, values taken at the nearest element centroid.
 | elements | edge | original, 500 Hz | stl2bem, 500 Hz | original, 2 kHz | stl2bem, 2 kHz |
 |---|---|---|---|---|---|
 | 320 | 30 mm | 6.19 % | 0.57 % | 17.3 % | 2.93 % |
-| 1,280 | 15 mm | 3.44 % | 0.15 % | 9.46 % | 0.74 % |
-| 5,120 | 7.5 mm | 1.78 % | 0.036 % | 4.79 % | 0.19 % |
+| 1,280 | 15 mm | 3.44 % | 0.15 % | 9.46 % | 0.75 % |
+| 5,120 | 7.5 mm | 1.78 % | 0.037 % | 4.79 % | 0.19 % |
+
+Version 0.2.2 evaluates microphones on the surface 1 nm above it instead of 1 µm
+([method.md](method.md#discretization)). The values above moved in the last digit (1,280 elements at 2 kHz:
+0.74 % → 0.75 %; 5,120 elements at 500 Hz: 0.036 % → 0.037 %): at these element sizes the error of the 1 µm height
+happened to offset a little of the discretization error. The tables themselves changed by 2 × 10⁻⁵ to 1.8 × 10⁻⁴ of
+their mean value, and single microphones by up to 3 × 10⁻³ of the largest value (1,280 elements, 2 kHz).
 
 ## Gallery against bempp-cl
 

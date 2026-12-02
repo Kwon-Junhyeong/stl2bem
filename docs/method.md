@@ -90,7 +90,14 @@ is exact in the far field but fails when the distance between elements is compar
       p(x) ≈ 2 [p_inc(x) - (M p)(x)] - p_j
 
   removes the first-order term and is second-order accurate at any point of the surface (rigid sphere: error ratio
-  ≈ 4 when the element size is halved, examples/validation_sphere). It costs one extra row per microphone.
+  ≈ 4 when the element size is halved, examples/validation_sphere). It costs one extra row per microphone. The
+  formula holds in the limit of zero height above the element, and its error grows linearly with the height at
+  which it is evaluated. With 1 µm, the height up to version 0.2.1, single microphones on the 1,280-element sphere of
+  examples/validation_sphere were off by up to 3 × 10⁻³ of the largest value at 2 kHz, and this error hardly falls
+  with the element size (mean 1.8 × 10⁻⁴ with 1,280 and 1.3 × 10⁻⁴ with 5,120 elements, where the discretization
+  error falls by 4). Microphones are therefore evaluated 1 nm above the surface, and their rows are computed from
+  double-precision coordinates also in single precision (a nanometre is below the rounding of single-precision
+  coordinates).
 * *Original code*: the value of the element whose centroid is closest (`--receivers snap`), 2-4 mm away on typical
   meshes; first-order accurate.
 
