@@ -178,8 +178,7 @@ Dense matrices: memory ~ N² × 8 bytes on the GPU (A, factorized in place), ~ N
 A and AᴴA in double). Time per frequency grows as N³ (factorization) + R·N·D for R receivers and D directions
 (N²·D when solving per direction). Memory for N elements with CHIEF points (single precision): GPU about 0.7 GB +
 8 bytes × N², CPU about 0.5 GB + 40 bytes × N², plus the block of directions solved at once; Burton-Miller needs
-8 bytes × N² more on the GPU (`estimate_cost`, validation.md#performance). 24,300 elements took 6.0 GB on an 8 GB
-GPU.
+8 bytes × N² more on the GPU (`estimate_cost`, validation.md#performance). 24,300 elements take 6.0 GB.
 Large bodies at high frequencies need fast multipole methods
 (e.g. NumCalc in Mesh2HRTF), which this package does not implement. With the solves per receiver, an iterative
 solver on such a method would also need only R solves per frequency.

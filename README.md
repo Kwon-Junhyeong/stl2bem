@@ -175,10 +175,10 @@ per microphone; each direction then costs one product, and the table is the same
 solver with a fast multipole method would need less memory on large meshes, and with solves per microphone only a
 few solves per frequency, but stl2bem does not implement one. The dense matrix sets the mesh size: with CHIEF
 points about 0.7 GB + 8 bytes × N² of GPU memory or 0.5 GB + 40 bytes × N² of RAM for N elements, plus the block
-of directions solved at once; Burton-Miller needs 8 bytes × N² more on the GPU. Time grows as N³. On the 8 GB GPU
-24,300 elements took 6.0 GB. The dry run prints the estimate for the chosen backend
-before a run. On an RTX 4060 Ti (8 GB) one frequency with 65,160 directions takes 0.18 s for 4,800 elements and
-0.92 s for 10,800, and a 20-thread CPU takes 5.5 s for 4,800; version 0.1.1 took 2.6 s, 15 s and 106 s
+of directions solved at once; Burton-Miller needs 8 bytes × N² more on the GPU. Time grows as N³; 24,300 elements
+take 6.0 GB. The dry run prints the estimate for the chosen backend
+before a run. On one GPU one frequency with 65,160 directions takes 0.18 s for 4,800 elements and
+0.92 s for 10,800, and a desktop CPU takes 5.5 s for 4,800; version 0.1.1 took 2.6 s, 15 s and 106 s on the same machine
 ([examples/benchmark](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples/benchmark)).
 
 ## Preparing CAD
