@@ -82,9 +82,14 @@ def build_parser():
     g.add_argument("--formulation", default="chief", choices=["chief", "burton-miller"],
                    help="chief: CBIE + CHIEF interior points; burton-miller: CBIE + normal-derivative equation "
                         "(experimental, see docs/method.md)")
-    g.add_argument("--n_chief", type=int, default=20, help="CHIEF interior points (fewer if the body is thin)")
+    g.add_argument("--n_chief", type=int, default=20,
+                   help="CHIEF interior points, at least (more for bodies large against the wavelength: 0.25 (kR)^2, "
+                        "R the depth of the body; fewer if the body is thin; 0 = none)")
     g.add_argument("--chief_seed", type=int, default=0, help="random seed of the CHIEF point search")
     g.add_argument("--chief_oversample", type=int, default=60, help="candidate points per CHIEF point")
+    g.add_argument("--chief_rule", default="depth", choices=["depth", "parts"],
+                   help="depth: count from the depth of the body (default); parts: count per thick part, from its "
+                        "volume (bodies with several thick parts, see docs/method.md)")
     g.add_argument("--no_chief", action="store_true", help="CBIE only (wrong near the irregular frequencies)")
     g.add_argument("--integration", default="analytic", choices=["analytic", "centroid"],
                    help="analytic: exact singular part; centroid: one-point rule of the original code")
@@ -167,7 +172,7 @@ def main(argv=None):
     pts = None
     if use_chief:
         pts = chief_points(mesh, n=args.n_chief, seed=args.chief_seed, oversample=args.chief_oversample,
-                           use_gpu=bk.gpu)
+                           use_gpu=bk.gpu, k_max=2 * np.pi * float(freqs.max()) / args.c_sound, rule=args.chief_rule)
         if len(pts) == 0:                    # thin-walled body: the CBIE alone (chief_points says why)
             use_chief = False
 
@@ -252,7 +257,8 @@ def main(argv=None):
             "source_distance_m": -1.0 if sources is None else args.source_distance,
             **{k: (v.tolist() if isinstance(v, np.ndarray) else v)
                for k, v in mesh.info.items() if k != "stl_path"},
-            "stl_file": str(Path(args.stl).resolve())}
+            "stl_file": str(Path(args.stl).resolve()),
+            **({"chief_rule": args.chief_rule} if args.chief_rule != "depth" else {})}
 
     solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
                 doa_grid if sources is None else None, str(out_path), sources=sources,

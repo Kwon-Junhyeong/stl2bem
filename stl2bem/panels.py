@@ -2,8 +2,9 @@
 
 Receiver modes used by the solver
   surface : each microphone is projected onto the closest point of the surface; the pressure there is the corrected
-            boundary-integral representation 2 (p_inc - M p)(x) - p_j (j: the element under the point), which is
-            second-order accurate at any surface point (bem_core.solve_table). Default.
+            boundary-integral representation (p_inc - M p)(x) / (1 - S) - sum_j s_j p_j / (1 - S) (j: the elements
+            under the point, s_j their solid-angle fractions, S their sum; 2 (p_inc - M p)(x) - p_j inside an
+            element), second-order accurate on smooth surfaces (bem_core.solve_table, surface_receivers). Default.
   field   : the pressure is evaluated exactly at the given points, which must lie outside the body
             (microphones held away from the surface, or any field point).
   snap    : the original behavior: the pressure of the element whose centroid is closest (constant element value).
@@ -11,6 +12,7 @@ Receiver modes used by the solver
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -127,29 +129,119 @@ def solid_angle(x: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> n
     return 2 * np.arctan2(trip, den)
 
 
+def _point_on_segment_distance(q, p0, p1):
+    e = p1 - p0
+    t = min(1.0, max(0.0, float(np.dot(q - p0, e) / np.dot(e, e))))
+    return float(np.linalg.norm(q - (p0 + t * e)))
+
+
+def tangent_solid_angle_fraction(q, u, tri, normal, tol):
+    """Fraction s = -Omega / (4 pi) of the full solid angle that a flat triangle whose closure contains the surface
+    point q subtends from q + eps u in the limit eps -> 0 (u: unit vector, the direction of the evaluation point).
+
+    In that limit the triangle looks like its tangent cone at q: the whole plane (q inside), a half-plane (q on an
+    edge) or a sector (q at a vertex), seen from the direction u. Positive when u points to the side the normal points
+    to; 0 when u lies in the plane of the triangle (seen edge-on). Whole plane: 1/2; half-plane: phi / (2 pi), phi the
+    angle between q - x and the half-plane in the cross-section; sector between unit rays r1, r2: Van Oosterom &
+    Strackee for the spherical triangle (-u, r1, r2)."""
+    un = float(np.dot(u, normal))
+    if abs(un) < 1e-9:
+        return 0.0
+    side = 1.0 if un > 0 else -1.0
+    d = -np.asarray(u, np.float64)
+    tri = np.asarray(tri, np.float64)
+    dv = np.linalg.norm(tri - q, axis=1)
+    if dv.min() <= tol:                                                     # vertex: a sector
+        i = int(np.argmin(dv))
+        r1, r2 = tri[(i + 1) % 3] - tri[i], tri[(i + 2) % 3] - tri[i]
+        r1, r2 = r1 / np.linalg.norm(r1), r2 / np.linalg.norm(r2)
+        det = abs(float(np.dot(d, np.cross(r1, r2))))
+        den = 1.0 + float(np.dot(d, r1) + np.dot(r1, r2) + np.dot(r2, d))
+        return side * 2.0 * math.atan2(det, den) / (4 * math.pi)
+    for i in range(3):                                                      # edge: a half-plane
+        p0, p1, p2 = tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]
+        if _point_on_segment_distance(q, p0, p1) <= tol:
+            e = (p1 - p0) / np.linalg.norm(p1 - p0)
+            m = (p2 - p0) - np.dot(p2 - p0, e) * e
+            m /= np.linalg.norm(m)
+            phi = math.atan2(abs(float(np.dot(d, normal))), float(np.dot(d, m)))
+            return side * phi / (2 * math.pi)
+    return side * 0.5                                                       # inside: the whole plane
+
+
+def _points_into_triangle(q, u, tri, tol):
+    """True when the unit vector u, lying in the plane of a triangle whose closure contains q, points from q into the
+    triangle or along its boundary (into its tangent cone at q: the whole plane, a half-plane or a sector, boundary
+    included): an evaluation point q + eps u then lies on the triangle."""
+    tri = np.asarray(tri, np.float64)
+    dv = np.linalg.norm(tri - q, axis=1)
+    if dv.min() <= tol:                                                     # vertex: the sector between r1 and r2
+        i = int(np.argmin(dv))
+        r1, r2 = tri[(i + 1) % 3] - tri[i], tri[(i + 2) % 3] - tri[i]
+        r1, r2 = r1 / np.linalg.norm(r1), r2 / np.linalg.norm(r2)
+        g = np.array([[1.0, np.dot(r1, r2)], [np.dot(r1, r2), 1.0]])
+        a, b = np.linalg.solve(g, [np.dot(u, r1), np.dot(u, r2)])             # u = a r1 + b r2
+        return bool(a >= -1e-9 and b >= -1e-9)
+    for i in range(3):                                                      # edge: the half-plane
+        p0, p1, p2 = tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]
+        if _point_on_segment_distance(q, p0, p1) <= tol:
+            e = (p1 - p0) / np.linalg.norm(p1 - p0)
+            m = (p2 - p0) - np.dot(p2 - p0, e) * e
+            return bool(np.dot(u, m) >= -1e-9 * np.linalg.norm(m))
+    return True                                                             # inside: the whole plane
+
+
 def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-9,
                       verbose: bool = True):
     """Microphones on the surface: evaluation points and the elements they touch, for the corrected surface value.
 
     Returns (evaluation points (R, 3), (index (R, K), weight (R, K)), distance to the surface (R,)).
-    A point inside an element touches that element only (weight 1). A point on an edge or a vertex touches all
-    elements meeting there; the jump of the double layer is shared between them in proportion to the solid angle
-    each subtends from the evaluation point, and the correction subtracts that weighted mean
-    (bem_core.solve_table)."""
+    Just outside the surface point q the plain representation rep = (p_inc - M p)(x) differs from the true pressure
+    by sum_j s_j (p_j - p(q)) over the elements j touching q, s_j = the fraction of the full solid angle each subtends
+    from x (to first order in the element size; the other elements subtend vanishing solid angles). Solving for p:
+
+        p(q) = (rep - sum_j s_j p_j) / (1 - S),   S = sum_j s_j,
+
+    returned as weights w_j = s_j / (1 - S), so that p = (1 + sum_j w_j) rep - sum_j w_j p_j (bem_core.solve_table).
+    Inside an element S = 1/2: weight 1, p = 2 rep - p_j. On an edge or a vertex between elements of one flat face
+    S = 1/2 as well (weights in proportion to the angles at q). On an edge or a vertex of the body S differs: 1/4 on
+    a 90-degree convex edge, 1/8 at the vertex of a box (seen from 1 nm above one face, where the other faces are seen
+    edge-on). s_j are the limits for a vanishing height (tangent_solid_angle_fraction), so smooth points get exactly
+    the weights 1 and 1/2. The evaluation point lies `offset` along the normal of the closest element; where that
+    point would lie on one of the touching elements (a concave edge or vertex: along the normal of one face, the
+    other face extends that way), it moves along the normalized sum of the distinct normals of the touching elements
+    instead (the bisector of the open side), and S is the fraction seen from there: 3/4 on a 90-degree concave edge.
+    The sum S does not depend on that direction, only the split into s_j does."""
     pts, elem, dist = project_to_surface(points, mesh, max_dist=max_dist, offset=offset, verbose=verbose)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     tol = 1e-7 * float(np.linalg.norm(mesh.verts.max(0) - mesh.verts.min(0)))
     rows = []
-    for x, j in zip(pts, elem):
+    n_moved = 0
+    for r, (x, j) in enumerate(zip(pts, elem)):
+        u0 = mesh.normals[j] / np.linalg.norm(mesh.normals[j])
         q = x - offset * mesh.normals[j]                                            # the point on the surface
         d = np.linalg.norm(closest_points_on_triangles(q, a, b, c) - q, axis=1)
         touch = np.nonzero(d <= tol)[0]
         if j not in touch:
             touch = np.append(touch, j)
-        om = solid_angle(x, a[touch], b[touch], c[touch])
-        w = om / om.sum() if abs(om.sum()) > 1e-9 else (touch == j).astype(float)
-        rows.append((touch, w))
+        nt = mesh.normals[touch] / np.linalg.norm(mesh.normals[touch], axis=1, keepdims=True)
+        bis = np.unique(np.round(nt, 9), axis=0).sum(axis=0)
+        cands = [u0] + ([bis / np.linalg.norm(bis)] if np.linalg.norm(bis) > 1e-9 else [])
+        for k, u in enumerate(cands):
+            on_face = any(abs(float(np.dot(u, nt[i]))) < 1e-9 and _points_into_triangle(q, u, v[t], tol)
+                          for i, t in enumerate(touch))
+            sj = np.array([tangent_solid_angle_fraction(q, u, v[t], mesh.normals[t], tol) for t in touch])
+            S = float(sj.sum())
+            if not on_face and 0.0 < S < 1.0:
+                break
+        else:
+            raise ValueError(f"receiver at {np.round(q, 6)}: no evaluation direction outside the body was found "
+                             f"(solid-angle fraction {S:.3f}, expected between 0 and 1); move it off the edge")
+        if k:
+            pts[r] = q + offset * u
+            n_moved += 1
+        rows.append((touch, sj / (1.0 - S)))
     K = max(len(t) for t, _ in rows)
     idx = np.zeros((len(rows), K), np.int64)
     wt = np.zeros((len(rows), K))
@@ -158,7 +250,10 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
         idx[r, len(t):] = t[0]
     if verbose and K > 1:
         n_shared = sum(len(t) > 1 for t, _ in rows)
-        print(f"  receivers: {n_shared} of {len(rows)} lie on an edge or vertex (up to {K} elements shared)")
+        n_body = sum(abs(w.sum() - 1.0) > 1e-9 for _, w in rows)
+        print(f"  receivers: {n_shared} of {len(rows)} lie on an element edge or vertex (up to {K} elements shared), "
+              f"{n_body} on an edge or vertex of the body"
+              + (f", {n_moved} evaluated along the bisector of a concave edge or vertex" if n_moved else ""))
     return pts, (idx, wt), dist
 
 

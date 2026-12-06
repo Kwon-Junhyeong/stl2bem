@@ -55,9 +55,14 @@ _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", 
                    "thin_fraction"}
 
 
+PLANE_FIELD_BYTES = 24      # GPU memory per (element, direction) of a block of plane-wave fields, single precision
+POINT_FIELD_BYTES = 104     # ... of point-source fields (double-precision differences, distances and phases);
+                            # both measured on the GPU, with their temporaries
+
+
 def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024, gpu=True,
                   adjoint=None, formulation="chief", budget_mb=256.0, n_free=0, incidence="plane",
-                  solver="direct", ka_max=None, tol=1e-5, maxiter=1000, krylov="lsqr"):
+                  solver="direct", ka_max=None, tol=1e-5, maxiter=1000, krylov="lsqr", iterations=None):
     """Rough peak memory (GB = 10^9 bytes), solve time (s) and file size (MB) for N = n_elem elements, R = n_panel
     receivers and D = n_doa directions or sources; n_free of the n_freq frequencies cost nothing (0 Hz plane waves).
     solver="iterative": see _estimate_iterative (ka_max, tol, maxiter and krylov, the method solve_table would use,
@@ -65,34 +70,44 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
 
     adjoint=None picks the solve as solve_table(adjoint="auto") does: per receiver when R < D and the R x N receiver
     rows fit budget_mb. Memory in bytes, single precision (double precision doubles the single-precision arrays),
-    B = min(doa_chunk, D) directions at a time, M = N + n_chief rows with CHIEF points, else N:
-      GPU   0.7 GB + system matrix 8 M N (factorized in place; Burton-Miller adds 8 N^2 for the hypersingular matrix
-            while it is added) + right-hand sides 8 N B per receiver, 24 M B per direction + receiver rows 16 R N
-            (8 R N per direction) + QR workspace 4096 M;
-      CPU   0.5 GB + matrices: with CHIEF 8 M N + 32 N^2 (A and A^H A in double), without (CBIE alone or
-            Burton-Miller, whose hypersingular matrix is freed before the LU copy) 16 N^2 + right-hand sides
-            12 N B per receiver, 40 M B per direction with CHIEF, 16 N B without + receiver rows as on the GPU +
-            the table of one frequency 8 R D.
-    Point sources (incidence="point") add their incident field, computed in double precision: about 88 N B bytes
-    on the GPU (the differences x - s and their squares, distances and phases) and 32 N B on the CPU (the field
-    before it is cast and the row blocks of the worker threads); Burton-Miller needs a second field, the normal
-    derivative. Small temporaries are not counted.
-    Against examples/benchmark (CHIEF, 8 receivers, 6,840 directions, GPU memory above what the process held before,
-    CPU peak resident memory): GPU +0.4 % to +5.1 % from 7,500 to 24,300 elements and +35 % at 4,800, CPU -4.9 % to
-    +7.5 % from 1,200 to 10,800. Burton-Miller and the solve per direction follow from the arrays above and were not
-    measured.
-    Time per frequency = assembly and factorization + a part per direction: a product of N terms per receiver when
-    solving per receiver, a solve when solving per direction. Fitted to examples/benchmark and
-    examples/benchmark/profile.json (CHIEF, 8 receivers, 6,840 and 65,160 directions): GPU RTX 4060 Ti, CPU i5-13500
-    (20 threads); -18 % to +18 % against the totals of profile.json. Other machines scale accordingly. tile is not
-    used (kept for compatibility)."""
+    B = min(doa_chunk, D) directions at a time, M = N + n_chief rows with CHIEF points, else N. Per receiver
+    solve_table frees the factorization (on the GPU: returns it to the device) before it evaluates the directions, so
+    the peak is the larger of the two phases; per direction both are allocated together.
+      GPU   0.7 GB (context, libraries, solver workspace) +
+            per receiver: max(matrix phase, direction phase), matrix phase = system matrix 8 M N (factorized in
+            place; Burton-Miller adds 8 N^2 for the hypersingular matrix while it is added) + QR workspace 4096 M +
+            receiver rows 16 R N; direction phase = W (8 R M) + a block of incident fields with their temporaries,
+            PLANE_FIELD_BYTES N B for plane waves, POINT_FIELD_BYTES N B for point sources (computed in double
+            precision; twice with Burton-Miller);
+            per direction: matrix + QR workspace + right-hand sides 24 M B + receiver rows 8 R N + point-source
+            fields POINT_FIELD_BYTES N B;
+      CPU   0.5 GB + the table of one frequency 8 R D +
+            per receiver: max(matrices + receiver rows 16 R N, W in double 16 R M + right-hand sides 12 N B + point
+            fields 32 N B); matrices with CHIEF 8 M N + 32 N^2 (A and A^H A in double), without (CBIE alone or
+            Burton-Miller, whose hypersingular matrix is freed before the LU copy) 16 N^2;
+            per direction: matrices + right-hand sides 40 M B with CHIEF, 16 N B without + receiver rows + point
+            fields 32 N B.
+    Small temporaries are not counted. Against timing runs (one frequency, R = 2, spheres of 1,280 to 20,480 and a
+    head-and-torso mesh of 15,000 and 24,000 elements, 10,000 plane waves or 11,950 point sources; GPU memory of the
+    process, CPU peak resident memory): GPU +1.5 % to +10 % from 15,000 elements on, while at 1,280 and 5,120 the
+    constant dominates (+0.45-0.53 GB); CPU -12 % to +4 %.
+    Time per frequency = assembly and factorization (GPU 3.6e-11 N^2.57 s in single precision, 20 times that in
+    double on a GPU with a low double-precision rate; CPU 4.9e-11 N^2.89 s) + a part per direction: a product of N
+    terms per receiver (GPU 2e-10 N D, CPU 9e-9 N D) when solving per receiver, a solve when solving per direction
+    (GPU 1.2e-12 N^2 D, CPU 3.6e-10 N^1.75 D); point sources add their fields (GPU 1.2e-8 N D, CPU 1.1e-8 N D per
+    frequency) and, once per table, the check that no source lies inside the body (a ray cast per source; GPU
+    1e-8 N D, CPU 1.7e-7 N D). Fitted to those runs and to phase timings of the same meshes on an RTX 4060 Ti and
+    an i5-13500 (20 threads): -1 % to +8 % (GPU) and -6 % to +1 % (CPU) from 5,120 elements on; on earlier runs not
+    used for the fit (5,120 elements, R = 2-32, D = 10-10,000) -0 % to +6 % (GPU) and -32 % to -2 % (CPU). Small
+    meshes are dominated by fixed overheads. Other machines scale accordingly. tile is not used (kept for
+    compatibility)."""
     N, R, D = n_elem, n_panel, n_doa
     scale = itemsize / 8                              # double precision: twice the single-precision arrays
     if adjoint is None:
         adjoint = R < D and R * N * itemsize <= budget_mb * 2 ** 20
     if solver == "iterative":
         return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb, n_free,
-                                   incidence, ka_max, tol, maxiter, krylov)
+                                   incidence, ka_max, tol, maxiter, krylov, iterations)
     if solver != "direct":
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     bm = formulation == "burton-miller"
@@ -103,19 +118,45 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     fields = ((2 if bm else 1) if incidence == "point" else 0) * N * B   # point-source fields
     if gpu:
         mat = 8 * M * N + (8 * N * N if bm else 0)
-        rhs = 8 * N * B if adjoint else 24 * M * B
-        mem = 0.7e9 + scale * (mat + rhs + rec + (4096 * M if lsq else 0)) + 88 * fields
-        per_freq = 1.2e-11 * N ** 2.7 + (2e-10 * N * D if adjoint else 1.2e-12 * N ** 2 * D)
+        work = 4096 * M if lsq else 0
+        if adjoint:
+            # the factorization is freed (and returned to the device) before the directions are evaluated: the peak
+            # is the larger of the two phases. Directions: W, and the incident fields of a block with their
+            # temporaries, measured per entry: 24 bytes for plane waves in single precision, 104 for point sources,
+            # whose fields are computed in double precision (88 bytes of arrays, the rest pieces of CuPy's pool)
+            factor_phase = scale * (mat + work + rec)
+            per_entry = POINT_FIELD_BYTES if incidence == "point" else PLANE_FIELD_BYTES * scale
+            direction_phase = scale * 8 * R * M + (2 if bm else 1) * per_entry * N * B
+            mem = 0.7e9 + max(factor_phase, direction_phase)
+        else:
+            mem = 0.7e9 + scale * (mat + 24 * M * B + rec + work) + POINT_FIELD_BYTES * fields
+        per_freq = (3.6e-11 * N ** 2.57 * (20.0 if scale > 1 else 1.0)              # assembly and QR
+                    + (2e-10 * N * D if adjoint else 1.2e-12 * N ** 2 * D))
     else:
         mat = scale * 8 * M * N + 32 * N * N if lsq else scale * 16 * N * N
         if adjoint:
-            rhs = scale * 12 * N * B
+            factor_phase = mat + scale * rec
+            direction_phase = 16 * R * M + scale * 12 * N * B + 32 * fields       # W in double precision
+            mem = 0.5e9 + max(factor_phase, direction_phase) + 8 * R * D
         else:
             rhs = (scale * 8 + 32) * M * B if lsq else scale * 16 * N * B
-        mem = 0.5e9 + mat + rhs + scale * rec + 8 * R * D + 32 * fields
-        per_freq = 2e-11 * N ** 3 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
-    return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9, "seconds": per_freq * max(n_freq - n_free, 0),
+            mem = 0.5e9 + mat + rhs + scale * rec + 8 * R * D + 32 * fields
+        per_freq = 4.9e-11 * N ** 2.89 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
+    per_freq += _point_field_seconds(N, D, gpu) if incidence == "point" else 0.0
+    once = _inside_check_seconds(N, D, gpu) if incidence == "point" else 0.0
+    return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9, "seconds": per_freq * max(n_freq - n_free, 0) + once,
             "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint)}
+
+
+def _point_field_seconds(N, D, gpu):
+    """Incident fields of D point sources at N elements, once per frequency (double precision)."""
+    return (1.2e-8 if gpu else 1.1e-8) * N * D
+
+
+def _inside_check_seconds(N, D, gpu):
+    """solve_table first checks that no point source lies inside the body (a ray cast per source against the N
+    triangles), once per table."""
+    return (1.0e-8 if gpu else 1.7e-7) * N * D
 
 
 def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
@@ -127,40 +168,56 @@ def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
 
 
 def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb, n_free, incidence,
-                        ka_max, tol, maxiter, krylov="lsqr"):
+                        ka_max, tol, maxiter, krylov="lsqr", iterations=None):
     """Memory and time of solve_table(solver="iterative"); bytes, M = N + n_chief rows, K columns per solve (R per
-    receiver; per direction the block that fits budget_mb, as solve_table chooses it), s = 1 in single and 2 in
-    double precision:
-      Krylov vectors and products   16 (3 M + 5 N) K + 2 * 8 s (M + N + R) K
+    receiver; per direction the block that fits budget_mb, as solve_table chooses it, at most D), s = 1 in single and
+    2 in double precision:
+      Krylov vectors and products   16 (3 M + 5 N) K + 2 * 8 s (M + N + R) K   (GMRES: + 16 * 11 N K)
       partial sums of the kernels    128 s max(M, 3 * 10^5)            (GPU; CPU: row tiles of budget_mb)
       receiver rows and W = t A^+    8 s R (N + M)                       (per receiver)
-      directions at once             8 s (M + 2 R) B                     (per receiver; B = min(doa_chunk, D) and
-                                     at most budget_mb, + 88 N B for point sources)
+      directions at once             B (field + 8 s (n_chief + 2 R))     (per receiver; B as solve_table sizes it:
+                                     at most doa_chunk, D and budget_mb / (8 s (M + 2 R) [+ 88 N for point
+                                     sources]); field = PLANE_FIELD_BYTES s N or POINT_FIELD_BYTES N with the
+                                     temporaries, so a block of plane waves can hold about 3 x budget_mb)
     plus 0.3 GB (GPU) or 0.5 GB (CPU) for the libraries. The near-field preconditioner is held in RAM on the CPU:
     about 2 kB per element (nearfield_gb). Memory is O(N K): no N x N array is formed.
     Time per frequency = setup (near-field entries and ILU) + iterations x 2 products (A and A^H) x (product +
-    preconditioner) + the products W b per direction as in the direct solve per receiver. A product costs M N
-    (4e-11 + 6e-12 k) s for k <= 16 columns per pass on the GPU, M N (6e-8 + 1e-10 k) s on the CPU; GMRES needs one
-    product per iteration and a probe solve of one column, LSQR two products per iteration; the
-    iterations are *estimated* by iterations_estimate at the mean ka of a band from 0 to ka_max (ka_max = 10 when not
-    given), at most maxiter. The real count depends on the body and on interior resonances; solve_table stores it
-    (solver_iterations)."""
+    preconditioner), summed over the blocks of directions (the last one may be smaller) + the products W b per
+    direction as in the direct solve per receiver (+ the point-source fields and inside check as in estimate_cost).
+    A product costs M N (2.4e-11 + 3.6e-12 k) s per pass of k <= 16 columns on the GPU (4 times that in double
+    precision), M N (6e-8 + 1e-10 k) s on the CPU; a preconditioner application 1.1e-9 s per near-field entry and
+    column + 0.4 ms. GPU constants fitted to timing runs with the measured iteration counts (RTX 4060 Ti; spheres of
+    1,280-20,480 and a head-and-torso mesh of 15,000-30,820 elements): totals -26 % to 0 %, and -25 % to -10 % on
+    earlier runs not used for the fit; the CPU constants are older and were not checked. GMRES needs one product per
+    iteration and a probe solve of one column, LSQR two products per iteration. The iterations are *estimated* by
+    iterations_estimate at the mean ka of a band from 0 to ka_max (ka_max = 10 when not given), at most maxiter,
+    unless `iterations` gives a count (e.g. solver_iterations of an earlier table of the same body). The real count
+    depends on the body and on interior resonances: 9-11 on spheres at ka = 3 against 21 estimated, 37-55 on a head
+    and torso at ka = 8.3 against 37; solve_table stores it (solver_iterations)."""
     s = itemsize / 8
     M = N + n_chief
     ka = 10.0 if ka_max is None else float(ka_max)
-    its = min(float(maxiter), iterations_estimate(ka / 2, tol))
+    estimated = iterations is None
+    its = min(float(maxiter), iterations_estimate(ka / 2, tol) if estimated else float(iterations))
     per_column = 16 * (3 * M + 5 * N) + 16 * s * (M + N + R)
+    if krylov == "gmres":
+        per_column += 16 * 11 * N                     # Krylov basis of at least 10 vectors, as solve_table sizes it
     if adjoint:
-        K, solves = max(R, 1), 1
-    else:
-        K = int(max(1, min(doa_chunk, budget_mb * 2 ** 20 // per_column)))
-        solves = -(-D // K)
+        K, blocks = max(R, 1), [max(R, 1)]
+    else:                                             # blocks of directions, never more columns than directions
+        K = int(max(1, min(doa_chunk, D, budget_mb * 2 ** 20 // per_column)))
+        blocks = [K] * (D // K) + ([D % K] if D % K else [])
+    solves = len(blocks)
+    # solve_table sizes the blocks of directions by W b's inputs (and 88 N for point sources); a block really holds the
+    # incident fields with their temporaries (PLANE_FIELD_BYTES s N per plane wave, POINT_FIELD_BYTES N per point
+    # source), plus the CHIEF and receiver values
     per_direction = 8 * s * (M + 2 * R) + (88 * N if incidence == "point" else 0)
     B = max(1, min(doa_chunk, D, budget_mb * 2 ** 20 // per_direction))
+    held = (POINT_FIELD_BYTES * N if incidence == "point" else PLANE_FIELD_BYTES * s * N) + 8 * s * (M - N + 2 * R)
     nnz = 38 * N                                      # near-field entries, radius 2 mean edges, with the diagonal
     mem = per_column * K
     if adjoint:
-        mem += 8 * s * R * (N + M) + per_direction * B
+        mem += 8 * s * R * (N + M) + held * B
     if gpu:
         mem += 0.3e9 + 128 * s * max(M, 3e5) + 100 * s * N
     else:
@@ -170,18 +227,21 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
         if not gpu:
             return M * N * (6e-8 + 1e-10 * k) * s
         passes = [min(16, k - c) for c in range(0, k, 16)]
-        return M * N * sum(4e-11 + 6e-12 * kc for kc in passes) * (4.0 if s > 1 else 1.0)
+        return M * N * sum(2.4e-11 + 3.6e-12 * kc for kc in passes) * (4.0 if s > 1 else 1.0)
 
-    precond = lambda k: 2e-9 * nnz * k + 1e-3                                    # ILU solve, transfers
+    precond = lambda k: 1.1e-9 * nnz * k + 4e-4                                  # ILU solve, transfers
     setup = 2.5e-7 * nnz
     if krylov == "gmres":                             # one product per iteration, a probe solve of one column
-        per_freq = setup + solves * its * (product(K) + precond(K)) + its * (product(1) + precond(1))
+        per_freq = setup + sum(its * (product(k) + precond(k)) for k in blocks) + its * (product(1) + precond(1))
     else:                                             # LSQR: two products per iteration
-        per_freq = setup + solves * 2 * its * (product(K) + precond(K))
+        per_freq = setup + sum(2 * its * (product(k) + precond(k)) for k in blocks)
     per_freq += (2e-10 if gpu else 9e-9) * N * D if adjoint else solves * R * N * 1e-10
-    return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9 if gpu else 0.0, "seconds": per_freq * max(n_freq - n_free, 0),
+    per_freq += _point_field_seconds(N, D, gpu) if incidence == "point" else 0.0
+    once = _inside_check_seconds(N, D, gpu) if incidence == "point" else 0.0
+    return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9 if gpu else 0.0,
+            "seconds": per_freq * max(n_freq - n_free, 0) + once,
             "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint), "solver": "iterative",
-            "iterations": its, "iterations_estimated": True, "nearfield_gb": 2e3 * N / 1e9, "columns": K,
+            "iterations": its, "iterations_estimated": estimated, "nearfield_gb": 2e3 * N / 1e9, "columns": K,
             "krylov": krylov}
 
 
@@ -234,7 +294,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 c=C_SOUND, doa_chunk=4096, precision="single", backend="auto",
                 integration="analytic", dyn_quad=1, budget_mb=256.0,
                 extra_metadata=None, resume=False, verbose=True, sources=None, formulation="chief",
-                adjoint="auto", solver="direct", tol=1e-5, maxiter=None, krylov="auto"):
+                adjoint="auto", solver="direct", tol=1e-5, maxiter=None, krylov="auto", chief_rule="depth"):
     """Total pressure table p[receiver, doa, freq] written to an HDF5 file (panel-major layout).
 
     Incidence: plane waves from the unit directions doa_grid (D, 3), towards the source (far field); or, with
@@ -253,16 +313,21 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     mean of the true pressure p(x) and the element's own constant value p_j (its own solid angle contributes
     -1/2 p_j, the jump of the double layer). The difference p(x) - p_j is first order in the element size, so the
     plain representation, like snapping, is only first-order accurate on the surface. The corrected value
-    2 (p_inc - M p)(x) - p_j removes that term: second-order accuracy at any point of the surface
-    (see examples/validation_sphere). On an edge or a vertex the jump is shared by the elements meeting there, and
-    p_j becomes their mean weighted by the solid angle each subtends (receiver_elements = (index, weight)).
+    2 (p_inc - M p)(x) - p_j removes that term: second-order accuracy at smooth points of the surface
+    (see examples/validation_sphere). In general the elements j touching the point subtend the fractions s_j of the
+    full solid angle (S = sum s_j; 1/2 inside an element or on a flat face, 1/4 on a 90-degree edge, 1/8 at a box
+    vertex) and the corrected value is (p_inc - M p)(x) / (1 - S) - sum_j s_j p_j / (1 - S). receiver_elements =
+    (index (R, K), weight (R, K)) with weights w_j = s_j / (1 - S) (panels.surface_receivers): the value is
+    (1 + sum_j w_j) (p_inc - M p)(x) - sum_j w_j p_j; one index per receiver means weight 1 (2 rep - p_j).
     Formulation. "chief" (default): CBIE + CHIEF, least squares. "burton-miller": CBIE + alpha * (normal derivative
     equation), alpha = -j/k, square system (LU); unique at every frequency without interior points (CHIEF settings are
     then ignored). See docs/method.md.
-    CHIEF (irregular frequencies). Without chief_points, interior points are chosen automatically (20 points,
-    chief.chief_points); a thin-walled body that has no point deep enough is solved with the CBIE alone, which is
-    safe there (its irregular frequencies lie far above the band the mesh resolves). Pass chief_points to choose
-    them yourself, or use_chief=False to switch CHIEF off.
+    CHIEF (irregular frequencies). Without chief_points, interior points are chosen automatically
+    (chief.chief_points: 20 points, more for bodies that are large against the wavelength, 0.25 (k_max R)^2,
+    R the depth of the body, k_max of the highest frequency); a thin-walled body that has no point deep enough is solved with the CBIE alone, which is
+    safe there (its irregular frequencies lie far above the band the mesh resolves). chief_rule="parts" counts the
+    automatic points per thick part of the body instead (chief.chief_points(rule="parts"); for bodies with several
+    thick parts). Pass chief_points to choose them yourself, or use_chief=False to switch CHIEF off.
     Solves. The receiver values are linear in the surface solution, t x with t (R, N), and x = A^+ b. Per direction
     (adjoint=False) every right-hand side b is solved, O(N^2) each. Per receiver (adjoint=True) the transposed system
     is solved once for the R rows of t, W = t A^+, and every direction then costs the product W b, O(R N); the
@@ -306,7 +371,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         from .chief import chief_points as _find_chief_points
         from .stl_io import mesh_from_arrays
         chief_points = _find_chief_points(mesh_from_arrays(verts, tris), n=20, seed=0,
-                                          use_gpu=(backend != "numpy"), verbose=verbose)
+                                          use_gpu=(backend != "numpy"), verbose=verbose,
+                                          k_max=2 * math.pi * float(np.max(freqs)) / c, rule=chief_rule)
     if use_chief and len(chief_points) == 0:          # thin-walled body, see chief.chief_points
         use_chief = False
     from tqdm import tqdm
@@ -344,6 +410,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 r_w = np.ones(r_idx.shape)
             if r_idx.shape[0] != len(positions) or r_idx.shape != r_w.shape:
                 raise ValueError("receiver_elements: one element index (or index/weight row) per receiver")
+            r_scale = 1.0 + r_w.sum(axis=1)             # 1 / (1 - S): 2 on a face, more on an edge or a vertex
+            if not np.all(np.isfinite(r_scale)) or (r_scale < 1).any():
+                raise ValueError("receiver_elements: the weights of a receiver must be finite with a non-negative sum")
         else:
             mode = "representation"
     else:
@@ -414,9 +483,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     pidx_g = bk.asarray(panel_indices) if mode == "element" else None
     ridx_g = bk.asarray(r_idx) if mode == "surface" else None
     rw_g = bk.asarray(r_w, dtype=rdt) if mode == "surface" else None
+    scale_g = bk.asarray(r_scale, dtype=rdt) if mode == "surface" else None    # 1 + sum of the weights
     # Receiver rows from double-precision geometry: a surface receiver is evaluated a nanometre above its element
     # (panels.surface_receivers), far below the rounding of single-precision coordinates, and the corrected surface
-    # value 2 (p_inc - M p) - p_j holds in the limit of zero height (its error grows linearly with the height). Only
+    # value (1 + sum w) (p_inc - M p) - sum w p_j holds in the limit of zero height (its error grows linearly with the
+    # height). Only
     # R x N entries; in double precision these are the arrays of the system.
     if mode != "element" and rdt != np.float64:
         el_rec = Elements(bk, verts, tris, centroids, normals, areas, dyn_quad=dyn_quad, real_dtype=np.float64)
@@ -439,7 +510,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         else:
             t = -receiver_matrix(k)
             if mode == "surface":
-                t *= 2
+                t *= scale_g[:, None]
                 for kk in range(ridx_g.shape[1]):
                     t[xp.arange(R), ridx_g[:, kk]] -= rw_g[:, kk]
         return t
@@ -456,7 +527,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             del b
             if use_chief:
                 out += W[:, N:] @ incident(k, chief_g, d0, d1)
-            if c_inc:
+            if mode == "surface":
+                out += scale_g[:, None] * incident(k, rec_g, d0, d1)
+            elif c_inc:
                 out += c_inc * incident(k, rec_g, d0, d1)
             buf[:, d0:d1] = bk.asnumpy(out).astype(np.complex64)
             del out
@@ -511,7 +584,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 out = incident(k, rec_g, d0, d1) - rdl.astype(cdt, copy=False)
                 del rdl
                 if mode == "surface":
-                    out = 2 * out
+                    out = scale_g[:, None] * out
                     for kk in range(ridx_g.shape[1]):
                         out -= rw_g[:, kk, None] * sol[ridx_g[:, kk], :]
             buf[:, d0:d1] = bk.asnumpy(out).astype(np.complex64)
@@ -666,6 +739,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                     W = bk.lu_adjoint(lu, t).astype(cdt, copy=False)
                     del lu
                 del t
+                # return the factorized matrix to the device: CuPy's pool would keep its block, and the incident
+                # fields of the directions could reuse it only in pieces that fit, so that both would add up
+                bk.free()
                 directions_from_rows(k, W, alpha)
                 del W
                 p_dset[:, :, i] = buf
@@ -696,7 +772,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                     Mc = Mrec if Mrec is not None else receiver_matrix(k, r0, r1)
                     out = incident(k, rec_g[r0:r1], d0, d1) - Mc @ sol
                     if mode == "surface":
-                        out = 2 * out
+                        out = scale_g[r0:r1, None] * out
                         for kk in range(ridx_g.shape[1]):
                             out -= rw_g[r0:r1, kk, None] * sol[ridx_g[r0:r1, kk], :]
                     buf[r0:r1, d0:d1] = bk.asnumpy(out).astype(np.complex64)
