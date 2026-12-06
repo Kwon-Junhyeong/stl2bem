@@ -8,11 +8,10 @@ frequency, p_ref the direct CHIEF table (with --no_direct: the LSQR table). Appe
 
     python examples/benchmark/thin_walls.py star 500:12500:2000
     python examples/benchmark/thin_walls.py mug 500:9500:500
-    python examples/benchmark/thin_walls.py boat 500:9500:500 --no_direct
-    python examples/benchmark/thin_walls.py bell 500:6500:500 --no_direct
+    python examples/benchmark/thin_walls.py boat 500:9500:500
+    python examples/benchmark/thin_walls.py bell 500:6500:500
 
-(thin_walls.json: these runs with a CuPy pool of 1.1 GB on a GPU shared with other jobs, which left no room for the
-direct solver on the boat and the bell.)
+(thin_walls.json: these runs on an idle GPU, with the direct solver as the reference on all four bodies.)
 """
 from __future__ import annotations
 

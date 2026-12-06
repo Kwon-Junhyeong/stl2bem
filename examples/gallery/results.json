@@ -3,23 +3,23 @@
   "elements": 3800,
   "edge_mm": 2.9325273168987076,
   "field_hz": 4000.0,
-  "seconds": 3.41474986076355
+  "seconds": 3.541217803955078
  },
  "boat": {
   "elements": 9912,
   "edge_mm": 3.7727612370484533,
   "field_hz": 3000.0,
-  "seconds": 8.729517221450806
+  "seconds": 7.8756914138793945
  },
  "mug": {
   "elements": 8400,
   "edge_mm": 4.145223162523773,
   "peak_hz": 763.7301587301587,
-  "peak_db": 23.475383758544922,
+  "peak_db": 23.475387573242188,
   "estimate": "quarter wave",
   "estimate_hz": 775.3164556962026,
   "field_hz": 2500.0,
-  "seconds": 51.43099522590637
+  "seconds": 45.98518252372742
  },
  "bottle": {
   "elements": 7006,
@@ -29,7 +29,7 @@
   "estimate": "Helmholtz",
   "estimate_hz": 160.0,
   "field_hz": 144.5,
-  "seconds": 17.019287109375
+  "seconds": 15.278239488601685
  },
  "bell": {
   "elements": 12012,
@@ -37,7 +37,7 @@
   "peak_hz": 800.0,
   "peak_db": 25.361040115356445,
   "field_hz": 2500.0,
-  "seconds": 104.71346950531006
+  "seconds": 95.55890989303589
  },
  "pipe": {
   "elements": 6040,
@@ -47,6 +47,6 @@
   "estimate": "open pipe",
   "estimate_hz": 726.6949152542373,
   "field_hz": 1445.0,
-  "seconds": 11.899294137954712
+  "seconds": 10.498208045959473
  }
 }

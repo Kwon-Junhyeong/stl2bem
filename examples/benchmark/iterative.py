@@ -13,7 +13,7 @@ mean |p_exact| against the series solution at the exact microphone positions.
     python examples/benchmark/iterative.py --mesh star,boat --freqs 1000,4000,8000
     python examples/benchmark/iterative.py --mesh cs70,cs130 --freqs 1715,4000 --solvers iterative
 
-(results_iterative.json: these runs with --pool_limit_gb 1.1 on a GPU shared with other jobs.)
+(results_iterative.json: these runs with --pool_limit_gb 1.1 on an idle GPU.)
 """
 from __future__ import annotations
 

@@ -3,112 +3,112 @@
   "n": 10,
   "elements": 1200,
   "backend": "cupy",
-  "seconds_per_freq": 0.014399528503417969,
+  "seconds_per_freq": 0.013888359069824219,
   "chief": 20,
-  "gpu_peak_gb": 0.1171875,
-  "peak_rss_gb": 0.7386322021484375
+  "gpu_peak_gb": 0.10546875,
+  "peak_rss_gb": 0.7407379150390625
  },
  "cupy_2700": {
   "n": 15,
   "elements": 2700,
   "backend": "cupy",
-  "seconds_per_freq": 0.03969717025756836,
+  "seconds_per_freq": 0.03704428672790527,
   "chief": 20,
-  "gpu_peak_gb": 0.322265625,
-  "peak_rss_gb": 0.7389564514160156
+  "gpu_peak_gb": 0.251953125,
+  "peak_rss_gb": 0.7410392761230469
  },
  "cupy_4800": {
   "n": 20,
   "elements": 4800,
   "backend": "cupy",
-  "seconds_per_freq": 0.12250411510467529,
+  "seconds_per_freq": 0.11296641826629639,
   "chief": 20,
-  "gpu_peak_gb": 0.732421875,
-  "peak_rss_gb": 0.7397384643554688
+  "gpu_peak_gb": 0.4296875,
+  "peak_rss_gb": 0.7415390014648438
  },
  "cupy_7500": {
   "n": 25,
   "elements": 7500,
   "backend": "cupy",
-  "seconds_per_freq": 0.35945022106170654,
+  "seconds_per_freq": 0.33011317253112793,
   "chief": 20,
-  "gpu_peak_gb": 1.29498291015625,
-  "peak_rss_gb": 0.7430419921875
+  "gpu_peak_gb": 0.677734375,
+  "peak_rss_gb": 0.7441215515136719
  },
  "cupy_10800": {
   "n": 30,
   "elements": 10800,
   "backend": "cupy",
-  "seconds_per_freq": 0.8109476566314697,
+  "seconds_per_freq": 0.7395583391189575,
   "chief": 20,
-  "gpu_peak_gb": 1.845703125,
-  "peak_rss_gb": 0.7419395446777344
+  "gpu_peak_gb": 1.126953125,
+  "peak_rss_gb": 0.7454681396484375
  },
  "cupy_14700": {
   "n": 35,
   "elements": 14700,
   "backend": "cupy",
-  "seconds_per_freq": 1.862770915031433,
+  "seconds_per_freq": 1.6808576583862305,
   "chief": 20,
-  "gpu_peak_gb": 2.75994873046875,
-  "peak_rss_gb": 0.7476425170898438
- },
- "numpy_1200": {
-  "n": 10,
-  "elements": 1200,
-  "backend": "numpy",
-  "seconds_per_freq": 0.4466691017150879,
-  "chief": 20,
-  "peak_rss_gb": 0.604888916015625
- },
- "numpy_2700": {
-  "n": 15,
-  "elements": 2700,
-  "backend": "numpy",
-  "seconds_per_freq": 0.9650288820266724,
-  "chief": 20,
-  "peak_rss_gb": 0.8383598327636719
- },
- "numpy_4800": {
-  "n": 20,
-  "elements": 4800,
-  "backend": "numpy",
-  "seconds_per_freq": 2.8599075078964233,
-  "chief": 20,
-  "peak_rss_gb": 1.445556640625
- },
- "numpy_7500": {
-  "n": 25,
-  "elements": 7500,
-  "backend": "numpy",
-  "seconds_per_freq": 9.625829458236694,
-  "chief": 20,
-  "peak_rss_gb": 2.7041702270507812
- },
- "numpy_10800": {
-  "n": 30,
-  "elements": 10800,
-  "backend": "numpy",
-  "seconds_per_freq": 26.444284081459045,
-  "chief": 20,
-  "peak_rss_gb": 5.021816253662109
+  "gpu_peak_gb": 1.912109375,
+  "peak_rss_gb": 0.7487258911132812
  },
  "cupy_19200": {
   "n": 40,
   "elements": 19200,
   "backend": "cupy",
-  "seconds_per_freq": 4.049406290054321,
+  "seconds_per_freq": 3.6629152297973633,
   "chief": 20,
-  "gpu_peak_gb": 4.025390625,
-  "peak_rss_gb": 0.7456169128417969
+  "gpu_peak_gb": 3.080078125,
+  "peak_rss_gb": 0.748809814453125
  },
  "cupy_24300": {
   "n": 45,
   "elements": 24300,
   "backend": "cupy",
-  "seconds_per_freq": 8.010815262794495,
+  "seconds_per_freq": 7.3123332262039185,
   "chief": 20,
-  "gpu_peak_gb": 5.60546875,
-  "peak_rss_gb": 0.7482376098632812
+  "gpu_peak_gb": 4.740234375,
+  "peak_rss_gb": 0.7527351379394531
+ },
+ "numpy_1200": {
+  "n": 10,
+  "elements": 1200,
+  "backend": "numpy",
+  "seconds_per_freq": 0.3877122402191162,
+  "chief": 20,
+  "peak_rss_gb": 0.6046257019042969
+ },
+ "numpy_2700": {
+  "n": 15,
+  "elements": 2700,
+  "backend": "numpy",
+  "seconds_per_freq": 0.8569158315658569,
+  "chief": 20,
+  "peak_rss_gb": 0.8659515380859375
+ },
+ "numpy_4800": {
+  "n": 20,
+  "elements": 4800,
+  "backend": "numpy",
+  "seconds_per_freq": 2.6649993658065796,
+  "chief": 20,
+  "peak_rss_gb": 1.4435806274414062
+ },
+ "numpy_7500": {
+  "n": 25,
+  "elements": 7500,
+  "backend": "numpy",
+  "seconds_per_freq": 7.474367141723633,
+  "chief": 20,
+  "peak_rss_gb": 2.710845947265625
+ },
+ "numpy_10800": {
+  "n": 30,
+  "elements": 10800,
+  "backend": "numpy",
+  "seconds_per_freq": 24.014618396759033,
+  "chief": 20,
+  "peak_rss_gb": 5.0337371826171875
  }
 }
