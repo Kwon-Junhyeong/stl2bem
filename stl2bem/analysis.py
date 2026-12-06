@@ -1,9 +1,9 @@
-"""Analysis of response tables: loading, free-field references, direction-of-arrival error caused by the body.
+"""Analysis of response tables: loading, free-field references and direction-of-arrival error.
 
-Typical question: an array is mounted on a device; the localization algorithm uses free-field steering vectors
-(microphone positions only). How far off are its estimates because of the body? `doa_error` feeds the table of the
-body (the "truth") to an estimator steered with another model (free field, or another table) and returns the angular
-error per source direction.
+A typical question: an array is mounted on a device, and the localization algorithm uses free-field
+steering vectors computed from the microphone positions alone. How far off are its estimates
+because of the body? `doa_error` feeds the table of the body to an estimator steered with another
+model (the free field, or another table) and returns the angular error for every source direction.
 
     from stl2bem.analysis import load_table, free_field, doa_error
     body = load_table("p_total_robot_..._4panel.h5")
@@ -19,31 +19,66 @@ import numpy as np
 
 @dataclass
 class Table:
-    p: np.ndarray            # (R, D, F) complex, package convention (see bem_core.CONVENTION)
-    doa: np.ndarray          # (D, 3) unit vectors towards the source
-    freqs: np.ndarray        # (F,)
-    positions: np.ndarray    # (R, 3) receiver positions [m]
+    """Response table of R receivers, D directions and F frequencies.
+
+    Attributes
+    ----------
+    p : ndarray of complex, shape (R, D, F)
+        Pressure in the package convention (see ``bem_core.CONVENTION``).
+    doa : ndarray, shape (D, 3)
+        Unit vectors towards the sources.
+    freqs : ndarray, shape (F,)
+        Frequencies [Hz].
+    positions : ndarray, shape (R, 3)
+        Receiver positions [m].
+    attrs : dict
+        Attributes of the HDF5 file.
+    sources : ndarray, shape (D, 3), optional
+        Positions of the point sources [m] (near field). None for plane waves.
+    """
+
+    p: np.ndarray
+    doa: np.ndarray
+    freqs: np.ndarray
+    positions: np.ndarray
     attrs: dict = field(default_factory=dict)
-    sources: np.ndarray | None = None   # (D, 3) point-source positions [m] (near field); None for plane waves
+    sources: np.ndarray | None = None
 
     @property
     def az_el(self):
-        """(azimuth, elevation) in degrees of every direction."""
+        """Azimuth and elevation of every direction, in degrees."""
         az = np.degrees(np.arctan2(self.doa[:, 1], self.doa[:, 0])) % 360
         el = np.degrees(np.arcsin(np.clip(self.doa[:, 2], -1, 1)))
         return az, el
 
     def select(self, receivers=None, doa=None, freqs=None) -> "Table":
+        """Table of the given receivers, directions and frequencies (indices, slices or masks)."""
         r = slice(None) if receivers is None else receivers
         d = slice(None) if doa is None else doa
         f = slice(None) if freqs is None else freqs
-        return Table(self.p[r][:, d][:, :, f], self.doa[d], self.freqs[f], self.positions[r], dict(self.attrs),
-                     None if self.sources is None else self.sources[d])
+        return Table(self.p[r][:, d][:, :, f], self.doa[d], self.freqs[f], self.positions[r],
+                     dict(self.attrs), None if self.sources is None else self.sources[d])
 
 
 def load_table(path, receivers=None, elevations=None, band=None) -> Table:
-    """Read a table; optionally only some receivers, the directions at given elevations (degrees, nearest grid
-    row of an az x el grid) and the frequencies within band=(lo, hi) Hz. Reads only what is needed."""
+    """Read a response table written by `solve_table`.
+
+    Parameters
+    ----------
+    path : str or Path
+        HDF5 file.
+    receivers : array_like of int, optional
+        Indices of the receivers to read. Default: all.
+    elevations : float or array_like, optional
+        Elevations [deg]. Only the directions of the nearest elevation rows of an azimuth by
+        elevation grid are read. Default: all directions.
+    band : tuple of float, optional
+        ``(lo, hi)``: only the frequencies within the band are read [Hz]. Default: all.
+
+    Returns
+    -------
+    table : Table
+    """
     with h5py.File(path, "r") as f:
         doa = f["doa_grid"][:].astype(np.float64)
         freqs = f["freqs"][:].astype(np.float64)
@@ -53,8 +88,9 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
         if elevations is not None:
             el = np.degrees(np.arcsin(np.clip(doa[:, 2], -1, 1)))
             levels = np.unique(np.round(el, 6))
-            d_idx = np.concatenate([np.nonzero(np.isclose(el, levels[np.argmin(np.abs(levels - e))]))[0]
-                                    for e in np.atleast_1d(elevations)])
+            d_idx = np.concatenate(
+                [np.nonzero(np.isclose(el, levels[np.argmin(np.abs(levels - e))]))[0]
+                 for e in np.atleast_1d(elevations)])
         else:
             d_idx = np.arange(len(doa))
         f_idx = (np.arange(len(freqs)) if band is None
@@ -65,13 +101,29 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
 
 
 def free_field(t: Table, positions=None, doa=None, c: float = 343.0) -> Table:
-    """Free-field table (no body) at the given (or the table's) receiver positions and directions; point sources
-    if the table has them (same normalization as the solver: 1 at the origin)."""
+    """Table of the same sources without the body.
+
+    Parameters
+    ----------
+    t : Table
+        Table that gives the frequencies, the directions and, when it has them, the point sources.
+    positions : array_like, shape (R, 3), optional
+        Receiver positions [m]. Default: those of `t`.
+    doa : array_like, shape (D, 3), optional
+        Plane-wave directions. Default: the sources of `t`.
+    c : float
+        Speed of sound [m/s].
+
+    Returns
+    -------
+    table : Table
+        Free-field pressure, normalized like the solver: 1 at the origin.
+    """
     pos = t.positions if positions is None else np.asarray(positions, np.float64)
     k = 2 * np.pi * t.freqs / c
     if t.sources is not None and doa is None:
         s = t.sources
-        r = np.linalg.norm(pos[:, None] - s[None], axis=2)                       # (R, D)
+        r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
         r0 = np.linalg.norm(s, axis=1)[None]
         dr = ((pos * pos).sum(1)[:, None] - 2 * pos @ s.T) / (r + r0)
         p = (r0 / r)[:, :, None] * np.exp(-1j * dr[:, :, None] * k[None, None, :])
@@ -82,14 +134,18 @@ def free_field(t: Table, positions=None, doa=None, c: float = 343.0) -> Table:
 
 
 def azimuth_ring(n: int = 360, elevation_deg: float = 0.0) -> np.ndarray:
+    """Unit vectors of `n` equally spaced azimuths at one elevation, shape (n, 3)."""
     a = np.radians(np.arange(n) * 360.0 / n)
     e = np.radians(elevation_deg)
     return np.column_stack([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.full(n, np.sin(e))])
 
 
 def _srp_phat(X, S):
-    """X (R, F) one source; S (R, G, F) steering. Sum over microphone pairs and bins of PHAT-weighted cross-spectra
-    projected on the steering phases (DiBiase 2000)."""
+    """SRP-PHAT map (G,) of one source X (R, F) for the steering vectors S (R, G, F).
+
+    The PHAT-weighted cross-spectra are projected on the steering phases and summed over the
+    microphone pairs and the frequency bins (DiBiase 2000).
+    """
     R = X.shape[0]
     out = np.zeros(S.shape[1])
     for i in range(R):
@@ -103,7 +159,11 @@ def _srp_phat(X, S):
 
 
 def _music(X, S, n_src: int = 1):
-    """Narrowband MUSIC per bin with the rank-one covariance of X, pseudo-spectra normalized and averaged."""
+    """MUSIC map (G,) of one source X (R, F) for the steering vectors S (R, G, F).
+
+    Narrowband MUSIC is applied in every bin to the rank-one covariance of X, and the normalized
+    pseudo-spectra are summed over the bins.
+    """
     R, F = X.shape
     out = np.zeros(S.shape[1])
     for fi in range(F):
@@ -119,17 +179,37 @@ def _music(X, S, n_src: int = 1):
 
 
 def angle_between(u, v) -> np.ndarray:
+    """Angle between unit vectors along the last axis, in degrees."""
     return np.degrees(np.arccos(np.clip(np.sum(u * v, -1), -1, 1)))
 
 
-def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat", search: str = "azimuth",
-              sources=None) -> dict:
-    """Localization error when the observations come from `truth` and the estimator is steered with `model`.
+def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
+              search: str = "azimuth", sources=None) -> dict:
+    """Localization error when the observations follow one table and the estimator another.
 
-    truth, model: tables with the same receivers and frequencies; model.doa is the search grid.
-    search='azimuth': estimate the azimuth only (planar arrays, sources near the horizon); the error is the signed
-    azimuth difference. search='full': search all model directions; the error is the great-circle angle.
-    sources: indices of truth directions to test (default all). Returns a dict of arrays."""
+    Parameters
+    ----------
+    truth : Table
+        Table that the observations follow.
+    model : Table
+        Table that steers the estimator, with the receivers and frequencies of `truth`. Its
+        directions are the search grid.
+    band : tuple of float, optional
+        ``(lo, hi)``: frequencies used [Hz]. Default: all.
+    method : {"srp-phat", "music"}
+        Estimator.
+    search : {"azimuth", "full"}
+        ``"azimuth"`` adds the signed azimuth error, for planar arrays and sources near the
+        horizon. ``"full"`` reports the great-circle angle only.
+    sources : array_like of int, optional
+        Indices of the directions of `truth` to test. Default: all.
+
+    Returns
+    -------
+    result : dict
+        ``"true"`` and ``"estimate"`` (unit vectors, shape (S, 3)), ``"angle"`` (great-circle
+        error [deg], shape (S,)) and, with ``search="azimuth"``, ``"azimuth_error"`` [deg].
+    """
     if truth.p.shape[0] != model.p.shape[0] or not np.allclose(truth.freqs, model.freqs):
         raise ValueError("truth and model need the same receivers and frequencies")
     f_sel = (np.ones(len(truth.freqs), bool) if band is None
@@ -150,7 +230,8 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat", s
 
 
 def summarize(err: dict, key: str = None) -> str:
+    """One line with the mean, 95th percentile and maximum of the absolute error of `doa_error`."""
     e = err[key or ("azimuth_error" if "azimuth_error" in err else "angle")]
     a = np.abs(e)
-    return (f"mean |err| {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, max {a.max():.2f}, "
-            f"mean signed {e.mean():+.2f}")
+    return (f"mean |err| {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, "
+            f"max {a.max():.2f}, mean signed {e.mean():+.2f}")
