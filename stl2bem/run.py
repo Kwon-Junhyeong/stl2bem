@@ -60,7 +60,8 @@ def build_parser():
     """Argument parser of ``stl2bem``."""
     p = argparse.ArgumentParser(
         "stl2bem", formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        description="Compute a BEM pressure table of a rigid body from a closed STL mesh.")
+        description="Compute the transfer functions of microphones on a rigid body from a closed "
+                    "STL mesh (BEM).")
     g = p.add_argument_group("body")
     g.add_argument("--stl", required=True, help="closed STL surface of the body")
     g.add_argument("--units", required=True, choices=["m", "cm", "mm"],
@@ -140,12 +141,12 @@ def build_parser():
     g.add_argument("--budget_mb", type=float, default=256.0,
                    help="memory for assembly temporaries [MB]")
     g.add_argument("--solve_per", default="auto", choices=["auto", "receiver", "direction"],
-                   help="one solve per receiver (transposed system) or per direction; auto: per "
-                        "receiver when there are fewer receivers than directions")
+                   help="one adjoint solve per receiver (minimum-norm) or one solve per direction; "
+                        "auto: per receiver when there are fewer receivers than directions")
     g.add_argument("--solver", default="direct", choices=["direct", "iterative"],
                    help="direct: assemble and factorize the matrix (memory ~ N^2); iterative: "
-                        "matrix-free LSQR with a near-field preconditioner (memory ~ N, see "
-                        "docs/method.md)")
+                        "matrix-free LSQR or GMRES (--krylov) with a near-field preconditioner "
+                        "(memory ~ N, see docs/method.md)")
     g.add_argument("--tol", type=float, default=1e-5,
                    help="relative residual of --solver iterative")
     g.add_argument("--maxiter", type=_positive_int, default=1000,
@@ -280,7 +281,7 @@ def main(argv=None):
     print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, "
           f"file ~ {est['file_mb']:.0f} MB, "
           f"solves per {'receiver' if est['adjoint'] else 'direction'}, time ~ {when} "
-          f"({'RTX 4060 Ti' if bk.gpu else '20-thread CPU'} reference; "
+          f"({'GPU' if bk.gpu else 'CPU'} of the reference machine in docs/validation.md; "
           f"fewer --n_az/--n_el or --nfft is faster)")
     if args.solver == "iterative":
         print(f"             iterative solver: ~{est['iterations']:.0f} {krylov.upper()} "
