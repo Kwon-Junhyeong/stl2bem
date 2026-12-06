@@ -246,7 +246,9 @@ def test_estimate_cost_of_the_iterative_solver():
     assert it[0]["iterations_estimated"] and it[0]["adjoint"] and it[0]["columns"] == 8
     grow = [b["memory_gb"] - a["memory_gb"] for a, b in zip(it, it[1:])]
     assert grow[1] == pytest.approx(2 * grow[0], rel=0.05)              # linear in N
-    assert it[2]["memory_gb"] < 1.0 < estimate_cost(20000, **kw)["memory_gb"]
+    # the block of directions (budget_mb of W b inputs, about three times that with the plane-wave temporaries) and
+    # the Krylov vectors stay well below the dense matrix
+    assert it[2]["memory_gb"] < 1.5 < estimate_cost(20000, **kw)["memory_gb"]
     assert it[1]["seconds"] > 3 * it[0]["seconds"]                     # products cost N^2
     assert (estimate_cost(20000, solver="iterative", ka_max=20.0, **kw)["iterations"]
             > it[0]["iterations"])
@@ -256,6 +258,20 @@ def test_estimate_cost_of_the_iterative_solver():
     assert gm["krylov"] == "gmres" and gm["seconds"] < it[0]["seconds"]   # one product per iteration, not two
     with pytest.raises(ValueError, match="solver"):
         estimate_cost(20000, solver="gmres", **kw)
+
+
+def test_estimate_cost_iterative_blocks_and_known_iterations():
+    """Per direction a block never has more columns than there are directions (the estimate used to count a full
+    block of hundreds of columns for 10 directions); a measured iteration count replaces the estimated one."""
+    kw = dict(n_chief=20, n_freq=1, n_panel=2, doa_chunk=4096, gpu=True, solver="iterative", ka_max=6.0)
+    few = estimate_cost(5120, n_doa=10, adjoint=False, **kw)
+    many = estimate_cost(5120, n_doa=1000, adjoint=False, **kw)
+    assert few["columns"] == 10 and many["columns"] > 100
+    assert few["seconds"] < 0.2 * many["seconds"]
+    est = estimate_cost(5120, n_doa=1000, **kw)
+    known = estimate_cost(5120, n_doa=1000, iterations=10, **kw)
+    assert est["iterations_estimated"] and not known["iterations_estimated"] and known["iterations"] == 10
+    assert known["seconds"] < est["seconds"]                          # 12 + 3 ka = 21 estimated at ka = 3
 
 
 def test_command_line_iterative(tmp_path, capsys):
@@ -277,3 +293,24 @@ def test_command_line_iterative(tmp_path, capsys):
     assert np.abs(p_it - p_dir).max() < 1e-5 * np.abs(p_dir).max()
     with pytest.raises(SystemExit):
         main(args + ["--solver", "iterative", "--formulation", "burton-miller", "--dry_run"])
+
+
+@pytest.mark.parametrize("adjoint", [True, False])
+def test_iterative_edge_and_vertex_receivers_match_direct(tmp_path, adjoint):
+    """Receivers on an edge and a vertex of a box (corrected value with S = 1/4 and 1/8): the iterative solver uses the
+    same weights as the direct one, per receiver and per direction."""
+    m = mesh_from_arrays(*box(0.2, 0.1, 0.05, 4))
+    pts_in = np.array([[0.0213, 0.0117, 0.025], [0.0213, -0.05, 0.025], [0.1, -0.05, 0.025]])
+    rec, w, _ = surface_receivers(pts_in, m, verbose=False)
+    doa = np.random.default_rng(1).normal(size=(6, 3))
+    doa /= np.linalg.norm(doa, axis=1, keepdims=True)
+    pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
+    out = {}
+    for solver in ("direct", "iterative"):
+        fn = tmp_path / f"{solver}.h5"
+        kw = dict(solver="iterative", tol=1e-10) if solver == "iterative" else {}
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [1500.0], doa, str(fn), receivers=rec,
+                    receiver_elements=w, chief_points=pts, backend="numpy", precision="double", adjoint=adjoint,
+                    verbose=False, **kw)
+        out[solver] = load_table(fn).p
+    assert np.abs(out["iterative"] - out["direct"]).max() < 1e-6 * np.abs(out["direct"]).max()

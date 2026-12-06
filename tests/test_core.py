@@ -145,6 +145,46 @@ def test_point_sources_rigid_sphere(tmp_path):
     assert np.allclose(ff.p[:, :, 1], r0 / r * np.exp(-1j * k * (r - r0)), atol=1e-6)
 
 
+def test_rigid_sphere_series_at_low_ka():
+    """The exact series at small ka (sources and receivers far from the sphere make the term count large while
+    h_n'(ka) overflows from n ~ 100 on): finite, the point-source series tends to the plane-wave series like 1 / r_s,
+    the plane-wave series matches the low-frequency limit on the surface and tends to the incident wave far away."""
+    from stl2bem import rigid_sphere_point
+    a = 0.0928
+    rng = np.random.default_rng(0)
+    d = rng.normal(size=(40, 3))
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+    pts = np.array([[0.0, a, 0.0], [0.0, -a, 0.0], [0.3, 0.0, 0.0]])
+    for ka in (0.005, 0.05, 0.2):                    # 18, 175 and 700 Hz for this radius; 0.05 and 0.2 failed before
+        k = ka / a
+        pw = rigid_sphere(k, a, pts, d)
+        for rs in (100.0, 1e4):
+            p = rigid_sphere_point(k, a, pts, rs * d)
+            assert np.isfinite(p).all()
+            assert np.abs(p - pw).max() < 2 * 0.3 / rs          # near-field correction ~ r / r_s
+        far = np.array([[100.0, 0.0, 0.0], [0.0, -1000.0, 0.0]])
+        q = rigid_sphere(k, a, far, d)                           # failed before (NaN)
+        assert np.isfinite(q).all()
+        assert np.abs(q - np.exp(1j * k * far @ d.T)).max() < 1e-4
+    # low-frequency limit on the surface: p = 1 + (3/2) j ka (d . r_hat) + O(ka^2) (package convention)
+    ka = 1e-3
+    p = rigid_sphere(ka / a, a, np.array([[a, 0.0, 0.0]]), np.array([[1.0, 0, 0], [0, 1.0, 0], [-1.0, 0, 0]]))
+    assert np.allclose(p[0], [1 + 1.5j * ka, 1, 1 - 1.5j * ka], atol=5 * ka ** 2)
+    # head-sized sphere, sources at 1.7 m, 200 Hz: as the series written out with few terms
+    k = 2 * np.pi * 200 / 343
+    src = 1.7 * d
+    ears = np.array([[0.0, a, 0.0], [0.0, -a, 0.0]])
+    p = rigid_sphere_point(k, a, ears, src)
+    from scipy.special import eval_legendre, spherical_jn, spherical_yn
+    n = np.arange(30)
+    hp = spherical_jn(n, k * a, True) + 1j * spherical_yn(n, k * a, True)
+    hs = spherical_jn(n[:, None], k * 1.7) + 1j * spherical_yn(n[:, None], k * 1.7)
+    cg = (ears / a) @ d.T
+    ref = sum((2 * m + 1) * 1j / (k * a) ** 2 / hp[m] * hs[m] * eval_legendre(m, cg) for m in n)
+    ref = np.conj(1j * k / (4 * np.pi) * ref / (np.exp(1j * k * 1.7) / (4 * np.pi * 1.7)))
+    assert np.abs(p - ref).max() < 1e-12
+
+
 def test_far_point_source_is_a_plane_wave(tmp_path):
     """A point source far away gives the plane-wave table (difference falls like size / distance)."""
     m = mesh_from_arrays(*box(0.2, 0.1, 0.06, 5))
@@ -331,6 +371,109 @@ def test_no_chief_points_when_none_are_asked_for():
     assert chief_points(m, n=-1, use_gpu=False, verbose=False).shape == (0, 3)
 
 
+def test_chief_point_count_grows_with_ka():
+    """k_max raises the number of points to 0.25 (k R)^2 (R = depth of the body) and leaves the points unchanged
+    where that is below n."""
+    from stl2bem.chief import PER_KR2, _nearest_surface_dist
+    m = mesh_from_arrays(*icosphere(0.1, 3))
+    base = chief_points(m, n=20, seed=0, use_gpu=False, verbose=False)
+    assert np.array_equal(base, chief_points(m, n=20, seed=0, use_gpu=False, verbose=False, k_max=10.0))
+    k = 200.0                                                        # ka = 20
+    pts = chief_points(m, n=20, seed=0, use_gpu=False, verbose=False, k_max=k)
+    depth = _nearest_surface_dist(np.zeros((1, 3)), m.centroids)[0]  # about the radius
+    assert PER_KR2 * (k * 0.8 * depth) ** 2 <= len(pts) <= PER_KR2 * (k * depth) ** 2 + 1   # deepest candidate is random
+    assert _nearest_surface_dist(pts, m.centroids).min() >= 0.75 * m.info["edge_mean_m"]
+
+
+def test_chief_needs_as_many_points_as_the_multiplicity(tmp_path):
+    """At the 5-fold irregular frequency of a sphere (first zero of j_2, ka = 5.7635) three CHIEF points cannot
+    remove the non-uniqueness (each row removes one direction of the null space); the automatic count can."""
+    from stl2bem import surface_receivers
+    a = 0.1
+    m = mesh_from_arrays(*icosphere(a, 3))
+    mics = np.random.default_rng(0).normal(size=(24, 3))
+    mics = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
+    rec, elem, _ = surface_receivers(mics, m, verbose=False)
+    doa = np.array([[1.0, 0, 0], [0, 0.6, 0.8], [0.3, -0.5, 0.81]])
+    ka = 5.7635 + np.arange(0.0, 0.0601, 0.006)                      # the discrete dip lies a little above
+    freqs = ka * 343 / (2 * np.pi * a)
+    k_max = 2 * np.pi * freqs.max() / 343
+    err = {}
+    for name, pts in (("3", chief_points(m, n=3, seed=0, use_gpu=False, verbose=False)),
+                      ("auto", chief_points(m, n=20, seed=0, use_gpu=False, verbose=False, k_max=k_max))):
+        fn = tmp_path / f"{name}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, str(fn), receivers=rec,
+                    receiver_elements=elem, chief_points=pts, backend="numpy", precision="double", verbose=False)
+        p = load_table(fn).p
+        ref = np.stack([rigid_sphere(2 * np.pi * f / 343, a, mics, doa) for f in freqs], axis=-1)
+        err[name] = float((np.linalg.norm(p - ref, axis=(0, 1)) / np.linalg.norm(ref, axis=(0, 1))).max())
+    assert err["3"] > 0.05 and err["auto"] < 0.02, err
+
+
+
+def _two_spheres(a, gap, sub):
+    v, t = icosphere(a, sub)
+    return mesh_from_arrays(np.vstack([v, v + [2 * a + gap, 0, 0]]), np.vstack([t, t + len(v)]))
+
+
+def test_chief_parts_rule_counts_every_thick_part(tmp_path):
+    """rule="parts" counts the points per thick part: one sphere gets the count of the default rule up to the
+    sampled depth, two spheres about twice that, half in each; the default rule is unchanged; a thin wall gets none;
+    solve_table(chief_rule="parts") places the same points."""
+    import h5py
+    from stl2bem.shapes import plate
+    k = 100.0                                                        # ka = 10
+    one, two = mesh_from_arrays(*icosphere(0.1, 3)), _two_spheres(0.1, 0.05, 3)
+    d1 = chief_points(one, n=20, seed=0, use_gpu=False, verbose=False, k_max=k)
+    assert np.array_equal(d1, chief_points(one, n=20, seed=0, use_gpu=False, verbose=False, k_max=k, rule="depth"))
+    p1 = chief_points(one, n=20, seed=0, use_gpu=False, verbose=False, k_max=k, rule="parts")
+    p2 = chief_points(two, n=20, seed=0, use_gpu=False, verbose=False, k_max=k, rule="parts")
+    assert len(d1) <= len(p1) <= 2 * len(d1)
+    assert 1.6 * len(p1) <= len(p2) <= 2.4 * len(p1)
+    left = int((p2[:, 0] < 0.125).sum())
+    assert abs(left - len(p2) / 2) <= 0.15 * len(p2)
+    assert len(chief_points(two, n=20, seed=0, use_gpu=False, verbose=False, k_max=k)) == len(d1)
+    thin = mesh_from_arrays(*plate(0.1, 0.1, 0.004, 0.006))
+    assert len(chief_points(thin, n=10, seed=0, use_gpu=False, verbose=False, k_max=k, rule="parts")) == 0
+    with pytest.raises(ValueError):
+        chief_points(one, rule="volume", use_gpu=False, verbose=False)
+    rec, doa = np.array([[0.4, 0.0, 0.0]]), np.array([[1.0, 0, 0]])
+    f = [k * 343 / (2 * np.pi)]
+    solve_table(two.verts, two.tris, two.centroids, two.normals, two.areas, f, doa, str(tmp_path / "a.h5"),
+                receivers=rec, backend="numpy", precision="double", verbose=False, chief_rule="parts")
+    with h5py.File(tmp_path / "a.h5") as fh:
+        assert np.allclose(fh["chief_points"][:], p2, atol=1e-6)
+
+
+def test_chief_parts_rule_removes_coinciding_eigenvalues(tmp_path):
+    """Two equal spheres have every interior eigenvalue twice: at the 5-fold one of j_2 (ka = 5.7635) the default
+    rule with n = 5 places 5 points (2-3 per sphere) and fails (33 %), rule="parts" counts each sphere (20 points, 10
+    per sphere) and removes it (1.5 %; reference: Burton-Miller on the same mesh)."""
+    from stl2bem import surface_receivers
+    a = 0.1
+    m = _two_spheres(a, 0.05, 3)
+    rng = np.random.default_rng(0)
+    mics = rng.normal(size=(24, 3))
+    mics = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
+    mics[12:, 0] += 2 * a + 0.05
+    rec, elem, _ = surface_receivers(mics, m, verbose=False)
+    doa = np.array([[1.0, 0, 0], [0, 0.6, 0.8], [0.3, -0.5, 0.81]])
+    freqs = (5.7635 + np.arange(0.0, 0.0601, 0.012)) * 343 / (2 * np.pi * a)
+    k_max = 2 * np.pi * freqs.max() / 343
+    kw = dict(receivers=rec, receiver_elements=elem, backend="numpy", precision="double", verbose=False)
+    p = {}
+    for name, extra in (("bm", dict(formulation="burton-miller")),
+                        ("depth", dict(chief_points=chief_points(m, n=5, seed=0, use_gpu=False, verbose=False,
+                                                                 k_max=k_max))),
+                        ("parts", dict(chief_points=chief_points(m, n=5, seed=0, use_gpu=False, verbose=False,
+                                                                 k_max=k_max, rule="parts")))):
+        fn = tmp_path / f"{name}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, str(fn), **kw, **extra)
+        p[name] = load_table(fn).p
+    err = {n: float((np.linalg.norm(p[n] - p["bm"], axis=(0, 1)) / np.linalg.norm(p["bm"], axis=(0, 1))).max())
+           for n in ("depth", "parts")}
+    assert err["depth"] > 0.05 and err["parts"] < 0.03, err
+
 def test_estimate_cost_picks_the_solve_like_solve_table():
     from stl2bem import estimate_cost
     # 8 receivers, 6,840 directions: per receiver; 8 x 10,800 rows over a 0.5 MB budget, or more receivers than
@@ -338,10 +481,32 @@ def test_estimate_cost_picks_the_solve_like_solve_table():
     assert estimate_cost(10800, 20, 6840, 2, 8, 4096, gpu=True)["adjoint"]
     assert not estimate_cost(10800, 20, 6840, 2, 8, 4096, gpu=True, budget_mb=0.5)["adjoint"]
     assert not estimate_cost(10800, 20, 6840, 2, 7000, 4096, gpu=True)["adjoint"]
-    chief = estimate_cost(10800, 20, 6840, 2, 8, 4096, gpu=True)["memory_gb"]
-    bm = estimate_cost(10800, 20, 6840, 2, 8, 4096, gpu=True, formulation="burton-miller")["memory_gb"]
+    # blocks of 256 directions: the matrix phase sets the peak for both formulations
+    chief = estimate_cost(10800, 20, 6840, 2, 8, 256, gpu=True)["memory_gb"]
+    bm = estimate_cost(10800, 20, 6840, 2, 8, 256, gpu=True, formulation="burton-miller")["memory_gb"]
     N = 10800                       # Burton-Miller: + 8 N^2 (hypersingular matrix), no CHIEF rows, no QR workspace
     assert np.isclose(bm - chief, (8 * N * N - 8 * 20 * N - 4096 * (N + 20)) / 1e9)
+
+
+def test_estimate_cost_per_receiver_is_the_larger_phase():
+    """Per receiver, solve_table frees the factorized matrix before it evaluates the directions, so the memory
+    estimate is the larger of the two phases, not their sum: at 24,000 elements and point sources in blocks of 256
+    or 1,024 the matrix phase (the same for both blocks), at 15,000 elements and blocks of 4,096 point sources the
+    direction phase (POINT_FIELD_BYTES per entry). Per direction both stay allocated together."""
+    from stl2bem import estimate_cost
+    from stl2bem.bem_core import POINT_FIELD_BYTES
+    kw = dict(n_chief=20, n_doa=11950, n_freq=1, n_panel=2, gpu=True, adjoint=True, incidence="point")
+    N, M = 24000, 24020
+    a, b = (estimate_cost(N, doa_chunk=c, **kw)["memory_gb"] for c in (256, 1024))
+    assert a == b == pytest.approx(0.7 + (8 * M * N + 4096 * M + 16 * 2 * N) / 1e9)
+    N, M = 15000, 15020
+    c = estimate_cost(N, doa_chunk=4096, **kw)["memory_gb"]
+    assert c == pytest.approx(0.7 + (8 * 2 * M + POINT_FIELD_BYTES * N * 4096) / 1e9)
+    per_dir = estimate_cost(N, doa_chunk=4096, **{**kw, "adjoint": False})["memory_gb"]
+    assert per_dir > c + 8 * M * N / 1e9
+    # CPU: the factorization (single-precision matrix, its double-precision copy and Gram matrix) or the directions
+    cpu = estimate_cost(N, doa_chunk=4096, **{**kw, "gpu": False})["memory_gb"]
+    assert cpu == pytest.approx(0.5 + (8 * M * N + 32 * N * N + 16 * 2 * N + 8 * 2 * 11950) / 1e9)
 
 
 def test_estimate_and_solve_table_agree_at_the_budget_boundary(tmp_path):
@@ -587,3 +752,125 @@ def test_default_surface_height_is_one_nanometre():
     assert inspect.signature(project_to_surface).parameters["offset"].default == 1e-9
     args = build_parser().parse_args(["--stl", "x.stl", "--units", "mm"])
     assert args.surface_offset == 1e-9
+
+
+def _box_edge_points():
+    """A face point, a point on an edge between two elements of one face, a point on an edge of the body and a
+    vertex of the body, on a 0.2 x 0.1 x 0.05 m box with 4 divisions per side (centred at the origin)."""
+    return np.array([[0.0213, 0.0117, 0.025], [0.0, 0.0117, 0.025], [0.0213, -0.05, 0.025], [0.1, -0.05, 0.025]])
+
+
+def test_surface_receiver_weights_on_faces_edges_and_vertices():
+    """Solid-angle fractions S of the elements under a surface point: 1/2 inside a face (also on an edge between two
+    elements of a flat face), 1/4 on a 90-degree edge, 1/8 at a box vertex; weights s_j / (1 - S), so that the
+    corrected value (1 + sum w) rep - sum w p_j is 2 rep - p_j inside an element. The limits agree with the solid
+    angles at the evaluation point 1 nm above."""
+    from stl2bem import surface_receivers
+    from stl2bem.panels import solid_angle, tangent_solid_angle_fraction
+    m = mesh_from_arrays(*box(0.2, 0.1, 0.05, 4))
+    rec, (idx, w), _ = surface_receivers(_box_edge_points(), m, verbose=False)
+    S = 1 - 1 / (1 + w.sum(axis=1))
+    assert np.allclose(S, [0.5, 0.5, 0.25, 0.125], atol=1e-12)
+    assert w[0].tolist()[:1] == [1.0] and np.all(w[0, 1:] == 0)               # inside an element: exactly 2 rep - p_j
+    v = m.verts[m.tris]
+    tol = 1e-7 * float(np.linalg.norm(m.verts.max(0) - m.verts.min(0)))
+    for r in range(len(rec)):
+        j = np.unique(idx[r])
+        u = m.normals[idx[r, 0]]
+        q = rec[r] - 1e-9 * u
+        lim = [tangent_solid_angle_fraction(q, u, v[t], m.normals[t], tol) for t in j]
+        at_x = -solid_angle(rec[r], v[j, 0], v[j, 1], v[j, 2]) / (4 * np.pi)
+        assert np.allclose(lim, at_x, atol=1e-6)
+
+
+@pytest.mark.parametrize("adjoint", [True, False])
+def test_corrected_value_on_an_edge_and_a_vertex_is_the_general_form(tmp_path, adjoint):
+    """On an edge or a vertex of the body the corrected value is (rep - sum_j s_j p_j) / (1 - S): rebuilt here from the
+    plain representation at the same evaluation points and the element values of the touching elements."""
+    from stl2bem import surface_receivers
+    m = mesh_from_arrays(*box(0.2, 0.1, 0.05, 4))
+    rec, (idx, w), _ = surface_receivers(_box_edge_points(), m, verbose=False)
+    doa = np.array([[0.48, -0.62, 0.62], [-0.3, 0.2, -0.93]])
+    doa /= np.linalg.norm(doa, axis=1, keepdims=True)
+    pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
+
+    def table(name, **kw):
+        fn = tmp_path / f"{name}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [1500.0], doa, str(fn), chief_points=pts,
+                    backend="numpy", precision="double", verbose=False, adjoint=adjoint, **kw)
+        return load_table(fn).p[:, :, 0].astype(np.complex128)
+    corr = table("corr", receivers=rec, receiver_elements=(idx, w))
+    rep = table("rep", receivers=rec)
+    pj = table("pj", panel_indices=idx.ravel()).reshape(*idx.shape, len(doa))
+    scale = 1 + w.sum(axis=1)
+    general = scale[:, None] * rep - np.einsum("rk,rkd->rd", w, pj)
+    assert np.abs(corr - general).max() < 1e-6 * np.abs(corr).max()
+    assert np.allclose(scale, [2.0, 2.0, 4 / 3, 8 / 7])
+
+
+def _l_block(n=4):
+    """L-shaped block: 0.2 x 0.2 x 0.12 m minus the quadrant x > 0, y > 0 (a concave edge along z at x = y = 0), n
+    squares per 0.1 m and 5 along z, each split into two triangles. Returns (verts, tris)."""
+    xb, zb = np.array([-0.1, 0.0, 0.1]), np.array([-0.06, 0.06])
+    cells = {(0, 0), (1, 0), (0, 1)}
+    nodes = [np.concatenate([np.linspace(xb[i], xb[i + 1], n + 1)]) for i in range(2)]
+    zn = np.linspace(zb[0], zb[1], 6)
+    V, T = [], []
+
+    def quad_grid(P, flip):
+        base = sum(len(x) for x in V)
+        nu, nw = P.shape[:2]
+        V.append(P.reshape(-1, 3))
+        idx = base + np.arange(nu * nw).reshape(nu, nw)
+        a, b, c, d = idx[:-1, :-1], idx[1:, :-1], idx[1:, 1:], idx[:-1, 1:]
+        t = np.concatenate([np.stack([a, b, c], -1).reshape(-1, 3), np.stack([a, c, d], -1).reshape(-1, 3)])
+        T.append(t[:, ::-1] if flip else t)
+    for (i, j) in cells:
+        X, Y = np.meshgrid(nodes[i], nodes[j], indexing="ij")
+        for z, flip in ((zb[0], True), (zb[1], False)):                         # bottom and top
+            quad_grid(np.stack([X, Y, np.full_like(X, z)], -1), flip)
+        for ax, side in ((0, 0), (0, 1), (1, 0), (1, 1)):                       # side faces not shared with a cell
+            nb = (i + (2 * side - 1), j) if ax == 0 else (i, j + (2 * side - 1))
+            if nb in cells:
+                continue
+            u = nodes[j] if ax == 0 else nodes[i]
+            U, Z = np.meshgrid(u, zn, indexing="ij")
+            c0 = np.full_like(U, xb[i + side] if ax == 0 else xb[j + side])
+            P = np.stack([c0, U, Z], -1) if ax == 0 else np.stack([U, c0, Z], -1)
+            quad_grid(P, (ax == 0) == (side == 0))
+    V = np.concatenate(V)
+    key = np.round(V / 1e-10).astype(np.int64)
+    _, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    return V[first], inv.ravel()[np.concatenate(T)]
+
+
+def test_surface_receivers_on_a_concave_edge_and_vertex():
+    """On a concave edge the evaluation point along the normal of one face would lie on the other face; it moves
+    along the bisector of the open side instead, and S is the interior solid-angle fraction of the tangent cone:
+    3/4 on the 90-degree concave edge, 3/8 where it meets the top face (two convex edges and the concave one),
+    1/4 and 1/8 at the convex edge and vertex. The evaluation points lie outside the body, the corrected value on
+    the concave edge agrees with the value 1 mm beside it (up to 0.2.2 it was off by more than the value itself)."""
+    from stl2bem import surface_receivers
+    from stl2bem.chief import points_inside
+    m = mesh_from_arrays(*_l_block())
+    assert m.info["open_edges"] == 0 and m.info["winding_consistent"]
+    pts = np.array([[0.0, 0.0, 0.0123], [0.0, 0.0, 0.06], [-0.1, -0.1, 0.0071], [-0.1, -0.1, 0.06],
+                    [0.0, 0.001, 0.0123], [0.001, 0.0, 0.0123]])
+    rec, (idx, w), _ = surface_receivers(pts, m, verbose=False)
+    S = 1 - 1 / (1 + w.sum(axis=1))
+    assert np.allclose(S[:4], [0.75, 0.375, 0.25, 0.125], atol=1e-12)
+    assert not points_inside(rec, m.verts, m.tris, use_gpu=False).any()
+    d = np.linalg.norm(closest_points_on_triangles(rec[0], *(m.verts[m.tris[:, k]] for k in range(3))) - rec[0], axis=1)
+    assert np.isclose(d.min(), 1e-9, rtol=1e-3)                    # 1 nm from the surface, not on a face
+    doa = np.array([[0.6, 0.48, -0.64]])
+    doa /= np.linalg.norm(doa)
+    fn = "concave.h5"
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        fn = os.path.join(tmp, fn)
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [700.0], doa, fn,
+                    chief_points=chief_points(m, n=8, seed=0, use_gpu=False, verbose=False),
+                    receivers=rec, receiver_elements=(idx, w), backend="numpy", precision="double", verbose=False)
+        p = load_table(fn).p[:, 0, 0].astype(np.complex128)
+    assert abs(p[0] - p[4]) < 0.05 * abs(p[4]) and abs(p[0] - p[5]) < 0.05 * abs(p[5])
