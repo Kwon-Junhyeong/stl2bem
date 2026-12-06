@@ -655,9 +655,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             [np.linalg.norm(cen[None] - sources[s:s + step, None], axis=2).min(axis=1)
              for s in range(0, len(sources), step)])
         if (near < 2 * edge).any():
-            print(f"          warning: {(near < 2 * edge).sum()} source(s) within two element sizes "
-                  f"of the surface; the incident field varies across elements there (refine the "
-                  f"mesh near them)")
+            print(f"          warning: {(near < 2 * edge).sum()} source(s) within two element "
+                  f"sizes of the surface; the incident field varies across elements there (refine "
+                  f"the mesh near them)")
 
     def incident(k, pts, d0, d1):
         """Incident field of the directions d0:d1 at the points."""

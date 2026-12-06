@@ -1,10 +1,12 @@
-"""Command line: closed STL surface -> HDF5 table of the pressure at receivers.
+"""Command line ``stl2bem``: HDF5 table of the pressure at receivers from a closed STL surface.
 
     stl2bem --stl body.stl --units mm --mics mics.csv --out out/
     stl2bem --stl body.stl --units mm --n_receivers 24 --out out/ --dry_run
-    stl2bem --stl body.stl --units mm --mics mics.csv --out out/ --source_distance 0.5      # near-field sources
+    stl2bem --stl body.stl --units mm --mics mics.csv --out out/ --source_distance 0.5
 
-Output: <out>/p_total_<name>_az<A>el<E>[_r<R>m]_<formulation>_<N>receivers.h5 (see README for the format).
+The last line computes point sources at 0.5 m (near field). The table is written to
+``<out>/p_total_<name>_az<A>el<E>[_r<R>m]_<formulation>_<N>receivers.h5``; the README describes its
+format.
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ from .stl_io import build_mesh, valid_up_to_hz
 
 
 def _positive_int(text):
+    """Argument type: an integer of at least 1."""
     value = int(text)
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be a positive integer, not {text}")
@@ -29,13 +32,24 @@ def _positive_int(text):
 
 
 def body_size(verts) -> float:
-    """Largest dimension of the body (greatest distance between two vertices, through the convex hull)."""
+    """Largest dimension of a body: the greatest distance between two of its vertices.
+
+    Parameters
+    ----------
+    verts : array_like, shape (V, 3)
+        Vertices [m].
+
+    Returns
+    -------
+    size : float
+        Distance [m], from at most 4000 vertices of the convex hull.
+    """
     from scipy.spatial import ConvexHull
     from scipy.spatial.distance import pdist
     v = np.asarray(verts, np.float64)
     try:
         v = v[ConvexHull(v).vertices]
-    except Exception:                       # flat or degenerate input: all vertices
+    except Exception:  # flat or degenerate input: all vertices
         pass
     if len(v) > 4000:
         v = v[np.random.default_rng(0).choice(len(v), 4000, replace=False)]
@@ -43,92 +57,126 @@ def body_size(verts) -> float:
 
 
 def build_parser():
-    p = argparse.ArgumentParser("stl2bem", formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-                                description="Compute a BEM pressure table of a rigid body from a closed STL mesh.")
+    """Argument parser of ``stl2bem``."""
+    p = argparse.ArgumentParser(
+        "stl2bem", formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description="Compute a BEM pressure table of a rigid body from a closed STL mesh.")
     g = p.add_argument_group("body")
     g.add_argument("--stl", required=True, help="closed STL surface of the body")
     g.add_argument("--units", required=True, choices=["m", "cm", "mm"],
                    help="units of the STL coordinates (STL files do not store them)")
     g.add_argument("--scale", type=float, default=None, help="factor to meters; overrides --units")
     g.add_argument("--recenter", default="bbox", choices=["bbox", "centroid", "none"],
-                   help="origin of the phase reference: bounding-box center, volume centroid or the CAD origin")
+                   help="origin of the phase reference: bounding-box center, volume centroid or "
+                        "the CAD origin")
     g.add_argument("--allow_open_mesh", action="store_true",
-                   help="solve even if the surface has open or non-manifold edges (results may be wrong)")
-    g.add_argument("--name", default=None, help="body name in the output file (default: STL file name)")
+                   help="solve even if the surface has open or non-manifold edges (results may be "
+                        "wrong)")
+    g.add_argument("--name", default=None,
+                   help="body name in the output file (default: STL file name)")
 
     g = p.add_argument_group("receivers")
-    g.add_argument("--mics", default=None, help="receiver positions, one x, y, z row each (csv, txt or json)")
-    g.add_argument("--mic_units", default=None, choices=["m", "cm", "mm"], help="units of --mics (default: as the STL)")
+    g.add_argument("--mics", default=None,
+                   help="receiver positions, one x, y, z row each (csv, txt or json)")
+    g.add_argument("--mic_units", default=None, choices=["m", "cm", "mm"],
+                   help="units of --mics (default: as the STL)")
     g.add_argument("--n_receivers", "--n_panels", dest="n_receivers", type=int, default=24,
                    help="receivers spread over the surface when --mics is not given")
     g.add_argument("--receivers", default="surface", choices=["surface", "field", "snap"],
-                   help="surface: on the closest surface point (second-order accurate); field: at the given points "
-                        "in the air; snap: value of the nearest element, as in the original code")
-    g.add_argument("--max_receiver_dist", "--max_panel_dist", dest="max_receiver_dist", type=float, default=0.05,
+                   help="surface: on the closest surface point (second-order accurate); field: at "
+                        "the given points in the air; snap: value of the nearest element, as in "
+                        "the original code")
+    g.add_argument("--max_receiver_dist", "--max_panel_dist", dest="max_receiver_dist", type=float,
+                   default=0.05,
                    help="largest allowed distance between a given receiver and the surface [m]")
-    g.add_argument("--surface_offset", type=float, default=1e-9, help="evaluation height above the surface [m]")
+    g.add_argument("--surface_offset", type=float, default=1e-9,
+                   help="evaluation height above the surface [m]")
 
     g = p.add_argument_group("sources and frequencies")
-    g.add_argument("--n_az", type=int, default=360, help="azimuths of the direction grid (0 to 360 deg)")
-    g.add_argument("--n_el", type=int, default=181, help="elevations of the direction grid (-90 to 90 deg)")
+    g.add_argument("--n_az", type=int, default=360,
+                   help="azimuths of the direction grid (0 to 360 deg)")
+    g.add_argument("--n_el", type=int, default=181,
+                   help="elevations of the direction grid (-90 to 90 deg)")
     g.add_argument("--source_distance", type=float, default=None,
                    help="point sources at this distance [m] on the direction grid (near field); "
                         "without it: plane waves (far field)")
-    g.add_argument("--fs", type=float, default=16000.0, help="sampling rate [Hz]; frequencies are the FFT bins")
-    g.add_argument("--nfft", type=int, default=512, help="FFT length; the nfft // 2 + 1 bins k fs / nfft of a real FFT")
+    g.add_argument("--fs", type=float, default=16000.0,
+                   help="sampling rate [Hz]; frequencies are the FFT bins")
+    g.add_argument("--nfft", type=int, default=512,
+                   help="FFT length; the nfft // 2 + 1 bins k fs / nfft of a real FFT")
     g.add_argument("--c_sound", type=float, default=343.0, help="speed of sound [m/s]")
 
     g = p.add_argument_group("solver")
     g.add_argument("--formulation", default="chief", choices=["chief", "burton-miller"],
-                   help="chief: CBIE + CHIEF interior points; burton-miller: CBIE + normal-derivative equation "
-                        "(experimental, see docs/method.md)")
+                   help="chief: CBIE + CHIEF interior points; burton-miller: CBIE + "
+                        "normal-derivative equation (experimental, see docs/method.md)")
     g.add_argument("--n_chief", type=int, default=20,
-                   help="CHIEF interior points, at least (more for bodies large against the wavelength: 0.25 (kR)^2, "
-                        "R the depth of the body; fewer if the body is thin; 0 = none)")
-    g.add_argument("--chief_seed", type=int, default=0, help="random seed of the CHIEF point search")
-    g.add_argument("--chief_oversample", type=int, default=60, help="candidate points per CHIEF point")
+                   help="CHIEF interior points, at least (more for bodies large against the "
+                        "wavelength: 0.25 (kR)^2, R the depth of the body; fewer if the body is "
+                        "thin; 0 = none)")
+    g.add_argument("--chief_seed", type=int, default=0,
+                   help="random seed of the CHIEF point search")
+    g.add_argument("--chief_oversample", type=int, default=60,
+                   help="candidate points per CHIEF point")
     g.add_argument("--chief_rule", default="depth", choices=["depth", "parts"],
-                   help="depth: count from the depth of the body (default); parts: count per thick part, from its "
-                        "volume (bodies with several thick parts, see docs/method.md)")
-    g.add_argument("--no_chief", action="store_true", help="CBIE only (wrong near the irregular frequencies)")
+                   help="depth: count from the depth of the body (default); parts: count per thick "
+                        "part, from its volume (bodies with several thick parts, see "
+                        "docs/method.md)")
+    g.add_argument("--no_chief", action="store_true",
+                   help="CBIE only (wrong near the irregular frequencies)")
     g.add_argument("--integration", default="analytic", choices=["analytic", "centroid"],
-                   help="analytic: exact singular part; centroid: one-point rule of the original code")
+                   help="analytic: exact singular part; centroid: one-point rule of the original "
+                        "code")
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
                    help="quadrature points for the smooth part of the kernel")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
                    help="auto: GPU if it can be used, otherwise CPU")
-    g.add_argument("--precision", default=None, choices=["single", "double"], help="default: single")
-    g.add_argument("--dtype", default="c64", choices=["c64", "c128"], help="older name of --precision")
-    g.add_argument("--doa_chunk", type=_positive_int, default=4096, help="directions solved at once (memory)")
-    g.add_argument("--budget_mb", type=float, default=256.0, help="memory for assembly temporaries [MB]")
+    g.add_argument("--precision", default=None, choices=["single", "double"],
+                   help="default: single")
+    g.add_argument("--dtype", default="c64", choices=["c64", "c128"],
+                   help="older name of --precision")
+    g.add_argument("--doa_chunk", type=_positive_int, default=4096,
+                   help="directions solved at once (memory)")
+    g.add_argument("--budget_mb", type=float, default=256.0,
+                   help="memory for assembly temporaries [MB]")
     g.add_argument("--solve_per", default="auto", choices=["auto", "receiver", "direction"],
-                   help="one solve per receiver (transposed system) or per direction; auto: per receiver when "
-                        "there are fewer receivers than directions")
+                   help="one solve per receiver (transposed system) or per direction; auto: per "
+                        "receiver when there are fewer receivers than directions")
     g.add_argument("--solver", default="direct", choices=["direct", "iterative"],
-                   help="direct: assemble and factorize the matrix (memory ~ N^2); iterative: matrix-free LSQR with a "
-                        "near-field preconditioner (memory ~ N, see docs/method.md)")
-    g.add_argument("--tol", type=float, default=1e-5, help="relative residual of --solver iterative")
-    g.add_argument("--maxiter", type=_positive_int, default=1000, help="iterations per solve of --solver iterative")
+                   help="direct: assemble and factorize the matrix (memory ~ N^2); iterative: "
+                        "matrix-free LSQR with a near-field preconditioner (memory ~ N, see "
+                        "docs/method.md)")
+    g.add_argument("--tol", type=float, default=1e-5,
+                   help="relative residual of --solver iterative")
+    g.add_argument("--maxiter", type=_positive_int, default=1000,
+                   help="iterations per solve of --solver iterative")
     g.add_argument("--krylov", default="auto", choices=["auto", "lsqr", "gmres"],
-                   help="method of --solver iterative: LSQR (least squares with the CHIEF rows), GMRES (square CBIE, "
-                        "CHIEF rows as a check); auto: GMRES for thin-walled bodies or without CHIEF points")
+                   help="method of --solver iterative: LSQR (least squares with the CHIEF rows), "
+                        "GMRES (square CBIE, CHIEF rows as a check); auto: GMRES for thin-walled "
+                        "bodies or without CHIEF points")
     g.add_argument("--tile", type=int, default=None, help=argparse.SUPPRESS)
 
     g = p.add_argument_group("output")
     g.add_argument("--out", default="out", help="output folder, or a .h5 file path")
-    g.add_argument("--free_field", action="store_true", help="also write the table without the body")
-    g.add_argument("--sofa", action="store_true", help="also write the table(s) as SOFA (GeneralTF; needs sofar)")
-    g.add_argument("--resume", action="store_true", help="continue an interrupted table with the same settings")
-    g.add_argument("--dry_run", action="store_true", help="check the mesh, receivers and resources, then stop")
+    g.add_argument("--free_field", action="store_true",
+                   help="also write the table without the body")
+    g.add_argument("--sofa", action="store_true",
+                   help="also write the table(s) as SOFA (GeneralTF; needs sofar)")
+    g.add_argument("--resume", action="store_true",
+                   help="continue an interrupted table with the same settings")
+    g.add_argument("--dry_run", action="store_true",
+                   help="check the mesh, receivers and resources, then stop")
     return p
 
 
 def main(argv=None):
+    """Command line ``stl2bem``."""
     args = build_parser().parse_args(argv)
     t0 = time.time()
     name = args.name or Path(args.stl).stem
     if args.solver == "iterative" and args.formulation != "chief":
-        raise SystemExit("--solver iterative solves the CHIEF formulation (or --no_chief), not Burton-Miller")
+        raise SystemExit("--solver iterative solves the CHIEF formulation (or --no_chief), not "
+                         "Burton-Miller")
     if args.solver == "iterative" and not 0 < args.tol < 1:
         raise SystemExit(f"--tol must lie between 0 and 1, not {args.tol:g}")
     use_chief = not args.no_chief and args.formulation == "chief"
@@ -145,35 +193,40 @@ def main(argv=None):
     print("=" * 70)
 
     try:
-        mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter, c=args.c_sound,
-                          f_max=args.fs / 2, allow_open=args.allow_open_mesh)
+        mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter,
+                          c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh)
     except ValueError as e:
         raise SystemExit(str(e))
     if mesh.info["edge_mean_m"] <= 0:
         raise SystemExit("could not compute the element size")
 
     doa_grid, _, _ = spherical_doa_grid(args.n_az, args.n_el)
-    freqs = np.fft.rfftfreq(args.nfft, 1.0 / args.fs)            # the bins of a real FFT, also for odd nfft
+    freqs = np.fft.rfftfreq(args.nfft, 1.0 / args.fs)  # the bins of a real FFT, also for odd nfft
     sources = None if args.source_distance is None else args.source_distance * doa_grid
     print(f"  doa      : {len(doa_grid)} ({args.n_az} x {args.n_el})"
-          + (f", point sources at {args.source_distance:g} m" if sources is not None else ", plane waves"))
+          + (f", point sources at {args.source_distance:g} m" if sources is not None
+             else ", plane waves"))
     print(f"  freq     : {len(freqs)} bins (0 ~ {args.fs / 2:.0f} Hz); mesh valid up to "
           f"~{valid_up_to_hz(mesh, args.c_sound):.0f} Hz (every element <= wavelength / 6)")
     size = body_size(mesh.verts)
-    d_far = 2 * size ** 2 / (args.c_sound / (args.fs / 2))                               # Fraunhofer 2 D^2 / lambda
-    print(f"  far field: plane waves are accurate for sources beyond 2D^2/lambda = {d_far:.2f} m at "
-          f"{args.fs / 2:.0f} Hz")
-    print(f"             (D = {size * 100:.1f} cm, largest dimension); closer sources need --source_distance")
+    d_far = 2 * size ** 2 / (args.c_sound / (args.fs / 2))  # Fraunhofer distance 2 D^2 / lambda
+    print(f"  far field: plane waves are accurate for sources beyond 2D^2/lambda = {d_far:.2f} m "
+          f"at {args.fs / 2:.0f} Hz")
+    print(f"             (D = {size * 100:.1f} cm, largest dimension); closer sources need "
+          f"--source_distance")
     if sources is not None:
         from .chief import points_inside
         if points_inside(sources, mesh.verts, mesh.tris, use_gpu=bk.gpu).any():
-            raise SystemExit(f"--source_distance {args.source_distance:g} m puts sources inside the body")
+            raise SystemExit(f"--source_distance {args.source_distance:g} m puts sources inside "
+                             f"the body")
 
     pts = None
     if use_chief:
-        pts = chief_points(mesh, n=args.n_chief, seed=args.chief_seed, oversample=args.chief_oversample,
-                           use_gpu=bk.gpu, k_max=2 * np.pi * float(freqs.max()) / args.c_sound, rule=args.chief_rule)
-        if len(pts) == 0:                    # thin-walled body: the CBIE alone (chief_points says why)
+        pts = chief_points(mesh, n=args.n_chief, seed=args.chief_seed,
+                           oversample=args.chief_oversample, use_gpu=bk.gpu,
+                           k_max=2 * np.pi * float(freqs.max()) / args.c_sound,
+                           rule=args.chief_rule)
+        if len(pts) == 0:  # thin-walled body: the CBIE alone (chief_points says why)
             use_chief = False
 
     if args.mics:
@@ -196,43 +249,50 @@ def main(argv=None):
         from .chief import points_inside
         inside = points_inside(targets, mesh.verts, mesh.tris, use_gpu=bk.gpu)
         if inside.any():
-            raise SystemExit(f"--receivers field: receivers {np.nonzero(inside)[0].tolist()} are inside the body")
+            raise SystemExit(f"--receivers field: receivers {np.nonzero(inside)[0].tolist()} are "
+                             f"inside the body")
         receivers = positions = targets
         print(f"  receivers: {len(receivers)} field points")
 
     n_chief = len(pts) if use_chief else 0
     krylov = args.krylov
-    if args.solver == "iterative" and krylov == "auto":           # as solve_table chooses it
-        from .iterative import NEARFIELD_RADIUS, THIN_FRACTION, mean_edge, nearfield_pairs, thin_fraction
-        pairs = nearfield_pairs(mesh.centroids, NEARFIELD_RADIUS * mean_edge(mesh.verts, mesh.tris))
+    if args.solver == "iterative" and krylov == "auto":  # as solve_table chooses it
+        from .iterative import (NEARFIELD_RADIUS, THIN_FRACTION, mean_edge, nearfield_pairs,
+                                thin_fraction)
+        pairs = nearfield_pairs(mesh.centroids,
+                                NEARFIELD_RADIUS * mean_edge(mesh.verts, mesh.tris))
         thin = thin_fraction(mesh.normals, mesh.centroids, pairs)
         krylov = "gmres" if (n_chief == 0 or thin >= THIN_FRACTION) else "lsqr"
         print(f"  krylov   : {krylov} ({100 * thin:.0f} % of the elements in thin walls"
               f"{', no CHIEF points' if n_chief == 0 else ''})")
-    est = estimate_cost(len(mesh.centroids), n_chief, len(doa_grid), len(freqs),
-                        len(positions), args.doa_chunk, itemsize=8 if precision == "single" else 16, gpu=bk.gpu,
-                        adjoint={"auto": None, "receiver": True, "direction": False}[args.solve_per],
-                        formulation=args.formulation, budget_mb=args.budget_mb,
-                        n_free=int(sources is None and float(freqs[0]) == 0.0),       # 0 Hz plane waves cost nothing
-                        incidence="plane" if sources is None else "point", solver=args.solver,
-                        ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter,
-                        krylov=krylov)
+    est = estimate_cost(
+        len(mesh.centroids), n_chief, len(doa_grid), len(freqs), len(positions), args.doa_chunk,
+        itemsize=8 if precision == "single" else 16, gpu=bk.gpu,
+        adjoint={"auto": None, "receiver": True, "direction": False}[args.solve_per],
+        formulation=args.formulation, budget_mb=args.budget_mb,
+        # plane waves at 0 Hz cost nothing
+        n_free=int(sources is None and float(freqs[0]) == 0.0),
+        incidence="plane" if sources is None else "point", solver=args.solver,
+        ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter,
+        krylov=krylov)
     t = est["seconds"]
     when = f"{t:.0f} s" if t < 120 else (f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
-    print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, file ~ {est['file_mb']:.0f} MB, "
+    print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, "
+          f"file ~ {est['file_mb']:.0f} MB, "
           f"solves per {'receiver' if est['adjoint'] else 'direction'}, time ~ {when} "
-          f"({'RTX 4060 Ti' if bk.gpu else '20-thread CPU'} reference; fewer --n_az/--n_el or --nfft is faster)")
+          f"({'RTX 4060 Ti' if bk.gpu else '20-thread CPU'} reference; "
+          f"fewer --n_az/--n_el or --nfft is faster)")
     if args.solver == "iterative":
-        print(f"             iterative solver: ~{est['iterations']:.0f} {krylov.upper()} iterations per solve on "
-              f"average (an "
-              f"estimate: the real count depends on the body and on interior resonances), {est['columns']} "
-              f"column(s) per solve; near-field preconditioner ~ {est['nearfield_gb']:.2f} GB of RAM")
+        print(f"             iterative solver: ~{est['iterations']:.0f} {krylov.upper()} "
+              f"iterations per solve on average (an estimate: the real count depends on the body "
+              f"and on interior resonances), {est['columns']} column(s) per solve; "
+              f"near-field preconditioner ~ {est['nearfield_gb']:.2f} GB of RAM")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
         grows = ("linearly with the element count" if args.solver == "iterative"
                  else "with the square of the element count; --solver iterative needs memory ~ N")
-        print(f"  [WARN] free GPU memory {free:.1f} GB < estimate {est['gpu_gb']:.1f} GB: use fewer elements "
-              f"or a smaller --doa_chunk (memory grows {grows})")
+        print(f"  [WARN] free GPU memory {free:.1f} GB < estimate {est['gpu_gb']:.1f} GB: use "
+              f"fewer elements or a smaller --doa_chunk (memory grows {grows})")
 
     out = Path(args.out)
     if out.suffix == ".h5":
@@ -240,12 +300,15 @@ def main(argv=None):
         out_path = out
     else:
         out.mkdir(parents=True, exist_ok=True)
-        tag = "burton-miller" if args.formulation == "burton-miller" else ("chief" if use_chief else "cbie")
+        tag = ("burton-miller" if args.formulation == "burton-miller"
+               else ("chief" if use_chief else "cbie"))
         dist = "" if sources is None else f"_r{args.source_distance:g}m"
-        out_path = out / f"p_total_{name}_az{args.n_az}el{args.n_el}{dist}_{tag}_{len(positions)}receivers.h5"
+        out_path = out / (f"p_total_{name}_az{args.n_az}el{args.n_el}{dist}_{tag}_"
+                          f"{len(positions)}receivers.h5")
     print(f"  output   : {out_path}")
     for i, c in enumerate(positions):
-        print(f"    receiver {i:>2d}: ({c[0] * 100:>+7.2f}, {c[1] * 100:>+7.2f}, {c[2] * 100:>+7.2f}) cm")
+        print(f"    receiver {i:>2d}: "
+              f"({c[0] * 100:>+7.2f}, {c[1] * 100:>+7.2f}, {c[2] * 100:>+7.2f}) cm")
 
     if args.dry_run:
         print("\n[dry_run] no solve.")
@@ -264,8 +327,9 @@ def main(argv=None):
                 doa_grid if sources is None else None, str(out_path), sources=sources,
                 receivers=receivers, panel_indices=panel_idx, receiver_elements=rec_elem,
                 chief_points=pts if use_chief else None, use_chief=use_chief, c=args.c_sound,
-                doa_chunk=args.doa_chunk, precision=precision, backend=bk.name, integration=args.integration,
-                dyn_quad=args.dyn_quad, formulation=args.formulation, budget_mb=args.budget_mb,
+                doa_chunk=args.doa_chunk, precision=precision, backend=bk.name,
+                integration=args.integration, dyn_quad=args.dyn_quad, formulation=args.formulation,
+                budget_mb=args.budget_mb,
                 extra_metadata=meta, resume=args.resume,
                 adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
                 solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov)
