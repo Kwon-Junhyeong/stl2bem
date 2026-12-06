@@ -21,8 +21,8 @@ The kernel is split as G = G0 + (G - G0), G0 = 1 / (4 pi r):
 * The dynamic part G - G0 is bounded and smooth, d/dr[(e^{-jkr} - 1) / (4 pi r)] -> -k^2 / (8 pi)
   as r -> 0, and is integrated with a symmetric triangle rule of 1, 3 or 7 points.
 
-``integration="centroid"`` evaluates the whole kernel at the element centroid (one-point rule) and
-is kept for comparison.
+``integration="centroid"`` evaluates the whole kernel at the element centroid (one-point rule),
+for comparison.
 """
 from __future__ import annotations
 

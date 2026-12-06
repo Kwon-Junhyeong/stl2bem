@@ -102,7 +102,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     itemsize : int
         Bytes of a complex number: 8 in single precision, 16 in double.
     tile : int
-        Not used; kept for compatibility.
+        Not used.
     gpu : bool
         Estimate for the GPU, or for the CPU.
     adjoint : bool, optional
@@ -1036,8 +1036,7 @@ def compute_p_total_panel_major(freqs, doa_grid, centroids, normals, areas, pane
                                 backend="auto"):
     """Compute the table of the element values at `panel_indices`.
 
-    This is the entry point of version 0.1, kept for compatibility; new code calls `solve_table`,
-    whose arguments of the same names it shares.
+    New code calls `solve_table`; the arguments of the same names have the same meaning.
 
     Parameters
     ----------
