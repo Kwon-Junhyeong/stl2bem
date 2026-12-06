@@ -1,13 +1,14 @@
 # Examples
 
-Each example writes its numerical results with `run.py` (into `data/` and `results.json`).
+Each example writes its numerical results with its scripts (`run.py` into `data/` and `results.json`; the benchmark
+scripts into their own JSON files).
 
 | folder | what |
 |---|---|
 | [gallery](gallery) | six CAD objects from Fusion (star, toy boat, mug, wine bottle, bell, elbow pipe): pressure on a slice, on the surface, and inside the cavities over frequency |
 | [validation_sphere](validation_sphere) | rigid sphere against the exact series solution: field map, surface pressure at ka = 1, 3, 6, convergence with the element size, comparison with the original code |
 | [crosscheck_bempp](crosscheck_bempp) | the gallery meshes solved again with bempp-cl (Burton-Miller, P1 elements): field differences, surface levels, the two resonances. Needs `pip install bempp-cl` (separate environment recommended). `formulations.py` compares both stl2bem formulations with bempp-cl |
-| [benchmark](benchmark) | time and peak memory per frequency against the element count, CPU and GPU; `iterative.py`: the iterative solver against the direct one, and large meshes |
+| [benchmark](benchmark) | time and peak memory per frequency against the element count, CPU and GPU; `iterative.py`: the iterative solver against the direct one, and large meshes; `thin_walls.py`: LSQR against GMRES on thin-walled gallery bodies |
 
 ```bash
 python examples/gallery/run.py --backend cupy          # or --backend numpy (slower), --only star,mug
@@ -20,6 +21,7 @@ python examples/crosscheck_bempp/verify_peak.py                # bempp-cl enviro
 python examples/crosscheck_bempp/formulations.py --backend cupy  # CHIEF vs Burton-Miller
 python examples/benchmark/run.py --backend cupy && python examples/benchmark/run.py --backend numpy
 python examples/benchmark/iterative.py                  # iterative vs direct solver (GPU)
+python examples/benchmark/thin_walls.py mug 500:9500:500  # LSQR vs GMRES on thin walls (GPU); other bodies in its header
 ```
 
 ## Gallery models
@@ -38,4 +40,5 @@ in any CAD tool.
 | bell | 12,012 | 3.7 mm | 8.5 mm |
 | pipe | 6,040 | 4.0 mm | 5.6 mm |
 
-On an RTX 4060 Ti one gallery object takes 3 s (star) to 2 min (bell, with its frequency sweep).
+On the GPU of the [benchmark](../docs/validation.md#performance) one gallery object takes 3.5 s (star) to 96 s (bell,
+with its frequency sweep).

@@ -57,6 +57,46 @@ bottles) need no CHIEF at all in practice: the irregular frequencies belong to t
 of thickness t they start near c / (2t) (about 40 kHz for 4 mm), far above the band such a mesh resolves. When no
 interior point is deep enough, stl2bem solves the CBIE alone and reports it.
 
+How many points: each CHIEF row removes at most one direction of the null space of the CBIE, so an interior eigenvalue
+of multiplicity g needs at least g points that see its modes (none of them on a nodal surface). For a sphere of radius
+a the eigenvalue at a zero of j_l is (2l + 1)-fold and l < ka there; generic bodies have simple but denser eigenvalues
+as ka grows (their number near a given k grows like (kR)², Weyl). The number of points therefore grows with the size
+of the body against the wavelength: at least 20, and 0.25 (k_max R)², with k_max the wavenumber of the highest
+frequency solved and R the depth of the body (the largest clearance of the candidates; the radius for a sphere), so 20
+up to k_max R = 8.9 and 0.25 (k_max R)² beyond. The candidates are drawn in proportion (60 per point). Modes of high
+order are confined to within about a wavelength of the surface (j_l(kr) is small for kr < l), so the pool of
+candidates, normally the deepest ones (clearance at least 0.35 R), reaches down to half a wavelength from the surface
+when that is less. `solve_table` and the command line apply both when they place the points themselves
+(`chief_points(mesh, n, k_max=...)`; `n` and `--n_chief` are the minimum); for bodies up to k_max R = 8.9 nothing
+changes. On a sphere, 5 and 10 points left the 7- to 11-fold eigenvalues below ka = 10 unremoved (errors 7.7-21 %
+against 0.9 % with 20 points), 20 points the 19- to 27-fold ones at ka = 14-18 (5.5-13 %), 40 points from the deep
+pool still gave 3.8 % at ka = 18 (1.0 % from a pool reaching the surface), 80 points 0.85 % and the automatic rule (65
+points) 0.48 % (see [validation.md](validation.md#chief-points)). The rows are cheap: N_c rows next to the N of the
+CBIE. The constant 0.25 is empirical, fitted on two spheres; on bodies it was not fitted on (a cube up to
+k_max R = 14.7 with a 15-fold eigenvalue, a cylinder up to 13.9) the automatic count came within a factor of 1.00-1.22
+of four times as many points for every seed. It follows the depth R of the body, not its volume, so a body with
+several separated thick parts gets too few: two 0.16 m cubes joined by a thin bar (two coinciding 9-fold eigenvalues
+at k_max R = 9.8) got 20-21 points and errors of 4.3-6.9 % against 1.96 % with 40 and 1.61 % with 80 points. Give such
+bodies more points (`n` / `--n_chief`), or use the optional rule below. The depth is the largest clearance among
+random candidates, about 10 % below the true one on a cube.
+
+Optional rule for bodies with several thick parts (`chief_points(..., rule="parts")`, `solve_table(...,
+chief_rule="parts")`, `--chief_rule parts`; the default is unchanged). The candidates are split into thick parts: each
+candidate moves to the deepest candidate ball (centre at a candidate, radius its clearance) that contains it, and
+again, until it reaches a ball contained in no deeper one; that ball's centre is the deepest point of the part and its
+radius the part's depth R_p. Part p gets 0.25 (k_max R_p)² × V_p / (4/3 π R_p³) points, V_p its volume (Monte Carlo
+over the candidates): the rule above for a ball of radius R_p, times the number of such balls the part holds. The
+count is thus proportional to the Weyl number of interior eigenvalues in a window of width about 1/R_p (V k² / (2π²)
+per unit k), summed over the parts, instead of following the depth of the deepest part only. Parts with
+k_max R_p < π/2 get none; this cutoff, like the partition and the constant, is empirical. The requested total,
+max(n, the sum of the part counts rounded up), is shared in the same proportions by largest-remainder rounding. Each
+part's points are placed by farthest-point sampling in its own pool (deeper than min(0.35 R_p, half a wavelength)),
+at most as many as the part has admissible candidates. Fewer than `n` points, or none, result when no part is
+eligible or a part has too few admissible candidates. On the sphere, the cube, the cylinder and the FABIAN mesh it
+places 1.4-2.5 times the default's points (on a ball about 1.4 times, because the sampled depth is low), on the two cubes and a bar 1.7-4.6 times: 92-93 points
+(46 per cube) at k_max R = 9.8, which gave 1.61-1.64 % (default 4.3-6.9 %); on a head and torso the head gets its own
+count (19 of 102 points at 3.7 kHz instead of 3 of 20). See [validation.md](validation.md#chief-points).
+
 ## Discretization
 
 Flat triangles, constant pressure per element, collocation at the element centroids (N unknowns).
@@ -89,15 +129,44 @@ is exact in the far field but fails when the distance between elements is compar
 
       p(x) ≈ 2 [p_inc(x) - (M p)(x)] - p_j
 
-  removes the first-order term and is second-order accurate at any point of the surface (rigid sphere: error ratio
-  ≈ 4 when the element size is halved, examples/validation_sphere). It costs one extra row per microphone. The
-  formula holds in the limit of zero height above the element, and its error grows linearly with the height at
-  which it is evaluated. With 1 µm, the height up to version 0.2.1, single microphones on the 1,280-element sphere of
-  examples/validation_sphere were off by up to 3 × 10⁻³ of the largest value at 2 kHz, and this error hardly falls
-  with the element size (mean 1.8 × 10⁻⁴ with 1,280 and 1.3 × 10⁻⁴ with 5,120 elements, where the discretization
-  error falls by 4). Microphones are therefore evaluated 1 nm above the surface, and their rows are computed from
-  double-precision coordinates also in single precision (a nanometre is below the rounding of single-precision
-  coordinates).
+  removes the share ½ p_j of the element under the point, so that on a fixed mesh it equals the boundary value of the
+  computed solution. On a rigid sphere it converged at second order (error ratio ≈ 4 when the element size is
+  halved, examples/validation_sphere). It costs one extra row per microphone.
+  In general the elements j touching x (one inside an element, several on an element edge or a vertex) subtend the
+  fractions s_j of the full solid angle from just above x, S = Σ s_j, and the plain representation returns
+  p(x) + Σ s_j (p_j − p(x)) up to second-order terms, so that
+
+      p(x) ≈ ( [p_inc(x) − (M p)(x)] − Σ s_j p_j ) / (1 − S).
+
+  1 − S is the free term of the boundary integral equation at edges and corners (Seybert et al. 1985). Inside an
+  element, and on an edge or a vertex between elements of one flat face, S = ½ and this is the formula above. On an
+  edge or a vertex of the body it is not: S = ¼ on a 90-degree convex edge and ⅛ at the vertex of a box, seen from
+  1 nm above one face (the other faces are seen edge-on). The fractions are the limits for a vanishing height, from
+  the tangent cone of each triangle at x (the whole plane, a half-plane or a sector, Van Oosterom & Strackee for the
+  sector), so that a point inside an element gets exactly ½. `surface_receivers` returns them as weights
+  w_j = s_j / (1 − S) and the solver evaluates (1 + Σ w_j) [p_inc − M p] − Σ w_j p_j; a single index per microphone
+  means w = 1. Up to version 0.2.2 the weights were the solid angles normalized to 1 with the factor 2 kept, i.e.
+  S = ½ assumed everywhere, which leaves half of the element-value error on edges and vertices of the body. At such
+  points the field itself is singular (the pressure gradient grows like r^(−1/3) at a 90-degree edge), so no formula
+  there is second order on uniform meshes. The evaluation point lies 1 nm along a direction that passes two tests:
+  the point lies on none of the touching elements, and 0 < S < 1. The normal of the closest element is tried first.
+  If it fails either test, as on a concave edge or vertex, where that point would lie on the neighbouring face (the
+  other face extends along that normal), the normalized sum of the distinct normals of the touching elements is tried,
+  into the open side. If that fails too, `surface_receivers` raises a ValueError (move the microphone off the edge). S
+  is the interior solid-angle fraction of the tangent cone of the body at the point and does not depend on that
+  direction (only its split into the s_j does): ¾ on a 90-degree concave edge, ⅜ where such an edge meets a flat face.
+  Up to version 0.2.2 these points kept the normal of one face and the S of the convex case (¼), with no warning, and
+  their values were off by more than the value itself (L-shaped block, docs/validation.md). On faceted curved surfaces
+  the mesh edges and vertices are slightly convex (test sphere of 1,280 elements: S = 0.48-0.49 on edges, 0.46 at
+  vertices), so microphones exactly on them changed from version 0.2.2 by at most 1.7 × 10⁻³ (1,280 elements) and
+  2.9 × 10⁻⁴ (5,120) of the largest value, with the same error against the exact solution; microphones inside an
+  element give identical tables. The formula holds in the limit of zero height above the element, and its error grows
+  linearly with the height at which it is evaluated. Microphones are evaluated 1 nm above the surface (1 µm up to
+  version 0.2.1), and their rows are computed from double-precision coordinates also in single precision (a nanometre
+  is below the rounding of single-precision coordinates). On a sphere of 5,120 elements heights from 0.1 nm to 0.1 µm
+  changed the error by at most 0.52 %, while at 0.1 and 1 mm the corrected value was 5-10 and 15-30 times less accurate
+  than at 1 nm; on faces, edges and vertices of the test polyhedra the change grew in proportion to the height from
+  10 nm to 0.1 mm, and the 1 nm value equalled the zero-height limit to 1.1 × 10⁻⁶.
 * *Original code*: the value of the element whose centroid is closest (`--receivers snap`), 2-4 mm away on typical
   meshes; first-order accurate.
 
@@ -116,16 +185,21 @@ The receiver values are linear in the surface solution x = A⁺b:
 
     y = c p_inc(receivers) + t x,
 
-with t (R×N) the receiver rows: −M for field points (c = 1), −2M minus the jump weights of the corrected surface
-value for microphones on the surface (c = 2), the selected elements in snap mode (c = 0). Solving x for every
+with t (R×N) the receiver rows: −M for field points (c = 1), −c M minus the jump weights w_j of the corrected
+surface value for microphones on the surface (c = 1 + Σ w_j = 1/(1 − S), 2 on smooth points), the selected elements
+in snap mode (c = 0). Solving x for every
 plane-wave direction b costs O(N²) per direction. Instead, the transposed system is solved once for the R rows of t,
 
     W = t A⁺:   W = (Q [R⁻ᴴ tᴴ; 0])ᴴ with QR,   W = (A G⁻¹ tᴴ)ᴴ with G = AᴴA,   W = t A⁻¹ (conjugate-transposed LU solve),
 
-and every direction then costs y = c p_inc + W b, O(R N). This is the adjoint, or transposed, solve: R solves per
-frequency instead of D. It is chosen when there are fewer receivers than directions and the R×N rows
-fit the memory budget (`adjoint="auto"`, `--solve_per auto`); field maps with many points are solved per direction.
-Both give the same table up to rounding (validation.md#performance). Only receiver rows are stored.
+and every direction then costs y = c p_inc + W b, O(R N). With CHIEF rows (m > N) Aᴴ wᴴ = tᴴ has infinitely many
+solutions; W = t A⁺ is the minimum-norm one, the one in the range of A, which the QR and normal-equation formulas
+above return and which LSQR started from zero converges to. Otani and Ise precomputed this receiver operator for HRTFs
+from an explicit inverse, also with CHIEF points (2003), and later by a transposed solve of the square system (2006).
+Unlike reciprocity, no source is modelled at the receiver. This is the adjoint, or transposed, solve: R solves per
+frequency instead of D. It is chosen when there are fewer receivers than directions and the R×N rows fit the memory
+budget (`adjoint="auto"`, `--solve_per auto`); field maps with many points are solved per direction. Both give the
+same table up to rounding (validation.md#performance). Only receiver rows are stored.
 
 ## Iterative solver
 
@@ -171,16 +245,20 @@ changes nothing on a sphere. Jacobi scaling would do nothing (the CBIE diagonal 
 | | |
 |---|---|
 | time | setup O(N) + n_it × 2 × (m N entry evaluations + m N k multiply-adds + a preconditioner solve O(35 N k)) |
-| GPU memory | 16 (3m + 5N) k + 16 s (m + N + R) k bytes (Krylov vectors in double precision, product buffers) + 8 s R (N + m) (receiver rows and W) + the directions evaluated at once (limited by `budget_mb`); no N² term |
+| GPU memory | 16 (3m + 5N) k + 16 s (m + N + R) k bytes (Krylov vectors in double precision, product buffers) + 8 s R (N + m) (receiver rows and W) + the directions evaluated at once (their W b inputs limited by `budget_mb`; with the temporaries of the incident fields about three times that for plane waves); no N² term |
 | RAM | near-field matrix and factors, about 2 kB per element |
 
-**Iterations.** They grow with ka (a = half the largest dimension) and near interior resonances; `estimate_cost`
-and the dry run assume 12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), which fits the gallery star
-and overestimates a sphere. Thin walls make LSQR slow: it follows the spread of the singular values of A, which
-nearly coincident faces widen, whereas GMRES follows the eigenvalues of the second-kind operator. On the gallery
-(examples/benchmark/thin_walls.json) LSQR took 70-717 iterations on the boat, 94-902 on the mug and 91-376 on the
-bell, alike with 0, 20 or 60 CHIEF points and with an exact LU of S; GMRES on the square CBIE took 14-41, 19-54
-and 21-41 at the frequencies the check below accepts (two products per LSQR iteration, one per GMRES iteration).
+**Iterations.** They grow with ka (a = half the largest dimension) and near interior resonances; `estimate_cost` and
+the dry run assume 12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), which fits the gallery star and
+overestimates a sphere about twice. The real count depends on the body; `estimate_cost(..., iterations=n)` takes a
+count known from an earlier table of the same body (`solver_iterations`), and the estimate of the total time is then
+within −26 % to +1 % on the runs it was fitted to and −24 % to −10 % on other runs
+(validation.md#accuracy-of-the-resource-estimate). Thin walls make LSQR slow: it follows
+the spread of the singular values of A, which nearly coincident faces widen, whereas GMRES follows the eigenvalues of
+the second-kind operator. On the gallery (examples/benchmark/thin_walls.json) LSQR took 70-714 iterations on the boat,
+94-902 on the mug and 90-376 on the bell, alike with 0, 20 or 60 CHIEF points and with an exact LU of S; GMRES on the
+square CBIE took 14-41, 19-54 and 21-41 at the frequencies the check below accepts (two products per LSQR iteration,
+one per GMRES iteration).
 
 **Krylov method.** GMRES solves the square CBIE without the CHIEF rows, so close to an interior resonance of the
 body it returns the contaminated CBIE solution. `krylov="auto"` (default) therefore uses
@@ -196,9 +274,14 @@ body it returns the contaminated CBIE solution. `krylov="auto"` (default) theref
 A table from the GMRES branch is the CBIE solution, not the CHIEF least-squares one. At the frequencies the check
 accepted, the two differed by at most 6 × 10⁻⁴ of the largest value on the gallery bodies (usually 10⁻⁵ to 10⁻⁴),
 below the discretization error of these meshes; at the rejected ones by up to 2.7 × 10⁻² (boat), and 3.6 × 10⁻² on
-a sphere at ka = π. That difference was 0.01 to 5 times ρ, so the threshold is empirical.
-On the boat above 6 kHz most frequencies are rejected and LSQR remains slow; no preconditioner tried (near-field
-ILU or exact LU, wider near field) helped there. `krylov="lsqr"` always gives the CHIEF least-squares table,
+a sphere at ka = π. That difference was 0.01 to 5 times ρ, so the threshold is empirical. The probe is one excitation:
+near interior resonances of a box with a thin plate and of the boat, the worst of 16 plane waves missed the CHIEF
+solution by 0.5 to 14 times ρ. In forced-GMRES runs at 70 frequencies near and away from these resonances the ρ
+criterion passed at 3, all far from the resonances, where every direction was within 8.3 × 10⁻⁵ of the direct CHIEF
+table, and failed at the other 67. Whether the probe converged was not recorded in these runs. This supports the
+criterion as a conservative filter on these cases; it is not a certificate for other right-hand sides.
+On the boat the check rejected 5 kHz and every frequency from 6 to 9.5 kHz, where `auto` fell back to LSQR, and LSQR
+remains slow there; no preconditioner tried (near-field ILU or exact LU, wider near field) helped there. `krylov="lsqr"` always gives the CHIEF least-squares table,
 `krylov="gmres"` always the CBIE one. The table stores, per frequency, the method, iterations, final residual
 estimate, products, convergence and probe residual (`solver_krylov`, `solver_iterations`, `solver_residual`,
 `solver_products`, `solver_converged`, `solver_chief_residual`).
@@ -236,15 +319,15 @@ Comparison with the default on the gallery, both against bempp-cl
 |---|---|---|
 | field on the slices, median difference | 0.010-0.42 % | 0.011-0.46 % |
 | thick bodies (star, boat) | reference | comparable |
-| thin walls (mug, pipe), 95th percentile | 2.8 %, 0.29 % | 3.6 %, 1.1 % |
+| thin walls (mug, pipe), 95th percentile | 2.8 %, 0.30 % | 3.6 %, 1.1 % |
 | wine bottle resonance (bempp-cl: 145.35 Hz, half width 0.063 Hz, 61.4 dB) | 144.66 Hz, 0.061 Hz, 61.6 dB | 144.90 Hz, 0.166 Hz, 52.9 dB |
 | elbow pipe resonance (bempp-cl: 1448.0 Hz) | 1447.0 Hz | 1442.3 Hz |
-| relative solve time (GPU) | 1 | 1.1-1.5 |
+| relative solve time (GPU) | 1 | 2.5-7 |
 
 Away from resonances both agree with bempp-cl to the same level. At the sharp Helmholtz resonance of the bottle the
-constant-element Burton-Miller system introduces artificial damping (2.7 times the width, 8.6 dB less at the peak);
-bempp-cl uses Burton-Miller with piecewise-linear elements and does not show it. CBIE + CHIEF therefore remains the
-default.
+Burton-Miller option (constant elements, collocation) introduces artificial damping (2.7 times the width, 8.6 dB less
+at the peak); bempp-cl uses Burton-Miller with piecewise-linear elements and Galerkin discretization and does not
+show it. Which ingredient causes the damping was not isolated. CBIE + CHIEF therefore remains the default.
 Burton-Miller is kept for thick bodies at high ka, where CHIEF points may fall on nodal surfaces of an interior
 mode: if CHIEF results look suspicious at some frequencies, solving with both formulations is a quick check.
 
@@ -261,14 +344,36 @@ mode: if CHIEF results look suspicious at some frequencies, solving with both fo
 * Sharp resonances: single precision (the default) loses accuracy where the response peaks strongly, because small
   rounding errors in the matrix are amplified there. Use `--precision double` near such peaks (twice the matrix
   memory).
+* Microphones within about one element of an edge are not accurate with any of the three evaluations; at a re-entrant
+  corner the correction brings no gain over the element value, and where a re-entrant edge ends on a face the accuracy
+  is not resolved.
+* The default CHIEF count follows the depth of one part: bodies with several thick parts of similar size (two, three
+  or six equal blocks in the tests) need `--chief_rule parts` or more points.
 
 ## Memory and time
 
-Dense matrices: memory ~ N² × 8 bytes on the GPU (A, factorized in place), ~ N² × 40 bytes on the CPU (A in single,
-A and AᴴA in double). Time per frequency grows as N³ (factorization) + R·N·D for R receivers and D directions
-(N²·D when solving per direction). Memory for N elements with CHIEF points (single precision): GPU about 0.7 GB +
-8 bytes × N², CPU about 0.5 GB + 40 bytes × N², plus the block of directions solved at once; Burton-Miller needs
-8 bytes × N² more on the GPU (`estimate_cost`, validation.md#performance). 24,300 elements take 6.0 GB.
+Dense matrices: memory ~ N² × 8 bytes on the GPU (A, factorized in place), ~ N² × 40 bytes on the CPU (A in single, A
+and AᴴA in double). Time per frequency grows as N³ (factorization) + R·N·D for R receivers and D directions (N²·D when
+solving per direction). Memory for N elements with CHIEF points (single precision): GPU about 0.7 GB + 8 bytes × N²,
+CPU about 0.5 GB + 40 bytes × N², or the block of directions if that is larger (below); Burton-Miller needs 8
+bytes × N² more on the GPU (`estimate_cost`, validation.md#performance). 24,300 elements take 5.1 GB.
+
+The solve per receiver has two phases that never hold their arrays at the same time: the matrix phase (the system
+matrix 8 M N bytes for M = N + N_c rows, the QR workspace, the receiver rows) and the direction phase (W, R × M, and
+the incident fields of a block of B = `doa_chunk` directions with their temporaries). `solve_table` frees the
+factorization, and on the GPU returns it to the device, before the directions; otherwise CuPy's memory pool keeps the
+matrix block, which the fields can reuse only in pieces that fit, and the two phases partly add up. The peak is
+therefore the larger phase. The fields take about 24 bytes × N B for plane waves in single precision and about
+104 bytes × N B for point sources, whose differences, distances and phases are computed in double precision so that
+r − r₀ keeps its digits for distant sources (88 bytes of arrays, the rest pieces of the pool). The direction phase
+of point sources exceeds the matrix phase when 104 B > 8 M, i.e. for blocks of more than about N / 13 sources:
+`--doa_chunk` sets that block and does not change the table. Solving per direction keeps the factorization, the
+right-hand sides and the fields together, so they add up.
+
+Point sources also cost time that grows with N D: their fields (in double precision, at every frequency) and, once
+per table, a ray cast per source against the triangles that checks that no source lies inside the body. With many
+sources and few elements these dominate (validation.md#accuracy-of-the-resource-estimate).
+
 The iterative solver (above) needs no N² memory but still O(N²) time per product. Large
 bodies at high frequencies need fast multipole methods (e.g. NumCalc in Mesh2HRTF), which this package does not
 implement; with the solves per receiver, such a method would also need only R solves per frequency.
@@ -281,6 +386,12 @@ implement; with the solves per receiver, such a method would also need only R so
 * A. Van Oosterom, J. Strackee, "The solid angle of a plane triangle", IEEE Trans. Biomed. Eng. 30(2), 1983.
 * D. A. Dunavant, "High degree efficient symmetrical Gaussian quadrature rules for the triangle",
   Int. J. Numer. Meth. Eng. 21, 1985.
+* A. F. Seybert, B. Soenarko, F. J. Rizzo, D. J. Shippy, "An advanced computational method for radiation and
+  scattering of acoustic waves in three dimensions", J. Acoust. Soc. Am. 77(2), 1985.
+* M. Otani, S. Ise, "A fast calculation method of the head-related transfer functions for multiple source points based
+  on the boundary element method", Acoust. Sci. Technol. 24(5), 2003.
+* M. Otani, S. Ise, "Fast calculation system specialized for head-related transfer function based on boundary element
+  method", J. Acoust. Soc. Am. 119(5), 2006.
 * C. Ericson, *Real-Time Collision Detection*, 2005 (closest point on a triangle).
 * J. H. DiBiase, "A high-accuracy, low-latency technique for talker localization in reverberant environments using
   microphone arrays", PhD thesis, Brown University, 2000 (SRP-PHAT).

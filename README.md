@@ -4,11 +4,12 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24376763.svg)](https://doi.org/10.5281/zenodo.24376763)
 [![tests](https://github.com/Kwon-Junhyeong/stl2bem/actions/workflows/tests.yml/badge.svg)](https://github.com/Kwon-Junhyeong/stl2bem/actions/workflows/tests.yml)
 
-stl2bem computes how a rigid body in free space changes the sound at microphones mounted on it. From the body's CAD
-model, a closed STL mesh, and the microphone positions, it solves the boundary element method (BEM) for plane waves
-from every direction of a grid and writes the response of each microphone over directions and frequencies, the table
-that direction finding and beamforming compare recordings with. It runs on a CPU or an NVIDIA GPU and writes HDF5 or
-SOFA files.
+stl2bem computes the transfer functions of microphones on a rigid body: the response of each microphone to sound from
+every direction of a grid, over frequency, the table that direction finding, beamforming and array design compare
+recordings with (for the two ears, the head-related transfer functions). From the body's CAD model, a closed STL mesh,
+and the microphone positions, it solves the boundary element method (BEM) once per microphone instead of once per
+direction, without modelling a source at the microphone, for plane waves or point sources. It runs on a CPU or an
+NVIDIA GPU and writes HDF5 or SOFA files.
 
 ![stl2bem: an STL triangle mesh in, the sound pressure on its surface out](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/fig_pipeline.png)
 
@@ -38,12 +39,14 @@ objects are in [docs/validation.md](https://github.com/Kwon-Junhyeong/stl2bem/bl
 On a rigid sphere the computed field differs from the exact solution by a median 8.6 × 10⁻⁴ of the incident
 amplitude, and on six CAD objects it agrees with the independent BEM library bempp-cl to 0.01-0.4 % (median).
 
-- **Microphone tables from CAD.** An STL and microphone coordinates in, the total pressure p[microphone, direction,
-  frequency] out, in the phase convention of an STFT.
+- **Microphone transfer functions from CAD.** An STL and microphone coordinates in, the total pressure p[microphone,
+  direction, frequency] out, in the phase convention of an STFT.
 - **CBIE with CHIEF points** against the interior resonances of a closed body; Burton-Miller as an option.
-- **Exact singular integration and microphones on the surface**, second-order accurate also on edges and vertices.
-- **One factorization per frequency and one solve per microphone** (when there are fewer microphones than
-  directions) for all directions, on a GPU (CuPy) or a CPU (NumPy and SciPy).
+- **Exact singular integration and microphones on the surface**, second-order accurate on smooth surfaces, with the
+  solid angle of the surface at edges and vertices taken into account.
+- **One adjoint solve per microphone** (when there are fewer microphones than directions): the receiver operator of
+  the CHIEF least-squares system, the minimum-norm adjoint solution, from one factorization per frequency on a GPU
+  (CuPy) or a CPU (NumPy and SciPy), or matrix-free by LSQR or GMRES; each direction then costs one product.
 
 ## Install
 
@@ -107,7 +110,7 @@ computed from the microphone positions alone do not match the recordings. Measur
 for every direction and starts again whenever the body or a microphone position changes.
 
 stl2bem is for developers of such arrays who have the CAD model of the body: it computes the responses for any
-microphone layout before the device is built.
+microphone layout before the device is built. Head-related transfer functions are the same table for the two ears.
 
 ## Design requirements
 
@@ -115,20 +118,21 @@ microphone layout before the device is built.
 |---|---|
 | Input as CAD exports it: an STL in mm, cm or m, often several overlapping parts | `--units` is required; `stl2bem-prep` merges the parts into one closed surface |
 | Output that localization code uses without conversion | p[R, D, F] relative to the incident wave at the origin, on the FFT bins of `--fs` and `--nfft`, in the phase convention of an STFT |
-| Microphones where the CAD puts them, also on an edge or a vertex | projected onto the surface and evaluated with a second-order formula |
+| Microphones where the CAD puts them, also on an edge or a vertex | projected onto the surface and evaluated with a corrected formula (second order on smooth surfaces) |
 | Valid across the band, including the interior resonances of the body | CHIEF points inside the body |
-| A full direction grid (65,160 directions at 1 degree) at every frequency | one factorization per frequency and, with fewer microphones than directions, one solve per microphone; each direction is a product |
+| A full direction grid (65,160 grid directions at 1 degree, 64,442 distinct) at every frequency | one factorization per frequency and, with fewer microphones than directions, one solve per microphone; each direction is a product |
 
 ## System architecture
 
 The command `stl2bem` (`run.py`) reads and checks the mesh (`stl_io.py`), projects the microphones onto the surface
 (`panels.py`) and places the CHIEF points (`chief.py`). `bem_core.py` assembles and solves every frequency with the
-integrals of `kernels.py`, on CuPy or NumPy through `backend.py`.
+integrals of `kernels.py`, on CuPy or NumPy through `backend.py`; `iterative.py` solves without forming the matrix,
+with the products of `cuda_kernels.py` on the GPU.
 
 | | |
 |---|---|
-| Existing libraries | NumPy and SciPy (CPU linear algebra), CuPy with cuSOLVER (GPU QR), h5py (HDF5), sofar (SOFA), scikit-image (marching cubes in `stl2bem-prep`) |
-| This package | mesh checks, surface receivers, CHIEF point search, kernel integration, assembly and solve, command line, CAD merge, direction-finding analysis of the tables, pressure on points around the body |
+| Existing libraries | NumPy and SciPy (CPU linear algebra, incomplete LU), CuPy with cuSOLVER (GPU QR), h5py (HDF5), sofar (SOFA), scikit-image (marching cubes in `stl2bem-prep`) |
+| This package | mesh checks, surface receivers, CHIEF point search, kernel integration, assembly and solve, matrix-free LSQR and GMRES, command line, CAD merge, direction-finding analysis of the tables, pressure on points around the body |
 
 ## Interior resonances: CBIE with CHIEF points
 
@@ -137,16 +141,24 @@ with a pressure-release surface, would resonate.
 
 Two remedies were compared. CHIEF adds the interior equation at points inside the body and solves the over-determined
 system by least squares. Burton-Miller combines the CBIE with its normal derivative and is unique at every
-frequency, but with constant elements it damps sharp cavity resonances. At the Helmholtz resonance of the gallery's
-wine bottle its half width is 0.166 Hz and its peak 52.9 dB, against 0.063 Hz and 61.4 dB in bempp-cl; the default
-gives 0.061 Hz and 61.6 dB (the bottle has no room for CHIEF points, so this is the CBIE alone, see below). CBIE
-with CHIEF is the default, and `--formulation burton-miller` is an experimental option.
+frequency. The Burton-Miller option of stl2bem (constant elements, collocation) damped the Helmholtz resonance of
+the gallery's wine bottle: its half width is 0.166 Hz and its peak 52.9 dB, against 0.063 Hz and 61.4 dB in
+bempp-cl, whose Burton-Miller with linear elements and Galerkin discretization does not show the damping. Which
+ingredient causes it was not isolated. The default gives 0.061 Hz and 61.6 dB (the bottle has no room for CHIEF
+points, so this is the CBIE alone, see below). CBIE with CHIEF is the default, and `--formulation burton-miller` is
+an experimental option.
 
 CHIEF points are placed automatically: random candidates inside the body (majority of three rays), at least 0.75
 mean edges from the nearest element centroid, spread by farthest-point sampling. Points closer to the surface give
 inaccurate rows that pull the solution away. Thin-walled bodies such as the bottle and the pipe have no room for such
 points and need none: their irregular frequencies start near c / 2t for wall thickness t, about 40 kHz for 4 mm, and
 they are solved with the CBIE alone.
+
+The default count follows the depth of the deepest part of the body and the highest frequency, so a body with several
+thick parts, such as a head on a torso, can get too few points in the smaller part. `--chief_rule parts`
+(`solve_table(..., chief_rule="parts")`) splits the body into its thick parts and gives each part its own points: on
+the FABIAN head and torso up to 3.7 kHz it placed 102 points, 19 of them in the head, where the default places 20
+with 3 in the head. See [docs/method.md](docs/method.md#boundary-integral-equations).
 
 ## Kernel integration and microphones on the surface
 
@@ -157,27 +169,30 @@ value of the nearest element centroid. Both are first-order accurate and fail wh
 their size: at sharp edges, across thin walls, and for a microphone just above the surface. stl2bem integrates the
 static part of the kernel, that of 1/(4πr), exactly over every triangle as its signed solid angle, and the smooth
 remainder with a 1-, 3- or 7-point rule. A microphone is projected onto the surface and evaluated with the corrected
-representation 2(p_inc − Mp)(x) − p_j, which removes the first-order term; on an edge or a vertex the correction
-uses the solid-angle-weighted mean of the elements meeting there.
+representation 2(p_inc − Mp)(x) − p_j. It removes the jump that the constant pressure of the element under the point
+adds just above the surface, so that on a fixed mesh it equals the boundary value of the computed solution. On an
+edge or a vertex the elements meeting there subtend a solid-angle fraction S other than ½ and the correction becomes
+((p_inc − Mp)(x) − Σ s_j p_j) / (1 − S).
 
 On a rigid sphere the surface error falls with the square of the element size, and 320 elements are more
 accurate than the earlier solver with 5,120. `--integration centroid --receivers snap` reproduces the earlier tables.
 Equations: [docs/method.md](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md).
 
-## One factorization per frequency, one solve per microphone
+## One factorization per frequency, one adjoint solve per microphone
 
 A table needs thousands of incident directions at every frequency, and the BEM matrix depends only on the frequency.
 stl2bem assembles the dense matrix once per frequency (on the GPU in one CUDA kernel) and factorizes it (QR in place
 on the GPU; normal equations in double precision with Cholesky on the CPU; LU without CHIEF). The microphone values
-are linear in the surface solution, so instead of solving every direction stl2bem solves the transposed system once
-per microphone; each direction then costs one product, and the table is the same up to rounding
-([method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md#solves-per-receiver)). The dense
-matrix sets the mesh size: with CHIEF
-points about 0.7 GB + 8 bytes × N² of GPU memory or 0.5 GB + 40 bytes × N² of RAM for N elements, plus the block
-of directions solved at once; Burton-Miller needs 8 bytes × N² more on the GPU. Time grows as N³; 24,300 elements
-take 6.0 GB. The dry run prints the estimate for the chosen backend
-before a run. On one GPU one frequency with 65,160 directions takes 0.18 s for 4,800 elements and
-0.92 s for 10,800, and a desktop CPU takes 5.5 s for 4,800; version 0.1.1 took 2.6 s, 15 s and 106 s on the same machine
+are linear in the surface solution, so instead of solving every direction stl2bem solves the adjoint (transposed)
+system once per microphone and takes its minimum-norm solution, which the CHIEF least squares requires; each direction
+then costs one product, and the table is the same up to rounding. No source is modelled at the microphone, as
+reciprocity would need: the microphone is the same pressure functional as in the per-direction table
+([method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md#solves-per-receiver)). The dense matrix
+sets the mesh size: with CHIEF points about 0.7 GB + 8 bytes × N² of GPU memory or 0.5 GB + 40 bytes × N² of RAM for N
+elements, plus the block of directions solved at once; Burton-Miller needs 8 bytes × N² more on the GPU. Time grows as
+N³; 24,300 elements take 5.1 GB. The dry run prints the estimate for the chosen backend before a run. On one GPU one
+frequency with 65,160 directions takes 0.17 s for 4,800 elements and 0.84 s for 10,800, and a desktop CPU takes 5.7 s
+for 4,800; version 0.1.1 took 2.6 s, 15 s and 106 s on the same machine
 ([examples/benchmark](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples/benchmark)).
 
 For meshes whose matrix does not fit, `--solver iterative` solves the same system by LSQR without storing it: the
@@ -239,6 +254,7 @@ One HDF5 file per body:
 | `freqs` | (F,) | Hz |
 | `positions` | (R, 3) | where `p` is evaluated (m, mesh frame); `centroids` is an older name for the same array |
 | `chief_points` | (N_c, 3) | only when CHIEF is used: the interior points |
+| `solver_krylov`, `solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`, `solver_chief_residual` | (F,) | `--solver iterative` only: method, iterations, final residual estimate, products, convergence and CHIEF probe residual per frequency |
 
 Attributes hold the mesh report, the solver options and the convention. `--sofa` (or
 `python -m stl2bem.sofa table.h5`) also writes the table as a SOFA file (AES69, GeneralTF).
@@ -252,7 +268,7 @@ keeps the CAD origin.
 
 | path | contents |
 |---|---|
-| `stl2bem/` | the package: `run.py` (command line), `stl_io.py`, `panels.py`, `chief.py`, `kernels.py`, `cuda_kernels.py` (GPU assembly and matrix-free products), `bem_core.py`, `iterative.py` (matrix-free LSQR), `backend.py`, `prep.py` (`stl2bem-prep`), `analysis.py`, `analytic.py`, `shapes.py`, `sofa.py`, `viz.py` |
+| `stl2bem/` | the package: `run.py` (command line), `stl_io.py`, `panels.py`, `chief.py`, `kernels.py`, `cuda_kernels.py` (GPU assembly and matrix-free products), `bem_core.py`, `iterative.py` (matrix-free LSQR and GMRES), `backend.py`, `prep.py` (`stl2bem-prep`), `analysis.py`, `analytic.py`, `shapes.py`, `sofa.py`, `viz.py` |
 | `examples/` | gallery, rigid-sphere validation, bempp-cl cross-check, benchmark; each writes the numbers it reports |
 | `docs/` | `method.md` (equations), `validation.md` (all results), and the images in `docs/img` |
 | `tests/` | CPU tests run by continuous integration; `test_gpu.py` runs where a GPU is available |

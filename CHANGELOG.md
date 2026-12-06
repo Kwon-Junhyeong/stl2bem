@@ -2,36 +2,12 @@
 
 ## Unreleased
 
-- **Matrix-free iterative solver.** `--solver iterative` (`solve_table(..., solver="iterative", tol=1e-5,
-  maxiter=1000)`) solves the CBIE + CHIEF system (or the CBIE alone) by LSQR without forming the matrix. Its
-  products with the receiver rows (solves per receiver, the minimum-norm solutions of Aᴴw = tᴴ) or with a block of
-  directions (least squares per direction) are computed on the fly from the same entries as the assembly: on the GPU
-  by fused CUDA kernels that evaluate each entry and accumulate it into up to 16 columns, on the CPU by row tiles
-  that are assembled and discarded. Memory O(N k) for k columns instead of 8 bytes × N²; every iteration still
-  costs O(N²). Least squares with CHIEF rows stops on the normal-equation residual ‖Bᴴr‖/‖Bᴴb‖, because ‖Ax − b‖
-  levels off at the residual of the CHIEF rows. Right preconditioner: incomplete LU of the near-field part of the
-  CBIE block (pairs closer than two mean edges, entries computed on the fly, SuperLU with a minimum-degree
-  ordering). The table stores the iterations, residual estimate, products and convergence of every frequency
-  (`solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`). `estimate_cost(...,
-  solver="iterative", ka_max=...)` and the dry run give memory and time with an estimated iteration count.
-  Burton-Miller is not supported by it. See [docs/method.md](docs/method.md#iterative-solver),
-  `tests/test_iterative.py` and `examples/benchmark/iterative.py`. In that benchmark (8 microphones, 6,840
-  directions, single precision, tol 10⁻⁵) the tables agree with the direct solver to 1.3 × 10⁻⁵ (sphere) and
-  8 × 10⁻⁵ (gallery star and boat) of the largest value; a sphere of 202,800 elements took 88-100 s per frequency
-  in 0.7 GB of GPU memory, where the matrix alone would take 330 GB. Bodies with thin walls need many iterations
-  (gallery boat: 85-487 with LSQR, up to 13 times the direct time), see
-  [docs/validation.md](docs/validation.md#iterative-solver). The direct solver is unchanged: its tables are
-  identical bit for bit.
-- **GMRES for the square CBIE and thin walls.** `solve_table(..., solver="iterative", krylov="auto")` (`--krylov`)
-  solves the square CBIE by restarted GMRES (same products and preconditioner) when there are no CHIEF points, or
-  when at least 25 % of the elements lie in thin walls, where LSQR is slow: on the gallery boat, mug and bell
-  GMRES took 14-41, 19-54 and 21-41 iterations where LSQR took 70-717, 94-902 and 91-376. With CHIEF points it
-  first solves a probe field and falls back to LSQR at frequencies where that solution misses the CHIEF rows by
-  more than 2 × 10⁻³ (an interior resonance, where the CBIE alone is wrong). Accepted GMRES tables differed from
-  the CHIEF least-squares ones by at most 6 × 10⁻⁴ of the largest value; on the boat above 6 kHz most frequencies
-  fall back and stay slow. `krylov="lsqr"` or `"gmres"` forces one method. The table records the method and the
-  probe residual per frequency (`solver_krylov`, `solver_chief_residual`). See
-  [docs/method.md](docs/method.md#iterative-solver) and `examples/benchmark/thin_walls.py`.
+- Optional `parts` rule for CHIEF points (`--chief_rule parts`).
+- Matrix-free iterative solver with LSQR and GMRES (`--solver iterative`, `--krylov`).
+- Corrected surface values for microphones on edges and vertices.
+- CHIEF point count now grows with the highest frequency.
+- Lower GPU memory in the per-receiver solve; refitted `estimate_cost`.
+- Sphere series solutions no longer overflow at small ka.
 
 ## 0.2.2
 
