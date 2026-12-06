@@ -2,7 +2,8 @@
 
 Stores in data/:
   field.npz        pressure on the plane y = 0 (exact and stl2bem), plane wave from +x, ka = 3.66
-  ring.npz         surface pressure on a great circle at ka = 1, 3, 6 (exact, stl2bem, original code)
+  ring.npz         surface pressure on a great circle at ka = 1, 3, 6 (exact, stl2bem, original
+                   code)
   convergence.json error versus element size, original code and stl2bem
 The numbers quoted in the documents: summarize.py. The sphere goes through an STL file in mm.
 
@@ -20,7 +21,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
-from stl2bem import build_mesh, chief_points, map_to_elements, rigid_sphere, solve_table, surface_receivers, write_stl
+from stl2bem import (build_mesh, chief_points, map_to_elements, rigid_sphere, solve_table,
+                     surface_receivers, write_stl)
 from stl2bem.analysis import load_table
 from stl2bem.shapes import icosphere
 from stl2bem.viz import field_on_points, plane_grid
@@ -67,8 +69,9 @@ def main():
     outside = np.linalg.norm(pts, axis=1) >= A
     p_ex = np.full(len(pts), np.nan + 1j * np.nan, np.complex128)
     p_ex[outside] = rigid_sphere(2 * np.pi * f_field / C, A, pts[outside], doa[None])[:, 0]
-    np.savez_compressed(os.path.join(out, "field.npz"), bem=p_bem.reshape(shape), exact=p_ex.reshape(shape),
-                        half=half, freq=f_field, ka=2 * np.pi * f_field / C * A, elements=len(mesh.tris))
+    np.savez_compressed(os.path.join(out, "field.npz"), bem=p_bem.reshape(shape),
+                        exact=p_ex.reshape(shape), half=half, freq=f_field,
+                        ka=2 * np.pi * f_field / C * A, elements=len(mesh.tris))
 
     # surface ring at ka = 1, 3, 6
     th = np.radians(np.arange(0, 360, 2.0))
@@ -76,12 +79,13 @@ def main():
     kas = np.array([1.0, 3.0, 6.0])
     freqs = kas * C / (2 * np.pi * A)
     m3 = sphere_mesh(3)
-    old_idx = np.arange(2, len(th), 10)            # 20 deg apart: each point snaps to its own element
+    old_idx = np.arange(2, len(th), 10)  # 20 deg apart: each point snaps to its own element
     exact = np.stack([rigid_sphere(2 * np.pi * f / C, A, ring, doa[None])[:, 0] for f in freqs], 1)
     np.savez_compressed(os.path.join(out, "ring.npz"), deg=np.degrees(th), ka=kas, exact=exact,
                         new=table(m3, freqs, doa[None], ring, "stl2bem", args.backend)[:, 0, :],
                         old_deg=np.degrees(th[old_idx]),
-                        old=table(m3, freqs, doa[None], ring[old_idx], "original", args.backend)[:, 0, :],
+                        old=table(m3, freqs, doa[None], ring[old_idx], "original",
+                                  args.backend)[:, 0, :],
                         elements=len(m3.tris))
 
     # convergence
@@ -100,11 +104,14 @@ def main():
         m = sphere_mesh(sub)
         for meth in ("original", "stl2bem"):
             p = table(m, fc, dirs, mics, meth, args.backend)
-            rows.append({"subdivision": sub, "elements": len(m.tris), "edge_mm": m.info["edge_mean_m"] * 1e3,
-                         "method": meth, "rel_error": [float(np.abs(p[:, :, k] - ref[k]).mean() / np.abs(ref[k]).mean())
-                                                        for k in range(len(fc))]})
+            rows.append({"subdivision": sub, "elements": len(m.tris),
+                         "edge_mm": m.info["edge_mean_m"] * 1e3, "method": meth,
+                         "rel_error": [float(np.abs(p[:, :, k] - ref[k]).mean()
+                                             / np.abs(ref[k]).mean())
+                                       for k in range(len(fc))]})
             print(rows[-1], flush=True)
-    json.dump({"freqs": fc, "rows": rows}, open(os.path.join(out, "convergence.json"), "w"), indent=1)
+    json.dump({"freqs": fc, "rows": rows}, open(os.path.join(out, "convergence.json"), "w"),
+              indent=1)
 
 
 if __name__ == "__main__":

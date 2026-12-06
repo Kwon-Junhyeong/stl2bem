@@ -1,4 +1,5 @@
-"""Check the fitted bempp-cl resonance of the bottle by solving at the fitted peak frequency itself."""
+"""Check the fitted bempp-cl resonance of the bottle by solving at the fitted peak frequency itself.
+"""
 import json
 import os
 import sys
@@ -16,8 +17,8 @@ path = os.path.join(HERE, "results.json")
 summary = json.load(open(path))
 q = summary["bottle_resonance"]
 o = np.load(os.path.join(HERE, "data", "ours_bottle.npz"))
-mesh = build_mesh(os.path.join(ROOT, "examples", "gallery", "models", "bottle.stl"), units="mm", recenter="none",
-                  verbose=False)
+mesh = build_mesh(os.path.join(ROOT, "examples", "gallery", "models", "bottle.stl"),
+                  units="mm", recenter="none", verbose=False)
 s = Solver(make_grid(mesh.verts, mesh.tris))
 sol, k, d, info = s.total_surface(q["bempp_f0"], o["doa"])
 p = s.field(sol, k, d, o["probe"][None])[0]

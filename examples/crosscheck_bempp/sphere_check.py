@@ -1,4 +1,6 @@
-"""Check the bempp-cl reference and the convention mapping on a rigid sphere (exact series solution)."""
+"""Check the bempp-cl reference and the convention mapping on a rigid sphere (exact series
+solution).
+"""
 import os
 import sys
 

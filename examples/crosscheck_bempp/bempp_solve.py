@@ -1,14 +1,16 @@
-"""Reference solutions with bempp-cl (https://github.com/bempp/bempp-cl) on the same triangle mesh as stl2bem.
+"""Reference solutions with bempp-cl (https://github.com/bempp/bempp-cl) on the same triangle mesh
+as stl2bem.
 
-bempp-cl is an independent, established BEM library. It is solved here with a different formulation from stl2bem:
-Burton-Miller (OSRC-coupled hypersingular operator) with continuous piecewise-linear (P1) elements, instead of
-CBIE + CHIEF with piecewise-constant elements. Agreement of the two on the same CAD mesh is therefore a check of
-the implementation, not of a shared assumption.
+bempp-cl is an independent, established BEM library. It is solved here with a different formulation
+from stl2bem: Burton-Miller (OSRC-coupled hypersingular operator) with continuous piecewise-linear
+(P1) elements, instead of CBIE + CHIEF with piecewise-constant elements. Agreement of the two on the
+same CAD mesh is therefore a check of the implementation, not of a shared assumption.
 
-Conventions: bempp uses e^{-i w t}. stl2bem's field for a wave from d (incident exp(+jk d.x), e^{+jwt}) is the
-complex conjugate of bempp's field for the incident wave exp(i k (-d).x).
+Conventions: bempp uses e^{-i w t}. stl2bem's field for a wave from d (incident exp(+jk d.x),
+e^{+jwt}) is the complex conjugate of bempp's field for the incident wave exp(i k (-d).x).
 
-Needs a Python environment with bempp-cl (pip install bempp-cl); stl2bem itself only needs numpy/scipy/h5py.
+Needs a Python environment with bempp-cl (pip install bempp-cl); stl2bem itself only needs
+numpy/scipy/h5py.
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ class Solver:
     def total_surface(self, freq, doa, tol=1e-8):
         """P1 grid function of the total surface pressure, stl2bem convention not yet applied."""
         k = 2 * np.pi * freq / self.c
-        d = -np.asarray(doa, np.float64)                    # bempp wave exp(i k d.x) travels along d
+        d = -np.asarray(doa, np.float64)  # bempp wave exp(i k d.x) travels along d
         sp = self.space
         ident = sparse.identity(sp, sp, sp)
         dlp = helmholtz.double_layer(sp, sp, sp, k)
@@ -72,5 +74,6 @@ class Solver:
         return np.conj(out)
 
     def at_centroids(self, sol):
-        """Surface pressure at element centroids (P1 function evaluated there), stl2bem convention."""
+        """Surface pressure at element centroids (P1 function evaluated there), stl2bem convention.
+        """
         return np.conj(sol.evaluate_on_element_centers()[0])
