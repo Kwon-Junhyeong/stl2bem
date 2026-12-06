@@ -1,9 +1,9 @@
 """Double-layer matrix on the GPU in one CUDA kernel, one thread per (target, element) pair.
 
-Same quantities as kernels._fill_rows (exact static part by the solid angle, dynamic part G - G0 with the triangle
-rule, or the one-point centroid rule), computed in registers instead of (tile x N x 3) temporaries. The result is
-written straight into the output with its own strides, so the rows of a column-major system matrix are filled in
-place.
+The kernel computes the quantities of ``kernels._fill_rows`` (the exact static part by the solid
+angle and the dynamic part G - G0 with the triangle rule, or the one-point centroid rule) in
+registers, without temporaries of size (tile x N x 3). The result is written straight into the
+output with its own strides, so the rows of a column-major system matrix are filled in place.
 """
 from __future__ import annotations
 
@@ -91,6 +91,7 @@ extern "C" __global__ void double_layer(
 
 @functools.lru_cache(maxsize=None)
 def _kernel(real: str):
+    """Compiled kernel of the double-layer matrix for the real type "float" or "double"."""
     import cupy as cp
     names = {"float": ("sqrtf", "sincosf", "atan2f"), "double": ("sqrt", "sincos", "atan2")}[real]
     src = (_SRC.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
@@ -99,13 +100,21 @@ def _kernel(real: str):
 
 
 def supported(el, out) -> bool:
-    """The kernel handles the pairs float32 / complex64 and float64 / complex128."""
-    return (np.dtype(el.real_dtype), out.dtype) in ((np.dtype(np.float32), np.dtype(np.complex64)),
-                                                     (np.dtype(np.float64), np.dtype(np.complex128)))
+    """Whether the kernel handles the types of `el` and `out`.
+
+    It handles the pairs float32 / complex64 and float64 / complex128.
+    """
+    return (np.dtype(el.real_dtype), out.dtype) in (
+        (np.dtype(np.float32), np.dtype(np.complex64)),
+        (np.dtype(np.float64), np.dtype(np.complex128)))
 
 
 def double_layer_gpu(k: float, x, el, out, integration: str, exclude_self: bool):
-    """Fill out (T, N), any strides, with M[t, j] for targets x (T, 3) and the elements el (kernels.Elements)."""
+    """Fill `out` with the double-layer matrix on the GPU.
+
+    `out` (T, N), of any strides, receives M[t, j] for the targets `x` (T, 3) and the elements
+    `el` (``kernels.Elements``). The arguments are those of ``kernels.double_layer``.
+    """
     import cupy as cp
     rdt = np.dtype(el.real_dtype)
     T, N = out.shape
@@ -118,21 +127,25 @@ def double_layer_gpu(k: float, x, el, out, integration: str, exclude_self: bool)
     blocks = (T * N + threads - 1) // threads
     _kernel("float" if rdt == np.float32 else "double")(
         (blocks,), (threads,),
-        (x, el.v0, el.v1, el.v2, el.n2, el.normals, el.centroids, el.areas, el.qp, qw, np.int32(len(el.qw)),
-         rdt.type(k), np.int64(T), np.int64(N), out, np.int64(st), np.int64(sj),
+        (x, el.v0, el.v1, el.v2, el.n2, el.normals, el.centroids, el.areas, el.qp, qw,
+         np.int32(len(el.qw)), rdt.type(k), np.int64(T), np.int64(N), out, np.int64(st),
+         np.int64(sj),
          np.int32(integration == "centroid"), np.int32(bool(exclude_self))))
     return out
 
 
-# Matrix-free products (iterative solver). The entries of the kernel above are evaluated again on the fly and
-# accumulated into the product, so the matrix is never stored:
-#   forward  Y[t, c] = sum_j A[t, j] X[j, c]          one thread per target t, looping over the elements j;
-#   adjoint  Z[j, c] = sum_t conj(A[t, j]) Y[t, c]    one thread per element j, looping over the targets t,
-# with A[t, j] = M[t, j], except A[t, t] = diag for the first n_self targets (the element centroids of the CBIE rows:
-# the self term of a flat element is zero, plus the 1/2 of the jump). Each thread sums its loop in chunks of INNER
-# terms (two-level summation: the single-precision rounding error grows with the chunk length and the number of
-# chunks, not with N) for up to KC columns at once; the loop range is split over gridDim.y blocks, whose partial sums
-# (S, rows, KC) are added afterwards. Memory: O((rows + N) * columns), never O(N^2).
+# Matrix-free products (iterative solver). The entries of the kernel above are evaluated again on
+# the fly and accumulated into the product, so the matrix is never stored:
+#   forward  Y[t, c] = sum_j A[t, j] X[j, c]          one thread per target t, looping over the
+#                                                     elements j;
+#   adjoint  Z[j, c] = sum_t conj(A[t, j]) Y[t, c]    one thread per element j, looping over the
+#                                                     targets t,
+# with A[t, j] = M[t, j], except A[t, t] = diag for the first n_self targets (the element centroids
+# of the CBIE rows: the self term of a flat element is zero, plus the 1/2 of the jump). Each thread
+# sums its loop in chunks of INNER terms for up to KC columns at once. With this two-level summation
+# the rounding error of single precision grows with the chunk length and the number of chunks, not
+# with N. The loop range is split over gridDim.y blocks, whose partial sums (S, rows, KC) are added
+# afterwards. Memory: O((rows + N) * columns), never O(N^2).
 _MF_SRC = r"""
 #include <cupy/complex.cuh>
 typedef REAL rt;
@@ -299,34 +312,64 @@ extern "C" __global__ void dl_rmatvec(
 }
 """
 
-MF_COLUMNS = 16          # columns per pass of the product kernels (registers: two accumulators per column)
-_MF_INNER = 64           # terms per chunk of the two-level summation
+# columns per pass of the product kernels (registers: two accumulators per column)
+MF_COLUMNS = 16
+# terms per chunk of the two-level summation
+_MF_INNER = 64
 _MF_THREADS = 128
 
 
 @functools.lru_cache(maxsize=None)
 def _mf_kernels(real: str, nq: int, centroid: bool, kc: int):
+    """Compiled forward and adjoint product kernels for one real type, rule and column count."""
     import cupy as cp
     names = {"float": ("sqrtf", "sincosf", "atan2f"), "double": ("sqrt", "sincos", "atan2")}[real]
     src = (_MF_SRC.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
            .replace("ATAN2", names[2]))
-    defs = f"#define NQ {nq}\n#define KC {kc}\n#define INNER {_MF_INNER}\n#define CENTROID {int(centroid)}\n"
+    defs = (f"#define NQ {nq}\n#define KC {kc}\n#define INNER {_MF_INNER}\n"
+            f"#define CENTROID {int(centroid)}\n")
     mod = cp.RawModule(code=defs + src)
     return mod.get_function("dl_matvec"), mod.get_function("dl_rmatvec")
 
 
 @functools.lru_cache(maxsize=None)
 def _sm_count() -> int:
+    """Number of multiprocessors of the GPU."""
     import cupy as cp
     return int(cp.cuda.Device().attributes["MultiProcessorCount"])
 
 
-def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0, diag: float = 0.0,
-                           adjoint: bool = False):
-    """Matrix-free product with the double-layer rows of the targets x (T, 3), without storing them:
-    adjoint=False: A X, X (N, m) -> (T, m); adjoint=True: A^H X, X (T, m) -> (N, m); A[t, j] = M[t, j] except
-    A[t, t] = diag for t < n_self (targets that are the element centroids, in element order). X must have the
-    complex dtype of el.real_dtype (complex64 for float32, complex128 for float64)."""
+def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0,
+                           diag: float = 0.0, adjoint: bool = False):
+    """Product with the double-layer rows of the targets, without storing them.
+
+    The matrix is A[t, j] = M[t, j], except A[t, t] = `diag` for t < `n_self`.
+
+    Parameters
+    ----------
+    k : float
+        Wavenumber [rad/m].
+    x : array, shape (T, 3)
+        Targets.
+    el : kernels.Elements
+        Elements of the surface (N of them).
+    X : cupy.ndarray of complex
+        Columns to multiply, of shape (N, m), or (T, m) with `adjoint`. Their type is complex64
+        for float32 elements and complex128 for float64 elements.
+    integration : {"analytic", "centroid"}
+        Integration of the kernel, as in ``kernels.double_layer``.
+    n_self : int
+        Number of leading targets that are the element centroids, in element order.
+    diag : float
+        Diagonal entry of those targets.
+    adjoint : bool
+        Multiply by A^H.
+
+    Returns
+    -------
+    Y : cupy.ndarray of complex
+        A X of shape (T, m), or A^H X of shape (N, m) with `adjoint`.
+    """
     import cupy as cp
     rdt = np.dtype(el.real_dtype)
     cdt = np.dtype(np.complex64 if rdt == np.float32 else np.complex128)
@@ -344,7 +387,8 @@ def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0
         return out
     qw = cp.asarray(el.qw, dtype=rdt)
     nq = 1 if integration == "centroid" else len(el.qw)
-    # split the loop so that about 4 x 2048 threads run per multiprocessor, at least 32 terms per split
+    # split the loop so that about 4 x 2048 threads run per multiprocessor, with at least 32 terms
+    # per split
     want = 8192 * _sm_count()
     splits = int(max(1, min(-(-want // rows_out), -(-rows_in // 32), 65535)))
     per = -(-rows_in // splits)
@@ -353,13 +397,14 @@ def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0
     for c0 in range(0, m, MF_COLUMNS):
         c1 = min(m, c0 + MF_COLUMNS)
         kc = c1 - c0
-        kcap = 1 << (kc - 1).bit_length()                      # compiled for 1, 2, 4, 8 or 16 columns
+        kcap = 1 << (kc - 1).bit_length()  # compiled for 1, 2, 4, 8 or 16 columns
         fn = _mf_kernels(real, nq, integration == "centroid", kcap)[int(adjoint)]
         Xc = cp.ascontiguousarray(X[:, c0:c1])
         part = cp.empty((splits, rows_out, kc), dtype=cdt)
         fn(((rows_out + _MF_THREADS - 1) // _MF_THREADS, splits), (_MF_THREADS,),
-           (x, np.int64(T), np.int64(n_self), rdt.type(diag), el.v0, el.v1, el.v2, el.n2, el.normals,
-            el.centroids, el.areas, el.qp, qw, rdt.type(k), np.int64(N), Xc, np.int32(kc), np.int64(per), part))
+           (x, np.int64(T), np.int64(n_self), rdt.type(diag), el.v0, el.v1, el.v2, el.n2,
+            el.normals, el.centroids, el.areas, el.qp, qw, rdt.type(k), np.int64(N), Xc,
+            np.int32(kc), np.int64(per), part))
         out[:, c0:c1] = part.sum(axis=0) if splits > 1 else part[0]
         del part, Xc
     return out

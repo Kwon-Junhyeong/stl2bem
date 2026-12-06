@@ -359,8 +359,8 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
                 break
         else:
             raise ValueError(f"receiver at {np.round(q, 6)}: no evaluation direction outside the "
-                             f"body was found (solid-angle fraction {S:.3f}, expected between 0 and "
-                             f"1); move it off the edge")
+                             f"body was found (solid-angle fraction {S:.3f}, expected between 0 "
+                             f"and 1); move it off the edge")
         if k:
             pts[r] = q + offset * u
             n_moved += 1
