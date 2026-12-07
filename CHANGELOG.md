@@ -2,12 +2,30 @@
 
 ## Unreleased
 
-- Optional `parts` rule for CHIEF points (`--chief_rule parts`).
-- Matrix-free iterative solver with LSQR and GMRES (`--solver iterative`, `--krylov`).
-- Corrected surface values for microphones on edges and vertices.
-- CHIEF point count now grows with the highest frequency.
-- Lower GPU memory in the per-receiver solve; refitted `estimate_cost`.
-- Sphere series solutions no longer overflow at small ka.
+### Added
+
+- Matrix-free iterative solver for meshes whose matrix does not fit in memory: LSQR, or GMRES for thin-walled
+  bodies (`--solver iterative`, `--krylov`; `solve_table(..., solver="iterative")`). Its tables store the method,
+  iterations, residual and convergence of every frequency in the `solver_*` datasets.
+- CHIEF rule that gives every thick part of the body its own points (`--chief_rule parts`).
+- `estimate_cost` and the dry run cover the iterative solver.
+
+### Changed
+
+- Microphones on edges and vertices use the solid-angle fractions of the touching elements, and on concave edges
+  and vertices they are evaluated on the open side of the surface. Tables change for these microphones;
+  microphones inside an element keep their values. `surface_receivers` raises a `ValueError` for a microphone where
+  no evaluation direction exists.
+- The CHIEF point count grows with the highest frequency. Tables change for bodies large against the wavelength.
+- The solve per microphone frees the factorization before the directions, which lowers the peak GPU memory, and
+  the inside test of points uses less memory.
+- `estimate_cost` is refitted (docs/validation.md).
+- The package is described as computing the transfer functions of microphones on rigid bodies.
+- The example results are recomputed with this version, the bempp-cl comparison included.
+
+### Fixed
+
+- The sphere series solutions no longer overflow at small ka.
 
 ## 0.2.2
 
