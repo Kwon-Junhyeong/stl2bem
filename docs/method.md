@@ -15,7 +15,7 @@ microphone layout before the device is built. Head-related transfer functions ar
 |---|---|
 | Input as CAD exports it: an STL in mm, cm or m, often several overlapping parts | `--units` is required; `stl2bem-prep` merges the parts into one closed surface |
 | Output that localization code uses without conversion | p[R, D, F] relative to the incident wave at the origin, on the FFT bins of `--fs` and `--nfft`, in the phase convention of an STFT |
-| Microphones where the CAD puts them, also on an edge or a vertex | projected onto the surface and evaluated with a corrected formula (second order on smooth surfaces) |
+| Microphones where the CAD puts them, also on an edge or a vertex | projected onto the surface and evaluated with a corrected formula (second order on a rigid sphere) |
 | Valid across the band, including the interior resonances of the body | CHIEF points inside the body |
 | A full direction grid (65,160 grid directions at 1 degree, 64,442 distinct) at every frequency | one factorization per frequency and, with fewer microphones than directions, one solve per microphone; each direction is a product |
 

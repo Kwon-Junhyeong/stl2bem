@@ -41,8 +41,9 @@ amplitude, and on six CAD objects it agrees with the independent BEM library bem
 
 - **Microphone transfer functions from CAD.** An STL and microphone coordinates in, the total pressure p[microphone,
   direction, frequency] out, in the phase convention of an STFT.
-- **CBIE with CHIEF points** against the interior resonances of a closed body; Burton-Miller as an option.
-- **Exact singular integration and microphones on the surface**, second-order accurate on smooth surfaces, with the
+- **CBIE with CHIEF points** against the interior resonances of a closed body; Burton-Miller as an experimental
+  option.
+- **Exact singular integration and microphones on the surface**, second-order convergent on a rigid sphere, with the
   solid angle of the surface at edges and vertices taken into account.
 - **One adjoint solve per microphone** (when there are fewer microphones than directions): the receiver operator of
   the CHIEF least-squares system, the minimum-norm adjoint solution, from one factorization per frequency on a GPU
@@ -175,8 +176,11 @@ needs 8 bytes × N² more on the GPU. Time grows as N³; 24,300 elements take 5.
 65,160 directions takes 0.17 s for 4,800 elements and 0.84 s for 10,800, and a desktop CPU takes 5.7 s for 4,800;
 version 0.1.1 took 2.6 s, 15 s and 106 s on the same machine
 ([examples/benchmark](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples/benchmark)).
-`--solver iterative` solves the same system without storing the matrix: memory then grows as N instead of N², but
-every iteration still costs O(N²) operations, and a fast multipole method is not implemented. The dry run prints the
+`--solver iterative` solves to a tolerance without storing the matrix (LSQR on the same least-squares system, or
+GMRES on the surface equation alone for thin-walled bodies), and memory then grows as N instead of N²: a rigid sphere
+of 202,800 elements, whose matrix alone would take 330 GB, took 42 s per frequency (8 microphones, 6,840 directions)
+with a GPU memory pool peak of 0.74 GB and a mean error of 5.0 × 10⁻⁵ against the series solution at ka = π. Every
+iteration still costs O(N²) operations, and a fast multipole method is not implemented. The dry run prints the
 estimate for the chosen backend before a run.
 
 Convergence, resonances and timings in detail: [docs/validation.md](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md).

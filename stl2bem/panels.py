@@ -5,7 +5,7 @@ The solver has three receiver modes:
 surface
     Each microphone is projected onto the closest point of the surface, and the pressure there is
     the boundary-integral representation corrected by the solid-angle fractions of the elements
-    under the point (`surface_receivers`). It is second-order accurate on smooth surfaces. Default.
+    under the point (`surface_receivers`). It converged at second order on a rigid sphere. Default.
 field
     The pressure is evaluated at the given points, which must lie outside the body: microphones
     held away from the surface, or any field point.
