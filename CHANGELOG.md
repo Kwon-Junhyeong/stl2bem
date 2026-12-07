@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-07
+
 ### Added
 
 - Matrix-free iterative solver for meshes whose matrix does not fit in memory: LSQR, or GMRES for thin-walled
