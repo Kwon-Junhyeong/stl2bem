@@ -5,14 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "stl2bem"
 version = "0.3.0"
-description = "Boundary element solver for sound scattering by rigid objects given as closed STL meshes, on the CPU or GPU"
+description = "BEM transfer functions of microphones on rigid bodies from STL meshes"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Junhyeong Kwon" }]
-keywords = ["acoustics", "boundary element method", "BEM", "microphone array", "steering vector",
-            "array manifold", "scattering", "direction of arrival", "CHIEF", "GPU"]
+keywords = ["acoustics", "boundary element method", "BEM", "microphone array", "array transfer function",
+            "head-related transfer function", "steering vector", "array manifold", "direction of arrival", "CHIEF",
+            "adjoint", "GPU"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",

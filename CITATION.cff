@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use stl2bem, please cite it using these metadata."
-title: "stl2bem: sound scattering by rigid objects from STL files"
+title: "stl2bem: transfer functions of microphones on rigid bodies from STL meshes"
 type: software
 authors:
   - family-names: "Kwon"
@@ -13,6 +13,8 @@ repository-code: "https://github.com/Kwon-Junhyeong/stl2bem"
 keywords:
   - acoustics
   - boundary element method
-  - scattering
   - microphone array
+  - array transfer function
+  - head-related transfer function
   - array manifold
+  - CHIEF

@@ -197,7 +197,7 @@ edges) is listed in the
 
 ## Citation
 
-Kwon, J. stl2bem: sound scattering by rigid objects from STL files. Zenodo.
+Kwon, J. stl2bem: transfer functions of microphones on rigid bodies from STL meshes. Zenodo.
 [doi:10.5281/zenodo.24376763](https://doi.org/10.5281/zenodo.24376763). The metadata are in
 [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/CITATION.cff).
 
