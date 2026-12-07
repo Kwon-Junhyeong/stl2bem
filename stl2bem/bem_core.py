@@ -824,7 +824,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     sha.update(repr((float(c), bool(use_chief),
                      int(dyn_quad) if integration == "analytic" else None, integration,
                      formulation, precision, mode, incidence, bool(adjoint))).encode())
-    if iterative:  # the direct solver keeps the fingerprint of earlier versions
+    if iterative:  # the direct solver keeps the fingerprint of version 0.2.2
         sha.update(repr(("iterative", float(tol), int(maxiter), krylov)).encode())
     setup_sha = sha.hexdigest()
 
