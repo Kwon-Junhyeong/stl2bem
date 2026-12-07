@@ -5,8 +5,8 @@
     stl2bem --stl body.stl --units mm --mics mics.csv --out out/ --source_distance 0.5
 
 The last line computes point sources at 0.5 m (near field). The table is written to
-``<out>/p_total_<name>_az<A>el<E>[_r<R>m]_<formulation>_<N>receivers.h5``; the README describes its
-format.
+``<out>/p_total_<name>_az<A>el<E>[_r<R>m]_<formulation>_<N>receivers.h5``; docs/usage.md describes
+its format.
 """
 from __future__ import annotations
 
