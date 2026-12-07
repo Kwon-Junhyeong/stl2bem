@@ -21,7 +21,7 @@
   the inside test of points uses less memory.
 - `estimate_cost` is refitted (docs/validation.md).
 - The package is described as computing the transfer functions of microphones on rigid bodies.
-- The example results are recomputed with this version, the bempp-cl comparison included.
+- The example results are recomputed with version 0.3.0, the bempp-cl comparison included.
 
 ### Fixed
 
