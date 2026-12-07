@@ -1,5 +1,37 @@
 # Method
 
+## Users and design
+
+A microphone array on a robot or another device finds the direction of a sound by comparing what its microphones
+record with the response each direction would produce (the steering vectors, or array manifold). Microphones on a
+body do not hear the free field: the body shadows the sound and diffracts it around its surface, so responses
+computed from the microphone positions alone do not match the recordings. Measuring the responses takes a recording
+for every direction and starts again whenever the body or a microphone position changes.
+
+stl2bem is for developers of such arrays who have the CAD model of the body: it computes the responses for any
+microphone layout before the device is built. Head-related transfer functions are the same table for the two ears.
+
+| requirement | how stl2bem meets it |
+|---|---|
+| Input as CAD exports it: an STL in mm, cm or m, often several overlapping parts | `--units` is required; `stl2bem-prep` merges the parts into one closed surface |
+| Output that localization code uses without conversion | p[R, D, F] relative to the incident wave at the origin, on the FFT bins of `--fs` and `--nfft`, in the phase convention of an STFT |
+| Microphones where the CAD puts them, also on an edge or a vertex | projected onto the surface and evaluated with a corrected formula (second order on smooth surfaces) |
+| Valid across the band, including the interior resonances of the body | CHIEF points inside the body |
+| A full direction grid (65,160 grid directions at 1 degree, 64,442 distinct) at every frequency | one factorization per frequency and, with fewer microphones than directions, one solve per microphone; each direction is a product |
+
+The command `stl2bem` (`run.py`) reads and checks the mesh (`stl_io.py`), projects the microphones onto the surface
+(`panels.py`) and places the CHIEF points (`chief.py`). `bem_core.py` assembles and solves every frequency with the
+integrals of `kernels.py`, on CuPy or NumPy through `backend.py`; `iterative.py` solves without forming the matrix,
+with the products of `cuda_kernels.py` on the GPU. Around the solver, `prep.py` (`stl2bem-prep`) merges overlapping
+CAD parts, `sofa.py` exports tables to SOFA, `analysis.py` evaluates tables for direction finding, `viz.py` computes
+the pressure on points around the body, and `analytic.py` and `shapes.py` provide the rigid-sphere solutions and the
+closed test shapes of the validation.
+
+| | |
+|---|---|
+| Existing libraries | NumPy and SciPy (CPU linear algebra, incomplete LU), CuPy with cuSOLVER (GPU QR), h5py (HDF5), sofar (SOFA), scikit-image (marching cubes in `stl2bem-prep`) |
+| This package | mesh checks, surface receivers, CHIEF point search, kernel integration, assembly and solve, matrix-free LSQR and GMRES, command line, CAD merge, direction-finding analysis of the tables, pressure on points around the body |
+
 ## Problem
 
 A rigid (sound-hard) body S in free space is exposed to a plane wave from direction **d** (unit vector towards
