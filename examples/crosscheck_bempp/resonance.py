@@ -1,6 +1,8 @@
-"""Cross-check of the resonances with bempp-cl: pressure at the probe point at a few frequencies around the peak,
-then the resonance a + b / (f - z) fitted to them (Re z = resonance frequency, Im z = half width).
-Reads data/ours_<name>.npz (ours.py) for the probe, direction and sweep window; writes data/res_<name>.npz.
+"""Cross-check of the resonances with bempp-cl: pressure at the probe point at a few frequencies
+around the peak, then the resonance a + b / (f - z) fitted to them (Re z = resonance frequency,
+Im z = half width).
+Reads data/ours_<name>.npz (ours.py) for the probe, direction and sweep window; writes
+data/res_<name>.npz.
 
     python examples/crosscheck_bempp/resonance.py          # in an environment with bempp-cl
 """
@@ -23,7 +25,8 @@ N_POINTS = 6
 
 
 def fit_resonance(f, p):
-    """Least-squares fit of p(f) = a + b / (f - z); linear in (z, a, c) through p f = p z + a f + c."""
+    """Least-squares fit of p(f) = a + b / (f - z); linear in (z, a, c) through p f = p z + a f + c.
+    """
     A = np.stack([p, f.astype(complex), np.ones_like(p)], axis=1)
     z, a, c = np.linalg.lstsq(A, p * f, rcond=None)[0]
     b = c + a * z
@@ -35,13 +38,14 @@ def main():
     summary = json.load(open(path)) if os.path.exists(path) else {}
     for name in ["bottle", "pipe"]:
         o = np.load(os.path.join(HERE, "data", f"ours_{name}.npz"))
-        mesh = build_mesh(os.path.join(ROOT, "examples", "gallery", "models", f"{name}.stl"), units="mm",
-                          recenter="none", verbose=False)
+        mesh = build_mesh(os.path.join(ROOT, "examples", "gallery", "models", f"{name}.stl"),
+                          units="mm", recenter="none", verbose=False)
         s = Solver(make_grid(mesh.verts, mesh.tris))
         f_ours, p_ours = o["sweep_f"], o["sweep_p"].astype(complex)
         k = int(np.argmax(np.abs(p_ours)))
         z_o, _, b_o = fit_resonance(f_ours[max(0, k - 6):k + 7], p_ours[max(0, k - 6):k + 7])
-        span = 6 * abs(z_o.imag) + 1.5 * (f_ours[1] - f_ours[0])         # a few half widths around our peak
+        # a few half widths around our peak
+        span = 6 * abs(z_o.imag) + 1.5 * (f_ours[1] - f_ours[0])
         freqs = np.linspace(z_o.real - span, z_o.real + span, N_POINTS)
         p = []
         for fr in freqs:

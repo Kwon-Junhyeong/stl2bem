@@ -1,9 +1,9 @@
 """Double-layer matrix on the GPU in one CUDA kernel, one thread per (target, element) pair.
 
-Same quantities as kernels._fill_rows (exact static part by the solid angle, dynamic part G - G0 with the triangle
-rule, or the one-point centroid rule), computed in registers instead of (tile x N x 3) temporaries. The result is
-written straight into the output with its own strides, so the rows of a column-major system matrix are filled in
-place.
+The kernel computes the quantities of ``kernels._fill_rows`` (the exact static part by the solid
+angle and the dynamic part G - G0 with the triangle rule, or the one-point centroid rule) in
+registers, without temporaries of size (tile x N x 3). The result is written straight into the
+output with its own strides, so the rows of a column-major system matrix are filled in place.
 """
 from __future__ import annotations
 
@@ -91,6 +91,7 @@ extern "C" __global__ void double_layer(
 
 @functools.lru_cache(maxsize=None)
 def _kernel(real: str):
+    """Compiled kernel of the double-layer matrix for the real type "float" or "double"."""
     import cupy as cp
     names = {"float": ("sqrtf", "sincosf", "atan2f"), "double": ("sqrt", "sincos", "atan2")}[real]
     src = (_SRC.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
@@ -99,13 +100,21 @@ def _kernel(real: str):
 
 
 def supported(el, out) -> bool:
-    """The kernel handles the pairs float32 / complex64 and float64 / complex128."""
-    return (np.dtype(el.real_dtype), out.dtype) in ((np.dtype(np.float32), np.dtype(np.complex64)),
-                                                     (np.dtype(np.float64), np.dtype(np.complex128)))
+    """Whether the kernel handles the types of `el` and `out`.
+
+    It handles the pairs float32 / complex64 and float64 / complex128.
+    """
+    return (np.dtype(el.real_dtype), out.dtype) in (
+        (np.dtype(np.float32), np.dtype(np.complex64)),
+        (np.dtype(np.float64), np.dtype(np.complex128)))
 
 
 def double_layer_gpu(k: float, x, el, out, integration: str, exclude_self: bool):
-    """Fill out (T, N), any strides, with M[t, j] for targets x (T, 3) and the elements el (kernels.Elements)."""
+    """Fill `out` with the double-layer matrix on the GPU.
+
+    `out` (T, N), of any strides, receives M[t, j] for the targets `x` (T, 3) and the elements
+    `el` (``kernels.Elements``). The arguments are those of ``kernels.double_layer``.
+    """
     import cupy as cp
     rdt = np.dtype(el.real_dtype)
     T, N = out.shape
@@ -118,7 +127,284 @@ def double_layer_gpu(k: float, x, el, out, integration: str, exclude_self: bool)
     blocks = (T * N + threads - 1) // threads
     _kernel("float" if rdt == np.float32 else "double")(
         (blocks,), (threads,),
-        (x, el.v0, el.v1, el.v2, el.n2, el.normals, el.centroids, el.areas, el.qp, qw, np.int32(len(el.qw)),
-         rdt.type(k), np.int64(T), np.int64(N), out, np.int64(st), np.int64(sj),
+        (x, el.v0, el.v1, el.v2, el.n2, el.normals, el.centroids, el.areas, el.qp, qw,
+         np.int32(len(el.qw)), rdt.type(k), np.int64(T), np.int64(N), out, np.int64(st),
+         np.int64(sj),
          np.int32(integration == "centroid"), np.int32(bool(exclude_self))))
+    return out
+
+
+# Matrix-free products (iterative solver). The entries of the kernel above are evaluated again on
+# the fly and accumulated into the product, so the matrix is never stored:
+#   forward  Y[t, c] = sum_j A[t, j] X[j, c]          one thread per target t, looping over the
+#                                                     elements j;
+#   adjoint  Z[j, c] = sum_t conj(A[t, j]) Y[t, c]    one thread per element j, looping over the
+#                                                     targets t,
+# with A[t, j] = M[t, j], except A[t, t] = diag for the first n_self targets (the element centroids
+# of the CBIE rows: the self term of a flat element is zero, plus the 1/2 of the jump). Each thread
+# sums its loop in chunks of INNER terms for up to KC columns at once. With this two-level summation
+# the rounding error of single precision grows with the chunk length and the number of chunks, not
+# with N. The loop range is split over gridDim.y blocks, whose partial sums (S, rows, KC) are added
+# afterwards. Memory: O((rows + N) * columns), never O(N^2).
+_MF_SRC = r"""
+#include <cupy/complex.cuh>
+typedef REAL rt;
+typedef complex<rt> cplx;
+
+struct Elem {
+    rt v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z;   // vertices
+    rt mx, my, mz;                                    // 2 * area * normal
+    rt nx, ny, nz;                                    // unit normal
+    rt cx, cy, cz;                                    // centroid
+    rt area;
+    rt q[3 * NQ];                                     // quadrature points
+};
+
+__device__ __forceinline__ void load_elem(Elem& e, const rt* __restrict__ v0, const rt* __restrict__ v1,
+    const rt* __restrict__ v2, const rt* __restrict__ n2, const rt* __restrict__ nrm, const rt* __restrict__ cen,
+    const rt* __restrict__ area, const rt* __restrict__ qp, const long long j, const long long N)
+{
+    e.v0x = v0[3 * j]; e.v0y = v0[3 * j + 1]; e.v0z = v0[3 * j + 2];
+    e.v1x = v1[3 * j]; e.v1y = v1[3 * j + 1]; e.v1z = v1[3 * j + 2];
+    e.v2x = v2[3 * j]; e.v2y = v2[3 * j + 1]; e.v2z = v2[3 * j + 2];
+    e.mx = n2[3 * j]; e.my = n2[3 * j + 1]; e.mz = n2[3 * j + 2];
+    e.nx = nrm[3 * j]; e.ny = nrm[3 * j + 1]; e.nz = nrm[3 * j + 2];
+    e.cx = cen[3 * j]; e.cy = cen[3 * j + 1]; e.cz = cen[3 * j + 2];
+    e.area = area[j];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const rt* y = qp + 3 * ((long long)q * N + j);
+        e.q[3 * q] = y[0]; e.q[3 * q + 1] = y[1]; e.q[3 * q + 2] = y[2];
+    }
+}
+
+// M[t, j] for the point (xx, xy, xz) and element e: the formula of the assembly kernel double_layer
+__device__ __forceinline__ cplx entry(const rt xx, const rt xy, const rt xz, const Elem& e,
+                                      const rt* __restrict__ qw, const rt k)
+{
+    const rt four_pi = (rt)12.566370614359172, two_pi = (rt)6.283185307179586;
+#if CENTROID
+    const rt Rx = xx - e.cx, Ry = xy - e.cy, Rz = xz - e.cz;
+    const rt r = SQRT(Rx * Rx + Ry * Ry + Rz * Rz);
+    if (r > 0) {
+        rt s, c;
+        SINCOS(k * r, &s, &c);
+        const cplx G = cplx(c, -s) / (four_pi * r);
+        const rt Rn = Rx * e.nx + Ry * e.ny + Rz * e.nz;
+        return G * cplx(-1 / r, -k) * (Rn / r * e.area);
+    }
+    return cplx(0, 0);
+#else
+    const rt ax = e.v0x - xx, ay = e.v0y - xy, az = e.v0z - xz;
+    const rt bx = e.v1x - xx, by = e.v1y - xy, bz = e.v1z - xz;
+    const rt cx = e.v2x - xx, cy = e.v2y - xy, cz = e.v2z - xz;
+    const rt la = SQRT(ax * ax + ay * ay + az * az);
+    const rt lb = SQRT(bx * bx + by * by + bz * bz);
+    const rt lc = SQRT(cx * cx + cy * cy + cz * cz);
+    const rt trip = ax * e.mx + ay * e.my + az * e.mz;
+    const rt den = la * lb * lc + (ax * bx + ay * by + az * bz) * lc + (ax * cx + ay * cy + az * cz) * lb
+                     + (bx * cx + by * cy + bz * cz) * la;
+    const rt stat = ATAN2(trip, den) / two_pi;
+    const rt c2 = (rt)0.5, c3 = (rt)(1.0 / 3.0), c4 = (rt)0.125, c5 = (rt)(1.0 / 30.0),
+               c6 = (rt)(1.0 / 144.0);
+    cplx dyn(0, 0);
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const rt Rx = xx - e.q[3 * q], Ry = xy - e.q[3 * q + 1], Rz = xz - e.q[3 * q + 2];
+        const rt r = SQRT(Rx * Rx + Ry * Ry + Rz * Rz);
+        const rt Rn = Rx * e.nx + Ry * e.ny + Rz * e.nz;
+        const rt kr = k * r;
+        const cplx z(0, -kr);
+        cplx num;
+        if (kr < (rt)0.1) {
+            num = z * z * (c2 + z * (c3 + z * (c4 + z * (c5 + z * c6))));
+        } else {
+            rt s, c;
+            SINCOS(kr, &s, &c);
+            num = (z - (rt)1) * cplx(c, -s) + (rt)1;
+        }
+        const rt rs = r > 0 ? r : (rt)1;
+        dyn += qw[q] * num / (four_pi * rs * rs) * (Rn / rs);
+    }
+    return stat + dyn * e.area;
+#endif
+}
+
+extern "C" __global__ void dl_matvec(
+    const rt* __restrict__ x, const long long T, const long long n_self, const rt diag,
+    const rt* __restrict__ v0, const rt* __restrict__ v1, const rt* __restrict__ v2,
+    const rt* __restrict__ n2, const rt* __restrict__ nrm, const rt* __restrict__ cen,
+    const rt* __restrict__ area, const rt* __restrict__ qp, const rt* __restrict__ qw, const rt k,
+    const long long N, const cplx* __restrict__ X, const int kc, const long long per,
+    cplx* __restrict__ part)
+{
+    const long long t = (long long)blockDim.x * blockIdx.x + threadIdx.x;
+    if (t >= T) return;
+    const long long j0 = per * blockIdx.y, j1 = min(N, j0 + per);
+    const rt xx = x[3 * t], xy = x[3 * t + 1], xz = x[3 * t + 2];
+    cplx acc[KC];
+#pragma unroll
+    for (int c = 0; c < KC; ++c) acc[c] = cplx(0, 0);
+    Elem e;
+    for (long long jb = j0; jb < j1; jb += INNER) {
+        const long long je = min(j1, jb + INNER);
+        cplx sub[KC];
+#pragma unroll
+        for (int c = 0; c < KC; ++c) sub[c] = cplx(0, 0);
+        for (long long j = jb; j < je; ++j) {
+            cplx a;
+            if (t < n_self && t == j) {
+                a = cplx(diag, 0);
+            } else {
+                load_elem(e, v0, v1, v2, n2, nrm, cen, area, qp, j, N);
+                a = entry(xx, xy, xz, e, qw, k);
+            }
+            const cplx* xj = X + j * kc;
+#pragma unroll
+            for (int c = 0; c < KC; ++c)
+                if (c < kc) sub[c] += a * xj[c];
+        }
+#pragma unroll
+        for (int c = 0; c < KC; ++c) acc[c] += sub[c];
+    }
+    cplx* o = part + ((long long)blockIdx.y * T + t) * kc;
+#pragma unroll
+    for (int c = 0; c < KC; ++c)
+        if (c < kc) o[c] = acc[c];
+}
+
+extern "C" __global__ void dl_rmatvec(
+    const rt* __restrict__ x, const long long T, const long long n_self, const rt diag,
+    const rt* __restrict__ v0, const rt* __restrict__ v1, const rt* __restrict__ v2,
+    const rt* __restrict__ n2, const rt* __restrict__ nrm, const rt* __restrict__ cen,
+    const rt* __restrict__ area, const rt* __restrict__ qp, const rt* __restrict__ qw, const rt k,
+    const long long N, const cplx* __restrict__ Y, const int kc, const long long per,
+    cplx* __restrict__ part)
+{
+    const long long j = (long long)blockDim.x * blockIdx.x + threadIdx.x;
+    if (j >= N) return;
+    const long long t0 = per * blockIdx.y, t1 = min(T, t0 + per);
+    Elem e;
+    load_elem(e, v0, v1, v2, n2, nrm, cen, area, qp, j, N);
+    cplx acc[KC];
+#pragma unroll
+    for (int c = 0; c < KC; ++c) acc[c] = cplx(0, 0);
+    for (long long tb = t0; tb < t1; tb += INNER) {
+        const long long te = min(t1, tb + INNER);
+        cplx sub[KC];
+#pragma unroll
+        for (int c = 0; c < KC; ++c) sub[c] = cplx(0, 0);
+        for (long long t = tb; t < te; ++t) {
+            cplx a = (t < n_self && t == j) ? cplx(diag, 0) : entry(x[3 * t], x[3 * t + 1], x[3 * t + 2], e, qw, k);
+            a = conj(a);
+            const cplx* yt = Y + t * kc;
+#pragma unroll
+            for (int c = 0; c < KC; ++c)
+                if (c < kc) sub[c] += a * yt[c];
+        }
+#pragma unroll
+        for (int c = 0; c < KC; ++c) acc[c] += sub[c];
+    }
+    cplx* o = part + ((long long)blockIdx.y * N + j) * kc;
+#pragma unroll
+    for (int c = 0; c < KC; ++c)
+        if (c < kc) o[c] = acc[c];
+}
+"""
+
+# columns per pass of the product kernels (registers: two accumulators per column)
+MF_COLUMNS = 16
+# terms per chunk of the two-level summation
+_MF_INNER = 64
+_MF_THREADS = 128
+
+
+@functools.lru_cache(maxsize=None)
+def _mf_kernels(real: str, nq: int, centroid: bool, kc: int):
+    """Compiled forward and adjoint product kernels for one real type, rule and column count."""
+    import cupy as cp
+    names = {"float": ("sqrtf", "sincosf", "atan2f"), "double": ("sqrt", "sincos", "atan2")}[real]
+    src = (_MF_SRC.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
+           .replace("ATAN2", names[2]))
+    defs = (f"#define NQ {nq}\n#define KC {kc}\n#define INNER {_MF_INNER}\n"
+            f"#define CENTROID {int(centroid)}\n")
+    mod = cp.RawModule(code=defs + src)
+    return mod.get_function("dl_matvec"), mod.get_function("dl_rmatvec")
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_count() -> int:
+    """Number of multiprocessors of the GPU."""
+    import cupy as cp
+    return int(cp.cuda.Device().attributes["MultiProcessorCount"])
+
+
+def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0,
+                           diag: float = 0.0, adjoint: bool = False):
+    """Product with the double-layer rows of the targets, without storing them.
+
+    The matrix is A[t, j] = M[t, j], except A[t, t] = `diag` for t < `n_self`.
+
+    Parameters
+    ----------
+    k : float
+        Wavenumber [rad/m].
+    x : array, shape (T, 3)
+        Targets.
+    el : kernels.Elements
+        Elements of the surface (N of them).
+    X : cupy.ndarray of complex
+        Columns to multiply, of shape (N, m), or (T, m) with `adjoint`. Their type is complex64
+        for float32 elements and complex128 for float64 elements.
+    integration : {"analytic", "centroid"}
+        Integration of the kernel, as in ``kernels.double_layer``.
+    n_self : int
+        Number of leading targets that are the element centroids, in element order.
+    diag : float
+        Diagonal entry of those targets.
+    adjoint : bool
+        Multiply by A^H.
+
+    Returns
+    -------
+    Y : cupy.ndarray of complex
+        A X of shape (T, m), or A^H X of shape (N, m) with `adjoint`.
+    """
+    import cupy as cp
+    rdt = np.dtype(el.real_dtype)
+    cdt = np.dtype(np.complex64 if rdt == np.float32 else np.complex128)
+    x = cp.ascontiguousarray(x, dtype=rdt)
+    T, N = int(x.shape[0]), int(el.n)
+    rows_in, rows_out = (T, N) if adjoint else (N, T)
+    if X.shape[0] != rows_in or X.dtype != cdt:
+        raise ValueError(f"X must be ({rows_in}, m) {cdt}, not {tuple(X.shape)} {X.dtype}")
+    m = X.shape[1]
+    out = cp.empty((rows_out, m), dtype=cdt)
+    if m == 0 or rows_out == 0:
+        return out
+    if rows_in == 0:
+        out[...] = 0
+        return out
+    qw = cp.asarray(el.qw, dtype=rdt)
+    nq = 1 if integration == "centroid" else len(el.qw)
+    # split the loop so that about 4 x 2048 threads run per multiprocessor, with at least 32 terms
+    # per split
+    want = 8192 * _sm_count()
+    splits = int(max(1, min(-(-want // rows_out), -(-rows_in // 32), 65535)))
+    per = -(-rows_in // splits)
+    splits = -(-rows_in // per)
+    real = "float" if rdt == np.float32 else "double"
+    for c0 in range(0, m, MF_COLUMNS):
+        c1 = min(m, c0 + MF_COLUMNS)
+        kc = c1 - c0
+        kcap = 1 << (kc - 1).bit_length()  # compiled for 1, 2, 4, 8 or 16 columns
+        fn = _mf_kernels(real, nq, integration == "centroid", kcap)[int(adjoint)]
+        Xc = cp.ascontiguousarray(X[:, c0:c1])
+        part = cp.empty((splits, rows_out, kc), dtype=cdt)
+        fn(((rows_out + _MF_THREADS - 1) // _MF_THREADS, splits), (_MF_THREADS,),
+           (x, np.int64(T), np.int64(n_self), rdt.type(diag), el.v0, el.v1, el.v2, el.n2,
+            el.normals, el.centroids, el.areas, el.qp, qw, rdt.type(k), np.int64(N), Xc,
+            np.int32(kc), np.int64(per), part))
+        out[:, c0:c1] = part.sum(axis=0) if splits > 1 else part[0]
+        del part, Xc
     return out

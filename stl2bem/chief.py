@@ -1,9 +1,11 @@
-"""CHIEF interior points for an arbitrary closed surface (ray casting + farthest-point sampling).
+"""CHIEF interior points for an arbitrary closed surface.
 
-The CBIE of the exterior Neumann problem is not unique at the interior Dirichlet eigenfrequencies of the body
-(irregular frequencies). CHIEF (Schenck 1968) adds the interior condition at points inside the body; the augmented
-system is solved in the least-squares sense. Points are drawn at random in the bounding box, kept if inside
-(majority vote of three rays), preferred far from the surface, and spread by farthest-point sampling.
+The CBIE of the exterior Neumann problem has no unique solution at the interior Dirichlet
+eigenfrequencies of the body (irregular frequencies). CHIEF (Schenck 1968) adds the interior
+condition at points inside the body, and the augmented system is solved by least squares. The points
+are drawn at random in the bounding box, kept if they lie inside the body (ray casting) and far
+enough from the surface, and spread by farthest-point sampling. The rule for their number is
+described in docs/method.md, "Boundary integral equations".
 """
 from __future__ import annotations
 
@@ -17,7 +19,7 @@ except Exception:
     cp = None
 
 
-# three ray directions away from axes and diagonals (majority vote guards against hits on edges)
+# three ray directions away from axes and diagonals; the majority vote guards against hits on edges
 _DIRS = np.array([[0.5121, 0.7043, 0.4919],
                   [-0.3131, 0.8090, 0.4988],
                   [0.7071, -0.1961, 0.6797]])
@@ -32,7 +34,7 @@ def _hit_count(origins, d, v0, e1, e2, xp):
     inv = xp.where(ok, 1.0 / xp.where(ok, det, 1.0), 0.0)
 
     cnt = xp.zeros(len(origins), dtype=xp.int32)
-    step = max(1, int(1e7 // max(len(v0), 1)))
+    step = max(1, int(2e6 // max(len(v0), 1)))  # origins per chunk: about 150 MB of temporaries
     for i in range(0, len(origins), step):
         tv = origins[i:i + step, None, :] - v0[None, :, :]
         u = xp.einsum("ptk,tk->pt", tv, pv) * inv
@@ -45,7 +47,26 @@ def _hit_count(origins, d, v0, e1, e2, xp):
 
 
 def points_inside(pts, verts, tris, use_gpu: bool = True):
-    """(P,) bool: inside the closed triangle surface (majority of three rays with an odd hit count)."""
+    """Test which points lie inside a closed triangle surface.
+
+    A point is inside when at least two of three rays from it cross the surface an odd number of
+    times.
+
+    Parameters
+    ----------
+    pts : array_like, shape (P, 3)
+        Points to test.
+    verts : ndarray, shape (V, 3)
+        Vertices of the surface, in the units of ``pts``.
+    tris : ndarray of int, shape (N, 3)
+        Vertex indices of the triangles.
+    use_gpu : bool
+        Cast the rays on the GPU when one is available.
+
+    Returns
+    -------
+    inside : ndarray of bool, shape (P,)
+    """
     xp = cp if (use_gpu and gpu_available()[0]) else np
     v = xp.asarray(verts[tris])
     v0, e1, e2 = v[:, 0], v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]
@@ -58,6 +79,7 @@ def points_inside(pts, verts, tris, use_gpu: bool = True):
 
 
 def _nearest_surface_dist(pts, centroids):
+    """Distance from each point to the nearest element centroid."""
     try:
         from scipy.spatial import cKDTree
         return cKDTree(centroids).query(pts)[0]
@@ -80,41 +102,213 @@ def _fps(pts, n, rng):
     return pts[idx]
 
 
+# CHIEF points per unit of (k_max x depth of the body)^2, see chief_points(k_max=...)
+PER_KR2 = 0.25
+
+
 def chief_points(mesh, n: int = 20, seed: int = 0, oversample: int = 60,
                  clear_frac: float = 0.35, min_clearance: float | None = None, use_gpu: bool = True,
-                 verbose: bool = True):
-    """(m, 3) CHIEF points inside the body (m <= n): farthest-point sampling among candidates far from the surface.
+                 verbose: bool = True, k_max: float | None = None, rule: str = "depth"):
+    """Place CHIEF points inside a closed body.
 
-    A CHIEF row is the boundary-integral representation evaluated inside the material. Constant elements make
-    that representation inaccurate within about one element of the surface, and inaccurate CHIEF rows pull the
-    least-squares solution away from the correct one (seen at the Helmholtz resonance of a thin-walled bottle).
-    Points closer than `min_clearance` (default 0.75 x the mean element edge) to the nearest element centroid are
-    therefore rejected; this distance stands in for the distance to the surface. Thin-walled
-    bodies may have no admissible point; they also do not need any, because the irregular frequencies of a wall
-    of thickness t start near c / (2 t), far above the band a mesh resolves. An empty array then means CBIE only.
-    n <= 0 returns an empty array."""
+    Candidates are drawn at random inside the body, those closer than `min_clearance` to an element
+    centroid are rejected, and the points are spread by farthest-point sampling among the deepest
+    candidates. A body whose walls are too thin for any admissible candidate gets no points and is
+    solved with the CBIE alone.
+
+    Parameters
+    ----------
+    mesh : Mesh
+        Closed surface, coordinates in metres.
+    n : int
+        Smallest number of points. ``n <= 0`` returns no points.
+    seed : int
+        Seed of the random candidates.
+    oversample : int
+        Candidates drawn per point.
+    clear_frac : float
+        The pool of candidates is those at least ``clear_frac`` times the depth of the body from
+        the surface, or half a wavelength ``pi / k_max`` when that is less.
+    min_clearance : float, optional
+        Smallest distance of a point from the nearest element centroid [m]. Default: 0.75 times
+        the mean element edge.
+    use_gpu : bool
+        Cast the rays of the inside test on the GPU when one is available.
+    verbose : bool
+        Print the number of points and their clearance.
+    k_max : float, optional
+        Largest wavenumber that will be solved, ``2 pi f_max / c`` [rad/m]. With it the number of
+        points is ``max(n, ceil(PER_KR2 (k_max R)^2))``, where ``R`` is the depth of the body (the
+        largest clearance among the candidates; the radius for a sphere).
+    rule : {"depth", "parts"}
+        ``"depth"`` counts the points from the depth of the deepest part of the body. ``"parts"``
+        splits the body into its thick parts and counts each part by its own depth and volume, for
+        bodies with several thick parts such as a head on a torso.
+
+    Returns
+    -------
+    points : ndarray, shape (m, 3)
+        Interior points [m]. Empty when no candidate is admissible. With ``rule="parts"`` there
+        can be fewer than ``n`` points when a part has too few admissible candidates.
+
+    Notes
+    -----
+    The reasons for the clearance, the count and the parts rule are given in docs/method.md,
+    "Boundary integral equations", and the tests of both rules in docs/validation.md, "CHIEF
+    points".
+    """
     if n <= 0:
         return np.zeros((0, 3))
+    if rule not in ("depth", "parts"):
+        raise ValueError(f"unknown CHIEF rule {rule!r} (depth or parts)")
     rng = np.random.default_rng(seed)
     lo, hi = mesh.verts.min(0), mesh.verts.max(0)
-    cand = rng.uniform(lo, hi, size=(max(n * oversample, 200), 3))
-    ins = points_inside(cand, mesh.verts, mesh.tris, use_gpu=use_gpu)
-    cand = cand[ins]
     if min_clearance is None:
         min_clearance = 0.75 * mesh.info.get("edge_mean_m", 0.0)
-    clear = _nearest_surface_dist(cand, mesh.centroids) if len(cand) else np.zeros(0)
+
+    def candidates(count):
+        c = rng.uniform(lo, hi, size=(count, 3))
+        c = c[points_inside(c, mesh.verts, mesh.tris, use_gpu=use_gpu)]
+        return c, (_nearest_surface_dist(c, mesh.centroids) if len(c) else np.zeros(0))
+
+    if rule == "parts":
+        return _chief_points_parts(mesh, n, rng, candidates, float(np.prod(hi - lo)), oversample,
+                                   clear_frac, min_clearance, verbose, k_max)
+    n_draw = max(n * oversample, 200)
+    cand, clear = candidates(n_draw)
+    if k_max is not None and len(clear):
+        n_k = int(np.ceil(PER_KR2 * (float(k_max) * clear.max()) ** 2))
+        if n_k > n:  # more points: more candidates in proportion
+            if n_k * oversample > n_draw:
+                extra, extra_clear = candidates(n_k * oversample - n_draw)
+                cand, clear = np.vstack([cand, extra]), np.concatenate([clear, extra_clear])
+                n_draw = n_k * oversample
+            n = n_k
     ok = clear >= min_clearance
     if ok.sum() == 0:
         if verbose:
-            print(f"  chief    : no interior point at least {min_clearance * 1000:.1f} mm from the element centroids "
-                  f"(thin-walled body; deepest {clear.max() * 1000 if len(clear) else 0:.1f} mm): CBIE only")
+            print(f"  chief    : no interior point at least {min_clearance * 1000:.1f} mm from the "
+                  f"element centroids (thin-walled body; deepest "
+                  f"{clear.max() * 1000 if len(clear) else 0:.1f} mm): CBIE only")
         return np.zeros((0, 3))
     cand, clear = cand[ok], clear[ok]
-    keep = clear >= clear_frac * clear.max()
+    depth = clear_frac * clear.max()
+    if k_max is not None and k_max > 0:
+        # modes of high order are confined to within about a wavelength of the surface
+        depth = min(depth, np.pi / float(k_max))
+    keep = clear >= depth
     pool = cand[keep] if keep.sum() >= n else cand[np.argsort(-clear)[:max(n, 10)]]
     pts = _fps(pool, min(n, len(pool)), rng)
     if verbose:
         cl = _nearest_surface_dist(pts, mesh.centroids)
-        print(f"  chief    : {len(pts)} points ({len(cand)}/{len(ins)} candidates deep enough), "
+        print(f"  chief    : {len(pts)} points ({len(cand)}/{n_draw} candidates deep enough), "
               f"closest element centroid {cl.min() * 1000:.1f} mm away")
+    return pts
+
+
+def local_depth(cand, clear, chunk: int = 256):
+    """Depth and thick part of every candidate point, for ``chief_points(rule="parts")``.
+
+    Each candidate is assigned to the deepest candidate ball (centre ``cand[j]``, radius
+    ``clear[j]``) that contains it; its own ball counts. Following these assignments ends at a ball
+    contained in no deeper one, the root of the candidate's part.
+
+    Parameters
+    ----------
+    cand : ndarray, shape (P, 3)
+        Candidate points inside the body.
+    clear : ndarray, shape (P,)
+        Their distances to the surface.
+    chunk : int
+        Candidates processed at once.
+
+    Returns
+    -------
+    R : ndarray, shape (P,)
+        Radius of the deepest ball that contains each candidate (``R >= clear``).
+    root : ndarray of int, shape (P,)
+        Index of the candidate at the centre of each candidate's part.
+    """
+    P = len(cand)
+    R = np.empty(P)
+    parent = np.empty(P, dtype=np.int64)
+    for i in range(0, P, chunk):
+        d = np.linalg.norm(cand[i:i + chunk, None, :] - cand[None, :, :], axis=2)
+        cov = np.where(d <= clear[None, :], clear[None, :], -1.0)
+        parent[i:i + chunk] = np.argmax(cov, axis=1)
+        R[i:i + chunk] = cov[np.arange(len(d)), parent[i:i + chunk]]
+    root = parent.copy()
+    while True:
+        nxt = parent[root]
+        if np.array_equal(nxt, root):
+            return R, root
+        root = nxt
+
+
+def _chief_points_parts(mesh, n, rng, candidates, v_box, oversample, clear_frac, min_clearance,
+                        verbose, k_max):
+    """Points of ``chief_points(rule="parts")``.
+
+    The count follows the integral of 1 / R(x) over the body, R(x) being the depth of the part
+    that holds x, and is shared among the parts in proportion to their terms.
+    """
+    def allocate(cand, clear, n_draw):
+        R, root = local_depth(cand, clear)
+        Rr = clear[root]  # depth of each candidate's part
+        w = 1.0 / np.maximum(Rr, 1e-12)
+        if k_max is not None:
+            # parts too thin for an eigenvalue below k_max get no points
+            w = np.where(float(k_max) * Rr >= np.pi / 2, w, 0.0)
+        parts, inv = np.unique(root, return_inverse=True)
+        wsum = np.bincount(inv, weights=w, minlength=len(parts))
+        total = 0.0
+        if k_max is not None:
+            total = PER_KR2 * 3.0 / (4.0 * np.pi) * float(k_max) ** 2 * v_box / n_draw * wsum.sum()
+        N = max(n, int(np.ceil(total)))
+        if wsum.sum() <= 0:
+            return N, parts, inv, np.zeros(len(parts), dtype=np.int64), clear[parts]
+        share = N * wsum / wsum.sum()  # largest-remainder rounding to N points in all
+        m = np.floor(share).astype(np.int64)
+        m[np.argsort(-(share - m))[:N - m.sum()]] += 1
+        return N, parts, inv, m, clear[parts]
+
+    n_draw = max(n * oversample, 200)
+    cand, clear = candidates(n_draw)
+    if len(cand) == 0:
+        if verbose:
+            print("  chief    : no interior candidate found: CBIE only")
+        return np.zeros((0, 3))
+    N, parts, inv, m, Rp = allocate(cand, clear, n_draw)
+    if N * oversample > n_draw:  # more points: more candidates, and one recount
+        extra, extra_clear = candidates(N * oversample - n_draw)
+        cand, clear = np.vstack([cand, extra]), np.concatenate([clear, extra_clear])
+        n_draw = N * oversample
+        N, parts, inv, m, Rp = allocate(cand, clear, n_draw)
+    ok = clear >= min_clearance
+    if ok.sum() == 0:
+        if verbose:
+            print(f"  chief    : no interior point at least {min_clearance * 1000:.1f} mm from the "
+                  f"element centroids (thin-walled body; deepest {clear.max() * 1000:.1f} mm): "
+                  f"CBIE only")
+        return np.zeros((0, 3))
+    out = []
+    for p in np.nonzero(m > 0)[0]:
+        sel = ok & (inv == p)
+        if not sel.any():
+            continue
+        c, cl = cand[sel], clear[sel]
+        depth = clear_frac * Rp[p]
+        if k_max is not None and k_max > 0:
+            depth = min(depth, np.pi / float(k_max))
+        keep = cl >= depth
+        pool = c[keep] if keep.sum() >= m[p] else c[np.argsort(-cl)[:max(int(m[p]), 10)]]
+        out.append(_fps(pool, min(int(m[p]), len(pool)), rng))
+    pts = np.vstack(out) if out else np.zeros((0, 3))
+    if verbose and len(pts):
+        cl = _nearest_surface_dist(pts, mesh.centroids)
+        big = np.argsort(-m)[:4]
+        print(f"  chief    : {len(pts)} points (rule parts: {int((m > 0).sum())} parts, largest "
+              + ", ".join(f"{int(m[p])} at depth {Rp[p] * 1000:.0f} mm" for p in big if m[p] > 0)
+              + f"; {int(ok.sum())}/{n_draw} candidates), closest element centroid "
+                f"{cl.min() * 1000:.1f} mm away")
     return pts

@@ -1,6 +1,7 @@
-"""STL -> BEM elements (centroid / outward normal / area).
+"""Boundary elements from an STL file.
 
-binary or ascii STL -> unit scaling -> vertex welding -> outward orientation -> quality report.
+A binary or ASCII STL is read, scaled to metres, welded at coincident vertices and oriented with
+outward normals, and its quality is reported.
 """
 from __future__ import annotations
 
@@ -14,11 +15,29 @@ import numpy as np
 
 @dataclass
 class Mesh:
-    centroids: np.ndarray   # (N, 3) element centroids [m]
-    normals: np.ndarray     # (N, 3) outward unit normals
-    areas: np.ndarray       # (N,)   element areas [m^2]
-    verts: np.ndarray       # (V, 3) vertices [m]
-    tris: np.ndarray        # (N, 3) vertex indices
+    """Triangle surface of a body, with one boundary element per triangle.
+
+    Attributes
+    ----------
+    centroids : ndarray, shape (N, 3)
+        Element centroids [m].
+    normals : ndarray, shape (N, 3)
+        Outward unit normals.
+    areas : ndarray, shape (N,)
+        Element areas [m^2].
+    verts : ndarray, shape (V, 3)
+        Vertices [m].
+    tris : ndarray of int, shape (N, 3)
+        Vertex indices of the triangles.
+    info : dict
+        Report of `mesh_from_arrays`: counts, edge lengths, volume, bounding box, open edges.
+    """
+
+    centroids: np.ndarray
+    normals: np.ndarray
+    areas: np.ndarray
+    verts: np.ndarray
+    tris: np.ndarray
     info: dict = field(default_factory=dict)
 
 
@@ -44,17 +63,45 @@ def _parse_ascii(raw: bytes):
 
 
 def read_stl(path: str | Path):
-    """Returns (triangle vertices (T, 3, 3), stored facet normals (T, 3)) in the file's units."""
+    """Read a binary or ASCII STL file.
+
+    Parameters
+    ----------
+    path : str or Path
+        STL file.
+
+    Returns
+    -------
+    tri_verts : ndarray, shape (T, 3, 3)
+        Vertices of the triangles, in the units of the file.
+    normals : ndarray, shape (T, 3)
+        Facet normals stored in the file (zeros when an ASCII file has none).
+    """
     raw = Path(path).read_bytes()
     if len(raw) >= 84:
         n = int(np.frombuffer(raw[80:84], dtype="<u4")[0])
-        if n > 0 and len(raw) == 84 + 50 * n:      # exact binary size
+        if n > 0 and len(raw) == 84 + 50 * n:  # exact size of a binary file
             return _parse_binary(raw, n)
     return _parse_ascii(raw)
 
 
 def write_stl(path: str | Path, tri_verts: np.ndarray, header: str = "stl2bem"):
-    """Binary STL from triangle vertices (T, 3, 3); facet normals from the vertex order (right-hand rule)."""
+    """Write a binary STL file.
+
+    Parameters
+    ----------
+    path : str or Path
+        File to write.
+    tri_verts : array_like, shape (T, 3, 3)
+        Vertices of the triangles. The facet normals follow from the vertex order (right-hand
+        rule).
+    header : str
+        Text of the 80-byte header.
+
+    Returns
+    -------
+    path : Path
+    """
     tri = np.asarray(tri_verts, dtype=np.float64)
     n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-30
@@ -70,7 +117,23 @@ def write_stl(path: str | Path, tri_verts: np.ndarray, header: str = "stl2bem"):
 # Units
 
 def resolve_scale(tri_verts: np.ndarray, units: str = "auto") -> tuple[float, str]:
-    """Factor to meters. 'auto' guesses from the largest bounding-box side (>= 100 -> mm, >= 5 -> cm, else m)."""
+    """Factor that converts the coordinates of an STL file to metres.
+
+    Parameters
+    ----------
+    tri_verts : ndarray, shape (T, 3, 3)
+        Vertices of the triangles, in the units of the file.
+    units : {"auto", "m", "cm", "mm"}
+        Units of the file. ``"auto"`` guesses from the longest side of the bounding box: mm from
+        100, cm from 5, m below.
+
+    Returns
+    -------
+    scale : float
+        Factor to metres.
+    name : str
+        The units, with ``"(auto)"`` appended when they were guessed.
+    """
     table = {"m": 1.0, "cm": 0.01, "mm": 0.001}
     if units != "auto":
         return table[units], units
@@ -97,15 +160,37 @@ def _geom(verts, tris):
 
 
 def _edge_report(tris):
-    """(number of edges not shared by exactly two triangles, consistent winding)."""
+    """Number of edges not shared by two triangles, and whether the winding is consistent."""
     de = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
     _, cnt = np.unique(np.sort(de, axis=1), axis=0, return_counts=True)
     _, dcnt = np.unique(de, axis=0, return_counts=True)
     return int((cnt != 2).sum()), bool((dcnt == 1).all())
 
 
-def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none", source: str = "arrays") -> Mesh:
-    """Mesh from vertices (V, 3) in meters and triangles (N, 3): welding is not repeated, orientation is checked."""
+def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
+                     source: str = "arrays") -> Mesh:
+    """Build a mesh from vertex and triangle arrays.
+
+    Degenerate triangles are removed and the triangles are oriented with outward normals. The
+    vertices are taken as already welded.
+
+    Parameters
+    ----------
+    verts : array_like, shape (V, 3)
+        Vertices [m].
+    tris : array_like of int, shape (N, 3)
+        Vertex indices of the triangles.
+    file_normals : array_like, shape (N, 3), optional
+        Facet normals, used to fix triangles whose winding disagrees with their neighbours.
+    recenter : {"none", "bbox", "centroid"}
+        Move the origin to the centre of the bounding box or to the centroid of the surface.
+    source : str
+        Name recorded in ``info["stl_path"]``.
+
+    Returns
+    -------
+    mesh : Mesh
+    """
     verts = np.asarray(verts, np.float64)
     tris = np.asarray(tris, np.int64).copy()
     diag = float(np.linalg.norm(verts.max(0) - verts.min(0)))
@@ -118,12 +203,12 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none", sou
 
     cen, cr, nrm = _geom(verts, tris)
     if not consistent and fn is not None and np.linalg.norm(fn, axis=1).max() > 0:
-        flip = np.einsum("ij,ij->i", cr, fn) < 0                     # per-facet fix from the stored normals
+        flip = np.einsum("ij,ij->i", cr, fn) < 0  # per-facet fix from the stored normals
         tris[flip] = tris[flip][:, ::-1]
         cen, cr, nrm = _geom(verts, tris)
     v = verts[tris]
     vol = float(np.einsum("ij,ij->i", v[:, 0], np.cross(v[:, 1], v[:, 2])).sum() / 6.0)
-    if vol < 0:                                                        # whole surface inside out
+    if vol < 0:  # whole surface inside out
         tris = tris[:, ::-1]
         cen, cr, nrm = _geom(verts, tris)
         vol = -vol
@@ -132,7 +217,7 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none", sou
     normals = cr / nrm[:, None]
     areas = 0.5 * nrm
     edge = np.linalg.norm(v[:, [1, 2, 0]] - v[:, [0, 1, 2]], axis=2)
-    size = edge.max(axis=1)                                            # element size: its longest edge
+    size = edge.max(axis=1)  # element size: its longest edge
     info = {
         "stl_path": source, "units": "m", "scale_to_m": 1.0,
         "n_elements": len(tris), "n_verts": len(verts),
@@ -140,7 +225,7 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none", sou
         "n_degenerate_removed": n_degen,
         "volume_m3": vol, "area_m2": float(areas.sum()),
         "edge_mean_m": float(edge.mean()), "edge_max_m": float(edge.max()),
-        "edge_p95_m": float(np.percentile(size, 95)),                 # 95 % of the elements have no longer edge
+        "edge_p95_m": float(np.percentile(size, 95)),  # 95 % of the elements have no longer edge
         "bbox_min": verts.min(0), "bbox_max": verts.max(0),
         "origin_shift": np.zeros(3),
     }
@@ -156,16 +241,47 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none", sou
 def build_mesh(path: str | Path, units: str, scale: float | None = None,
                recenter: str = "bbox", c: float = 343.0, f_max: float = 8000.0,
                verbose: bool = True, allow_open: bool = False) -> Mesh:
-    """Mesh (BEM input) from an STL file: meters, welded vertices, outward normals, quality report.
+    """Build a mesh from an STL file.
 
-    units: "m", "cm" or "mm" (STL files do not store units); "auto" guesses from the size and warns.
-    A surface with open or non-manifold edges raises ValueError unless allow_open=True: the boundary integral
-    equations, the inside test and the normal orientation all assume a closed surface."""
+    The coordinates are scaled to metres, coincident vertices are welded, the triangles are
+    oriented with outward normals, and a quality report is printed.
+
+    Parameters
+    ----------
+    path : str or Path
+        STL file.
+    units : {"m", "cm", "mm", "auto"}
+        Units of the file; STL files do not store them. ``"auto"`` guesses from the size and
+        warns.
+    scale : float, optional
+        Factor to metres, used in place of `units`.
+    recenter : {"bbox", "centroid", "none"}
+        Move the origin to the centre of the bounding box or to the centroid of the surface.
+    c : float
+        Speed of sound [m/s], for the report.
+    f_max : float
+        Highest frequency of interest [Hz], for the report.
+    verbose : bool
+        Print the report.
+    allow_open : bool
+        Accept a surface with open or non-manifold edges.
+
+    Returns
+    -------
+    mesh : Mesh
+
+    Raises
+    ------
+    ValueError
+        If the surface has open or non-manifold edges and `allow_open` is false. The boundary
+        integral equations, the inside test and the orientation of the normals all assume a
+        closed surface.
+    """
     tv, fn = read_stl(path)
     s, uname = resolve_scale(tv, units)
     if units == "auto" and scale is None:
-        print(f"  [WARN] units guessed from the size: {uname}. Pass units= explicitly; a small part in mm can be "
-              f"taken for cm.")
+        print(f"  [WARN] units guessed from the size: {uname}. Pass units= explicitly; a small "
+              f"part in mm can be taken for cm.")
     if scale is not None:
         s, uname = scale, f"custom({scale})"
     tv = tv * s
@@ -176,39 +292,60 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
     if verbose:
         print_report(m, c=c, f_max=f_max)
     if m.info["open_edges"] and not allow_open:
-        raise ValueError(f"{path}: {m.info['open_edges']} open or non-manifold edges, the surface is not closed. "
-                         f"Repair it (e.g. stl2bem-prep) or allow it explicitly (--allow_open_mesh).")
+        raise ValueError(f"{path}: {m.info['open_edges']} open or non-manifold edges, the surface "
+                         f"is not closed. Repair it (e.g. stl2bem-prep) or allow it explicitly "
+                         f"(--allow_open_mesh).")
     return m
 
 
 # Report
 
 def element_sizes(mesh: Mesh) -> np.ndarray:
-    """Longest edge of every element (m)."""
+    """Longest edge of every element [m]."""
     v = mesh.verts[mesh.tris]
     return np.linalg.norm(v[:, [1, 2, 0]] - v[:, [0, 1, 2]], axis=2).max(axis=1)
 
 
-def valid_up_to_hz(mesh: Mesh, c: float = 343.0, per_wavelength: float = 6.0, stat: str = "max") -> float:
-    """Highest frequency at which the elements are no larger than wavelength / per_wavelength.
+def valid_up_to_hz(mesh: Mesh, c: float = 343.0, per_wavelength: float = 6.0,
+                   stat: str = "max") -> float:
+    """Highest frequency at which the elements are no larger than a fraction of the wavelength.
 
-    stat: "max" (every element, by its longest edge; the default since 0.1.1), "p95" (95 % of the elements) or
-    "mean" (the mean edge length, the check of 0.1.0, which a few large elements do not move)."""
+    Parameters
+    ----------
+    mesh : Mesh
+        Surface mesh.
+    c : float
+        Speed of sound [m/s].
+    per_wavelength : float
+        Elements per wavelength.
+    stat : {"max", "p95", "mean"}
+        Element size compared with the wavelength: the longest edge of the mesh, the longest edge
+        of 95 % of the elements, or the mean edge length.
+
+    Returns
+    -------
+    f : float
+        Frequency [Hz].
+    """
     key = {"max": "edge_max_m", "p95": "edge_p95_m", "mean": "edge_mean_m"}[stat]
     return c / (per_wavelength * mesh.info[key])
 
 
 def print_report(m: Mesh, c: float = 343.0, f_max: float = 8000.0):
+    """Print the size, quality and valid frequency range of a mesh."""
     i = m.info
     print(f"  STL      : {i['stl_path']}")
     print(f"  units    : {i['units']} (x{i['scale_to_m']:g} -> m)")
-    degen = f"  ({i['n_degenerate_removed']} degenerate removed)" if i["n_degenerate_removed"] else ""
+    degen = (f"  ({i['n_degenerate_removed']} degenerate removed)" if i["n_degenerate_removed"]
+             else "")
     print(f"  elements : {i['n_elements']} triangles / {i['n_verts']} vertices{degen}")
     print(f"  bbox     : {np.round(i['bbox_min'], 4)} ~ {np.round(i['bbox_max'], 4)} m")
     if np.any(i["origin_shift"]):
-        print(f"  recenter : shifted by {np.round(i['origin_shift'], 4)} m (phase reference = new origin)")
+        print(f"  recenter : shifted by {np.round(i['origin_shift'], 4)} m "
+              f"(phase reference = new origin)")
     print(f"  volume   : {i['volume_m3'] * 1e3:.3f} L, surface {i['area_m2'] * 1e4:.1f} cm^2")
-    print(f"  edge     : mean {i['edge_mean_m'] * 1000:.2f} mm, max {i['edge_max_m'] * 1000:.2f} mm; "
+    print(f"  edge     : mean {i['edge_mean_m'] * 1000:.2f} mm, "
+          f"max {i['edge_max_m'] * 1000:.2f} mm; "
           f"95 % of the elements <= {i['edge_p95_m'] * 1000:.2f} mm (longest edge)")
     lam = c / f_max
     n_over = int((element_sizes(m) > lam / 6).sum())
@@ -218,9 +355,9 @@ def print_report(m: Mesh, c: float = 343.0, f_max: float = 8000.0):
     else:
         print(f"  [WARN] lambda/6 at {f_max / 1000:.1f} kHz = {lam / 6 * 1000:.2f} mm: {n_over} of "
               f"{i['n_elements']} elements ({100 * n_over / i['n_elements']:.1f} %) are larger")
-        print(f"         -> mesh valid up to ~{valid_up_to_hz(m, c) / 1000:.1f} kHz for every element, "
-              f"~{valid_up_to_hz(m, c, stat='p95') / 1000:.1f} kHz for 95 % of them; remesh with a smaller "
-              f"maximum edge length or lower the band")
+        print(f"         -> mesh valid up to ~{valid_up_to_hz(m, c) / 1000:.1f} kHz for every "
+              f"element, ~{valid_up_to_hz(m, c, stat='p95') / 1000:.1f} kHz for 95 % of them; "
+              f"remesh with a smaller maximum edge length or lower the band")
     if i["open_edges"]:
         print(f"  [WARN] {i['open_edges']} open or non-manifold edges: the surface is not closed "
               f"(the BEM and the CHIEF points assume a closed surface; see stl2bem-prep)")

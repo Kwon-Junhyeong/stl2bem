@@ -1,16 +1,21 @@
-"""Receivers (microphones): reading positions, placing them on the surface, legacy snapping to elements.
+"""Receivers (microphones): reading their positions and placing them on the surface.
 
-Receiver modes used by the solver
-  surface : each microphone is projected onto the closest point of the surface; the pressure there is the corrected
-            boundary-integral representation 2 (p_inc - M p)(x) - p_j (j: the element under the point), which is
-            second-order accurate at any surface point (bem_core.solve_table). Default.
-  field   : the pressure is evaluated exactly at the given points, which must lie outside the body
-            (microphones held away from the surface, or any field point).
-  snap    : the original behavior: the pressure of the element whose centroid is closest (constant element value).
+The solver has three receiver modes:
+
+surface
+    Each microphone is projected onto the closest point of the surface, and the pressure there is
+    the boundary-integral representation corrected by the solid-angle fractions of the elements
+    under the point (`surface_receivers`). It converged at second order on a rigid sphere. Default.
+field
+    The pressure is evaluated at the given points, which must lie outside the body: microphones
+    held away from the surface, or any field point.
+snap
+    The pressure of the element whose centroid is closest, a constant element value.
 """
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -18,9 +23,27 @@ import numpy as np
 
 def load_mic_positions(path: str | Path, scale: float = 1.0,
                        shift: np.ndarray | None = None) -> np.ndarray:
-    """(N, 3) microphone positions. csv/txt: one 'x, y, z' row per microphone ('#' comments and a header row are
-    skipped); json: [[x, y, z], ...] or {"mics": [[x, y, z], ...]}. Scaled to meters by `scale`, then `shift` is
-    subtracted (the origin shift applied to the mesh)."""
+    """Read microphone positions from a text or JSON file.
+
+    A csv or txt file has one ``x, y, z`` row per microphone; lines that start with ``#`` and a
+    header row are skipped. A json file holds ``[[x, y, z], ...]`` or
+    ``{"mics": [[x, y, z], ...]}``.
+
+    Parameters
+    ----------
+    path : str or Path
+        File of the positions.
+    scale : float
+        Factor that converts the coordinates of the file to metres.
+    shift : ndarray, shape (3,), optional
+        Shift of the origin applied to the mesh (``mesh.info["origin_shift"]``), subtracted after
+        scaling.
+
+    Returns
+    -------
+    positions : ndarray, shape (N, 3)
+        Positions in the frame of the mesh [m].
+    """
     path = Path(path)
     if path.suffix.lower() == ".json":
         obj = json.loads(path.read_text())
@@ -33,7 +56,7 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
                 continue
             try:
                 vals = [float(x) for x in line.split()]
-            except ValueError:                       # header row
+            except ValueError:  # header row
                 continue
             if len(vals) >= 3:
                 rows.append(vals[:3])
@@ -45,7 +68,21 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
 
 
 def auto_panel_targets(mesh, n: int = 24) -> np.ndarray:
-    """n points spread over the surface: farthest-point sampling of the element centroids (deterministic)."""
+    """Spread receiver positions over the surface.
+
+    The positions are element centroids chosen by farthest-point sampling, which is deterministic.
+
+    Parameters
+    ----------
+    mesh : Mesh
+        Surface of the body.
+    n : int
+        Number of positions.
+
+    Returns
+    -------
+    positions : ndarray, shape (n, 3)
+    """
     c = mesh.centroids
     start = int(np.argmax(np.linalg.norm(c - c.mean(0), axis=1)))
     idx = [start]
@@ -59,7 +96,29 @@ def auto_panel_targets(mesh, n: int = 24) -> np.ndarray:
 
 def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
                     verbose: bool = True) -> np.ndarray:
-    """Legacy 'snap' mode: index of the element whose centroid is closest to each target (no element twice)."""
+    """Element whose centroid is closest to each position, for the receiver mode "snap".
+
+    Parameters
+    ----------
+    targets : ndarray, shape (R, 3)
+        Receiver positions [m].
+    mesh : Mesh
+        Surface of the body.
+    max_dist : float
+        Largest accepted distance to the centroid [m].
+    verbose : bool
+        Print the distances.
+
+    Returns
+    -------
+    elements : ndarray of int, shape (R,)
+        Element indices. No element is used twice.
+
+    Raises
+    ------
+    ValueError
+        If a position is farther than `max_dist` from the closest free centroid.
+    """
     targets = np.atleast_2d(targets)
     d = np.linalg.norm(targets[:, None, :] - mesh.centroids[None, :, :], axis=2)
     used, out = set(), np.zeros(len(targets), dtype=np.int64)
@@ -77,13 +136,18 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
             break
     if verbose:
         snap = np.linalg.norm(targets - mesh.centroids[out], axis=1)
-        print(f"  receivers: {len(out)} snapped to element centroids, mean distance {snap.mean() * 1000:.2f} mm, "
-              f"maximum {snap.max() * 1000:.2f} mm")
+        print(f"  receivers: {len(out)} snapped to element centroids, "
+              f"mean distance {snap.mean() * 1000:.2f} mm, maximum {snap.max() * 1000:.2f} mm")
     return out
 
 
-def closest_points_on_triangles(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
-    """Closest point to p (3,) on each triangle (a, b, c each (T, 3)); Ericson, Real-Time Collision Detection 5.1.5."""
+def closest_points_on_triangles(p: np.ndarray, a: np.ndarray, b: np.ndarray,
+                                c: np.ndarray) -> np.ndarray:
+    """Closest point to p on each of T triangles.
+
+    `p` has the shape (3,) and the vertices `a`, `b` and `c` the shape (T, 3). Returns an array of
+    shape (T, 3). The method is that of Ericson, Real-Time Collision Detection, section 5.1.5.
+    """
     ab, ac, ap = b - a, c - a, p - a
     d1, d2 = (ab * ap).sum(1), (ac * ap).sum(1)
     bp = p - b
@@ -102,24 +166,27 @@ def closest_points_on_triangles(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: 
         done[m] = True
 
     with np.errstate(divide="ignore", invalid="ignore"):
-        put((d1 <= 0) & (d2 <= 0), a)                                                      # vertex a
-        put((d3 >= 0) & (d4 <= d3), b)                                                     # vertex b
+        put((d1 <= 0) & (d2 <= 0), a)  # vertex a
+        put((d3 >= 0) & (d4 <= d3), b)  # vertex b
         v = d1 / (d1 - d3)
-        put((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + v[:, None] * ab)                       # edge ab
-        put((d6 >= 0) & (d5 <= d6), c)                                                     # vertex c
+        put((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + v[:, None] * ab)  # edge ab
+        put((d6 >= 0) & (d5 <= d6), c)  # vertex c
         w = d2 / (d2 - d6)
-        put((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + w[:, None] * ac)                       # edge ac
+        put((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + w[:, None] * ac)  # edge ac
         w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
-        put((va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0), b + w[:, None] * (c - b))    # edge bc
+        put((va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0), b + w[:, None] * (c - b))  # edge bc
         den = 1.0 / (va + vb + vc)
         v, w = vb * den, vc * den
-        put(np.ones(len(a), bool), a + v[:, None] * ab + w[:, None] * ac)                  # face interior
+        put(np.ones(len(a), bool), a + v[:, None] * ab + w[:, None] * ac)  # face interior
     return out
 
 
 def solid_angle(x: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
-    """Signed solid angle of triangles (a, b, c each (T, 3)) seen from x (Van Oosterom & Strackee 1983);
-    negative when x is on the side the right-hand normal points to."""
+    """Signed solid angle of T triangles seen from x (Van Oosterom & Strackee 1983).
+
+    The vertices `a`, `b` and `c` have the shape (T, 3). The angle is negative when x is on the
+    side to which the right-hand normal points. Returns an array of shape (T,).
+    """
     ra, rb, rc = a - x, b - x, c - x
     la, lb, lc = (np.linalg.norm(r, axis=1) for r in (ra, rb, rc))
     trip = (ra * np.cross(b - a, c - a)).sum(1)
@@ -127,29 +194,177 @@ def solid_angle(x: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> n
     return 2 * np.arctan2(trip, den)
 
 
+def _point_on_segment_distance(q, p0, p1):
+    """Distance from q to the segment p0 p1."""
+    e = p1 - p0
+    t = min(1.0, max(0.0, float(np.dot(q - p0, e) / np.dot(e, e))))
+    return float(np.linalg.norm(q - (p0 + t * e)))
+
+
+def tangent_solid_angle_fraction(q, u, tri, normal, tol):
+    """Solid-angle fraction of a triangle seen from just above a surface point that it contains.
+
+    The fraction is s = -Omega / (4 pi) of the full solid angle that the triangle subtends from
+    ``q + eps u`` in the limit eps -> 0. In that limit the triangle looks like its tangent cone at
+    q: the whole plane (q inside, s = 1/2), a half-plane (q on an edge, s = phi / (2 pi), phi being
+    the angle between q - x and the half-plane in the cross-section) or a sector (q at a vertex,
+    from the formula of Van Oosterom & Strackee for the spherical triangle (-u, r1, r2) of the
+    unit rays r1 and r2 along its sides).
+
+    Parameters
+    ----------
+    q : ndarray, shape (3,)
+        Surface point in the closure of the triangle.
+    u : ndarray, shape (3,)
+        Unit vector from q towards the evaluation point.
+    tri : array_like, shape (3, 3)
+        Vertices of the triangle.
+    normal : ndarray, shape (3,)
+        Normal of the triangle.
+    tol : float
+        Distance below which q counts as lying on a vertex or an edge.
+
+    Returns
+    -------
+    s : float
+        Positive when u points to the side of the normal, 0 when u lies in the plane of the
+        triangle.
+    """
+    un = float(np.dot(u, normal))
+    if abs(un) < 1e-9:
+        return 0.0
+    side = 1.0 if un > 0 else -1.0
+    d = -np.asarray(u, np.float64)
+    tri = np.asarray(tri, np.float64)
+    dv = np.linalg.norm(tri - q, axis=1)
+    if dv.min() <= tol:  # vertex: a sector
+        i = int(np.argmin(dv))
+        r1, r2 = tri[(i + 1) % 3] - tri[i], tri[(i + 2) % 3] - tri[i]
+        r1, r2 = r1 / np.linalg.norm(r1), r2 / np.linalg.norm(r2)
+        det = abs(float(np.dot(d, np.cross(r1, r2))))
+        den = 1.0 + float(np.dot(d, r1) + np.dot(r1, r2) + np.dot(r2, d))
+        return side * 2.0 * math.atan2(det, den) / (4 * math.pi)
+    for i in range(3):  # edge: a half-plane
+        p0, p1, p2 = tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]
+        if _point_on_segment_distance(q, p0, p1) <= tol:
+            e = (p1 - p0) / np.linalg.norm(p1 - p0)
+            m = (p2 - p0) - np.dot(p2 - p0, e) * e
+            m /= np.linalg.norm(m)
+            phi = math.atan2(abs(float(np.dot(d, normal))), float(np.dot(d, m)))
+            return side * phi / (2 * math.pi)
+    return side * 0.5  # inside: the whole plane
+
+
+def _points_into_triangle(q, u, tri, tol):
+    """Whether the evaluation point ``q + eps u`` lies on a triangle that contains q.
+
+    `u` is a unit vector in the plane of the triangle. The result is true when u points from q
+    into the triangle or along its boundary, that is into its tangent cone at q (the whole plane, a
+    half-plane or a sector, boundary included).
+    """
+    tri = np.asarray(tri, np.float64)
+    dv = np.linalg.norm(tri - q, axis=1)
+    if dv.min() <= tol:  # vertex: the sector between r1 and r2
+        i = int(np.argmin(dv))
+        r1, r2 = tri[(i + 1) % 3] - tri[i], tri[(i + 2) % 3] - tri[i]
+        r1, r2 = r1 / np.linalg.norm(r1), r2 / np.linalg.norm(r2)
+        g = np.array([[1.0, np.dot(r1, r2)], [np.dot(r1, r2), 1.0]])
+        a, b = np.linalg.solve(g, [np.dot(u, r1), np.dot(u, r2)])  # u = a r1 + b r2
+        return bool(a >= -1e-9 and b >= -1e-9)
+    for i in range(3):  # edge: the half-plane
+        p0, p1, p2 = tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]
+        if _point_on_segment_distance(q, p0, p1) <= tol:
+            e = (p1 - p0) / np.linalg.norm(p1 - p0)
+            m = (p2 - p0) - np.dot(p2 - p0, e) * e
+            return bool(np.dot(u, m) >= -1e-9 * np.linalg.norm(m))
+    return True  # inside: the whole plane
+
+
 def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-9,
                       verbose: bool = True):
-    """Microphones on the surface: evaluation points and the elements they touch, for the corrected surface value.
+    """Evaluation points and correction weights of microphones on the surface.
 
-    Returns (evaluation points (R, 3), (index (R, K), weight (R, K)), distance to the surface (R,)).
-    A point inside an element touches that element only (weight 1). A point on an edge or a vertex touches all
-    elements meeting there; the jump of the double layer is shared between them in proportion to the solid angle
-    each subtends from the evaluation point, and the correction subtracts that weighted mean
-    (bem_core.solve_table)."""
-    pts, elem, dist = project_to_surface(points, mesh, max_dist=max_dist, offset=offset, verbose=verbose)
+    Parameters
+    ----------
+    points : ndarray, shape (R, 3)
+        Microphone positions [m]. Each is projected onto the closest point of the surface.
+    mesh : Mesh
+        Surface of the body.
+    max_dist : float
+        Largest accepted distance of a microphone from the surface [m].
+    offset : float
+        Height of the evaluation point above the surface [m].
+    verbose : bool
+        Print the distances and the number of microphones on edges and vertices.
+
+    Returns
+    -------
+    points : ndarray, shape (R, 3)
+        Evaluation points, `offset` outside the surface [m].
+    weights : tuple of ndarray
+        ``(index, weight)``, both of shape (R, K): the elements that touch each surface point and
+        their weights w_j. Rows with fewer than K elements are padded with zero weights.
+    distance : ndarray, shape (R,)
+        Distance of each given position from the surface [m].
+
+    Raises
+    ------
+    ValueError
+        If a microphone is farther than `max_dist` from the surface, or lies where no evaluation
+        direction outside the body is found.
+
+    Notes
+    -----
+    Just outside a surface point q the plain representation rep = (p_inc - M p)(x) differs from
+    the true pressure by sum_j s_j (p_j - p(q)) over the elements j that touch q, s_j being the
+    fraction of the full solid angle that each subtends from x. Solving for the pressure,
+
+        p(q) = (rep - sum_j s_j p_j) / (1 - S),   S = sum_j s_j,
+
+    which the weights w_j = s_j / (1 - S) express as p = (1 + sum_j w_j) rep - sum_j w_j p_j.
+    Inside an element, and on an edge or a vertex between elements of one flat face, S = 1/2. On
+    an edge or a vertex of the body S differs: 1/4 on a convex edge of 90 degrees, 3/4 on a concave
+    one.
+
+    The evaluation point lies `offset` along the normal of the closest element. Where that point
+    would lie on one of the touching elements, as on a concave edge or vertex, it lies along the
+    normalized sum of the distinct normals of the touching elements. The sum S does not depend on
+    that direction; only its split into the s_j does. See docs/method.md, "Discretization".
+    """
+    pts, elem, dist = project_to_surface(points, mesh, max_dist=max_dist, offset=offset,
+                                         verbose=verbose)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     tol = 1e-7 * float(np.linalg.norm(mesh.verts.max(0) - mesh.verts.min(0)))
     rows = []
-    for x, j in zip(pts, elem):
-        q = x - offset * mesh.normals[j]                                            # the point on the surface
+    n_moved = 0
+    for r, (x, j) in enumerate(zip(pts, elem)):
+        u0 = mesh.normals[j] / np.linalg.norm(mesh.normals[j])
+        q = x - offset * mesh.normals[j]  # the point on the surface
         d = np.linalg.norm(closest_points_on_triangles(q, a, b, c) - q, axis=1)
         touch = np.nonzero(d <= tol)[0]
         if j not in touch:
             touch = np.append(touch, j)
-        om = solid_angle(x, a[touch], b[touch], c[touch])
-        w = om / om.sum() if abs(om.sum()) > 1e-9 else (touch == j).astype(float)
-        rows.append((touch, w))
+        nt = mesh.normals[touch] / np.linalg.norm(mesh.normals[touch], axis=1, keepdims=True)
+        bis = np.unique(np.round(nt, 9), axis=0).sum(axis=0)
+        cands = [u0] + ([bis / np.linalg.norm(bis)] if np.linalg.norm(bis) > 1e-9 else [])
+        for k, u in enumerate(cands):
+            on_face = any(abs(float(np.dot(u, nt[i]))) < 1e-9
+                          and _points_into_triangle(q, u, v[t], tol)
+                          for i, t in enumerate(touch))
+            sj = np.array([tangent_solid_angle_fraction(q, u, v[t], mesh.normals[t], tol)
+                           for t in touch])
+            S = float(sj.sum())
+            if not on_face and 0.0 < S < 1.0:
+                break
+        else:
+            raise ValueError(f"receiver at {np.round(q, 6)}: no evaluation direction outside the "
+                             f"body was found (solid-angle fraction {S:.3f}, expected between 0 "
+                             f"and 1); move it off the edge")
+        if k:
+            pts[r] = q + offset * u
+            n_moved += 1
+        rows.append((touch, sj / (1.0 - S)))
     K = max(len(t) for t, _ in rows)
     idx = np.zeros((len(rows), K), np.int64)
     wt = np.zeros((len(rows), K))
@@ -158,19 +373,51 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
         idx[r, len(t):] = t[0]
     if verbose and K > 1:
         n_shared = sum(len(t) > 1 for t, _ in rows)
-        print(f"  receivers: {n_shared} of {len(rows)} lie on an edge or vertex (up to {K} elements shared)")
+        n_body = sum(abs(w.sum() - 1.0) > 1e-9 for _, w in rows)
+        print(f"  receivers: {n_shared} of {len(rows)} lie on an element edge or vertex "
+              f"(up to {K} elements shared), {n_body} on an edge or vertex of the body"
+              + (f", {n_moved} evaluated along the bisector of a concave edge or vertex"
+                 if n_moved else ""))
     return pts, (idx, wt), dist
 
 
 def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-9,
                        verbose: bool = True):
-    """Closest surface point of each microphone, moved `offset` meters outwards along that element's normal.
-    The corrected surface value holds in the limit of zero height and its error grows linearly with the offset
-    (1 um moved single microphones of a 1,280-element sphere by up to 3e-3 at ka = 3.7), so the default is 1 nm;
-    solve_table evaluates the receiver rows from double-precision coordinates for that reason.
+    """Project microphones onto the surface.
 
-    Returns (evaluation points (R, 3), element index (R,), distance of the given point to the surface (R,)).
-    Raises if a point is farther than max_dist from the surface (wrong units or coordinates)."""
+    Each evaluation point is the closest surface point, moved `offset` outwards along the normal
+    of its element. The corrected surface value holds in the limit of zero height and its error
+    grows linearly with the offset, which is why the default is 1 nm and why `solve_table`
+    evaluates the receiver rows from double-precision coordinates.
+
+    Parameters
+    ----------
+    points : ndarray, shape (R, 3)
+        Microphone positions [m].
+    mesh : Mesh
+        Surface of the body.
+    max_dist : float
+        Largest accepted distance of a microphone from the surface [m].
+    offset : float
+        Height of the evaluation point above the surface [m].
+    verbose : bool
+        Print the distances.
+
+    Returns
+    -------
+    points : ndarray, shape (R, 3)
+        Evaluation points [m].
+    elements : ndarray of int, shape (R,)
+        Index of the closest element.
+    distance : ndarray, shape (R,)
+        Distance of each given position from the surface [m].
+
+    Raises
+    ------
+    ValueError
+        If a microphone is farther than `max_dist` from the surface, which points to wrong units
+        or coordinates.
+    """
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     pts, elem, dist = [], [], []
@@ -180,12 +427,14 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
         j = int(np.argmin(d))
         if d[j] > max_dist:
             raise ValueError(f"receiver {np.round(p, 4)} is {d[j] * 1000:.1f} mm from the surface "
-                             f"(limit {max_dist * 1000:.0f} mm). Check the coordinates and units, or use --receivers field")
+                             f"(limit {max_dist * 1000:.0f} mm). Check the coordinates and units, "
+                             f"or use --receivers field")
         pts.append(q[j] + offset * mesh.normals[j])
         elem.append(j)
         dist.append(d[j])
     pts, elem, dist = np.asarray(pts), np.asarray(elem, np.int64), np.asarray(dist)
     if verbose:
-        print(f"  receivers: {len(pts)} projected onto the surface, mean distance {dist.mean() * 1000:.2f} mm, "
-              f"maximum {dist.max() * 1000:.2f} mm (evaluated {offset * 1e9:g} nm outside)")
+        print(f"  receivers: {len(pts)} projected onto the surface, "
+              f"mean distance {dist.mean() * 1000:.2f} mm, maximum {dist.max() * 1000:.2f} mm "
+              f"(evaluated {offset * 1e9:g} nm outside)")
     return pts, elem, dist
