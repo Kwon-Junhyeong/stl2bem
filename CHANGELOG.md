@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `--chief_rule parts` reports when it places no CHIEF points; before, the solve went on without them silently.
+
 ## 0.3.0 - 2026-12-07
 
 ### Added
