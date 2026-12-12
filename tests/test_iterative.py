@@ -124,6 +124,7 @@ def test_iterative_matches_direct(tmp_path, case, krylov):
             assert np.abs(p - ref).max() < agree * np.abs(ref).max(), (precision, adj)
             with h5py.File(fn) as f:
                 assert f.attrs["solver"] == "iterative" and f.attrs["solver_tol"] == tol
+                assert f.attrs["solver_method"] == krylov.upper()
                 assert f["solver_converged"][1:].all() and (f["solver_residual"][1:] <= tol).all()
                 assert ((f["solver_iterations"][1:] > 0).all()
                         and (f["solver_products"][1:] > 0).all())
