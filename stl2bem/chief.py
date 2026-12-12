@@ -311,4 +311,9 @@ def _chief_points_parts(mesh, n, rng, candidates, v_box, oversample, clear_frac,
               + ", ".join(f"{int(m[p])} at depth {Rp[p] * 1000:.0f} mm" for p in big if m[p] > 0)
               + f"; {int(ok.sum())}/{n_draw} candidates), closest element centroid "
                 f"{cl.min() * 1000:.1f} mm away")
+    elif verbose:
+        print("  chief    : " + ("no admissible interior point in the parts that need points"
+                                 if m.any() else "every part is too thin for an interior "
+                                                 "resonance below the highest frequency")
+              + ": CBIE only")
     return pts

@@ -860,7 +860,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 "setup_sha256": setup_sha,
             })
             if iterative:
-                f.attrs.update({"solver": "iterative", "solver_method": "LSQR",
+                f.attrs.update({"solver": "iterative", "solver_method": krylov_used.upper(),
                                 "solver_tol": float(tol), "solver_maxiter": maxiter,
                                 "preconditioner": "near-field ILU", "nearfield_radius_m": nf_radius,
                                 "krylov": krylov, "thin_fraction": thin})

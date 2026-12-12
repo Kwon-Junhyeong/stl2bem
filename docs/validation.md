@@ -2,7 +2,7 @@
 
 The gallery, sphere, bempp-cl and benchmark numbers are produced by the scripts in [examples](../examples); the
 studies of edges and vertices, CHIEF points, point sources and the resource estimate by the scripts archived with the
-accompanying paper (Zenodo, DOI to follow).
+accompanying paper ([doi:10.5281/zenodo.25097516](https://doi.org/10.5281/zenodo.25097516)).
 
 ## Gallery
 

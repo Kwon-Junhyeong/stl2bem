@@ -68,8 +68,9 @@ def build_parser():
                    help="units of the STL coordinates (STL files do not store them)")
     g.add_argument("--scale", type=float, default=None, help="factor to meters; overrides --units")
     g.add_argument("--recenter", default="bbox", choices=["bbox", "centroid", "none"],
-                   help="origin of the phase reference: bounding-box center, volume centroid or "
-                        "the CAD origin")
+                   help="origin of the output and phase reference: bounding-box center (bbox), "
+                        "volume centroid (centroid) or CAD origin (none); --mics stay in the "
+                        "coordinates of the STL")
     g.add_argument("--allow_open_mesh", action="store_true",
                    help="solve even if the surface has open or non-manifold edges (results may be "
                         "wrong)")
@@ -85,8 +86,7 @@ def build_parser():
                    help="receivers spread over the surface when --mics is not given")
     g.add_argument("--receivers", default="surface", choices=["surface", "field", "snap"],
                    help="surface: on the closest surface point (second-order accurate); field: at "
-                        "the given points in the air; snap: value of the nearest element, as in "
-                        "the original code")
+                        "the given points in the air; snap: value of the nearest element")
     g.add_argument("--max_receiver_dist", "--max_panel_dist", dest="max_receiver_dist", type=float,
                    default=0.05,
                    help="largest allowed distance between a given receiver and the surface [m]")

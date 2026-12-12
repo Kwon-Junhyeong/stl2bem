@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 - 2026-12-13
+
+### Fixed
+
+- `--chief_rule parts` reports when it places no CHIEF points; version 0.3.0 went on without them silently.
+- The attribute `solver_method` names GMRES when the iterative solver uses it; `solver_krylov` still gives the method
+  of every frequency.
 
 ## 0.3.0 - 2026-12-07
 

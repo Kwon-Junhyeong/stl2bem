@@ -492,6 +492,16 @@ def test_chief_parts_rule_counts_every_thick_part(tmp_path):
         assert np.allclose(fh["chief_points"][:], p2, atol=1e-6)
 
 
+def test_chief_parts_rule_reports_no_points(capsys):
+    """rule="parts" says why when every part is too thin to get CHIEF points."""
+    from stl2bem.shapes import plate
+    thin = mesh_from_arrays(*plate(0.1, 0.1, 0.004, 0.006))
+    pts = chief_points(thin, n=10, seed=0, min_clearance=0.0, use_gpu=False, k_max=100.0,
+                       rule="parts")
+    assert len(pts) == 0
+    assert "every part is too thin" in capsys.readouterr().out
+
+
 def test_chief_parts_rule_removes_coinciding_eigenvalues(tmp_path):
     """Two equal spheres have every interior eigenvalue twice: at the 5-fold one of j_2
     (ka = 5.7635) the default rule with n = 5 places 5 points (2-3 per sphere) and fails (33 %),
