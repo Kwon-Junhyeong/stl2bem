@@ -250,7 +250,9 @@ serves all of them; converged columns drop out of the products.
 1/3/7-point remainder, zero self term plus ½). On the GPU a CUDA kernel computes A X with a thread per row, another
 Aᴴ Y with a thread per element; each thread loops over the other index and accumulates the entries into up to 16
 columns, summing in chunks of 64 terms (two-level summation) so that the single-precision rounding error does not
-grow with N. On the CPU, row tiles are assembled, multiplied and discarded. A product costs m N entry evaluations
+grow with N. On the CPU, with Numba installed, each thread fills a tile of up to 64 rows (Aᴴ Y: 64 conjugated
+columns) with compiled, vectorized code and multiplies it by BLAS; without Numba, row tiles are assembled with NumPy,
+multiplied and discarded. A product costs m N entry evaluations
 plus m N k multiply-adds and O((m + N) k) memory. Receivers per direction (p = p_inc − M p) are products too.
 
 **Stopping rule.** GMRES stops on the true relative residual ‖b − C x‖ / ‖b‖ ≤ tol. With CHIEF rows the system is

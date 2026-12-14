@@ -5,7 +5,8 @@ and A^H Y with a few columns (the receiver rows of the solve per receiver, or a 
 directions) are computed on the fly from the entries of the direct assembly
 (``kernels.double_layer``): on the GPU by CUDA kernels that evaluate each entry and accumulate it
 into the product (``cuda_kernels.double_layer_apply_gpu``), on the CPU by tiles of rows that are
-assembled, multiplied and discarded. The memory is O((N + N_c) k) for k columns, not O(N^2).
+assembled, multiplied and discarded (compiled by Numba if it is installed, ``cpu_kernels``). The
+memory is O((N + N_c) k) for k columns, not O(N^2).
 
 The least-squares problems are solved by LSQR (Paige & Saunders 1982) with all columns in lockstep,
 so that every product serves the k columns at once; a column leaves the products when it has
@@ -108,6 +109,14 @@ def mean_edge(verts, tris) -> float:
 
 # Products
 
+def product_kernels(el, integration: str = "analytic") -> str:
+    """Implementation of `double_layer_apply` for these elements: "cuda", "numba" or "numpy"."""
+    if el.bk.gpu:
+        return "cuda"
+    from . import cpu_kernels
+    return "numba" if cpu_kernels.supported(el, integration) else "numpy"
+
+
 def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "analytic",
                        n_self: int = 0, diag: float = 0.0, adjoint: bool = False,
                        budget_mb: float = 256.0, fused: bool = True):
@@ -140,7 +149,8 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
     budget_mb : float
         Memory for the tiles of rows on the CPU [MB]; a tile takes about half of it.
     fused : bool
-        Use the CUDA kernels on the GPU. False uses tiles of rows, as on the CPU.
+        Use the compiled kernels: CUDA on the GPU, Numba on the CPU if it is installed (analytic
+        integration). False uses tiles of rows assembled by ``kernels.double_layer``.
 
     Returns
     -------
@@ -155,6 +165,12 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
         if supported(el, X):
             return double_layer_apply_gpu(k, x, el, X, integration, n_self=n_self, diag=diag,
                                           adjoint=adjoint)
+    if fused and not bk.gpu:
+        from . import cpu_kernels
+        if cpu_kernels.supported(el, integration):
+            with _one_blas_thread():
+                return cpu_kernels.double_layer_apply_cpu(k, x, el, X, n_self=n_self, diag=diag,
+                                                          adjoint=adjoint, budget_mb=budget_mb)
     T, N = x.shape[0], el.n
     m = X.shape[1]
     out = xp.zeros((N if adjoint else T, m), dtype=cdtype)

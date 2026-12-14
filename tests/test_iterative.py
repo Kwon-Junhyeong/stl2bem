@@ -7,7 +7,7 @@ import pytest
 
 from stl2bem import (chief_points, estimate_cost, mesh_from_arrays, rigid_sphere, solve_table,
                      spherical_doa_grid)
-from stl2bem import surface_receivers
+from stl2bem import cpu_kernels, surface_receivers
 from stl2bem.analysis import load_table
 from stl2bem.backend import Backend
 from stl2bem.iterative import (IterativeSystem, NearFieldILU, double_layer_apply, gmres, lsqr,
@@ -53,6 +53,29 @@ def test_products_and_near_field_entries_match_the_matrix():
     assert len(rows) > 10 * N and not (rows == cols).any()
     assert np.allclose(pair_entries(k, el, rows, cols, np.complex128), A[rows, cols],
                        rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("dyn_quad", [1, 3, 7])
+def test_compiled_cpu_products_match_the_tiles(dyn_quad):
+    pytest.importorskip("numba")
+    m = _box()
+    N = len(m.tris)
+    pts = chief_points(m, n=6, seed=0, use_gpu=False, verbose=False)
+    tg = np.vstack([m.centroids, pts])
+    k = 2 * np.pi * 3000 / 343
+    rng = np.random.default_rng(1)
+    X = rng.standard_normal((N, 5)) + 1j * rng.standard_normal((N, 5))
+    Y = rng.standard_normal((len(tg), 5)) + 1j * rng.standard_normal((len(tg), 5))
+    for rdt, cdt, tol in ((np.float64, np.complex128, 1e-12), (np.float32, np.complex64, 2e-6)):
+        el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas, dyn_quad=dyn_quad,
+                      real_dtype=rdt)
+        for budget in (0.01, 256.0):                                   # tiles of 1 row, of 64 rows
+            for adj, V in ((False, X), (True, Y)):
+                kw = dict(n_self=N, diag=0.5, adjoint=adj, budget_mb=budget)
+                ref = double_layer_apply(k, tg, el, V, cdt, fused=False, **kw)
+                got = double_layer_apply(k, tg, el, V, cdt, **kw)
+                assert got.dtype == cdt
+                assert np.linalg.norm(got - ref) <= tol * np.linalg.norm(ref)
 
 
 def test_lsqr_least_squares_and_minimum_norm():
@@ -125,6 +148,7 @@ def test_iterative_matches_direct(tmp_path, case, krylov):
             with h5py.File(fn) as f:
                 assert f.attrs["solver"] == "iterative" and f.attrs["solver_tol"] == tol
                 assert f.attrs["solver_method"] == krylov.upper()
+                assert f.attrs["solver_kernels"] == ("numba" if cpu_kernels.available() else "numpy")
                 assert f["solver_converged"][1:].all() and (f["solver_residual"][1:] <= tol).all()
                 assert ((f["solver_iterations"][1:] > 0).all()
                         and (f["solver_products"][1:] > 0).all())
@@ -269,6 +293,42 @@ def test_iterative_settings_are_checked_and_fingerprinted(tmp_path):
     with pytest.raises(ValueError, match="iterative"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 700.0], doa, fn,
                     resume=True, solver="iterative", **kw)
+
+
+def test_resumed_table_records_every_product_implementation(tmp_path, monkeypatch):
+    pytest.importorskip("numba")
+    m = _box()
+    doa = spherical_doa_grid(12, 5)[0]
+    fn = tmp_path / "t.h5"
+    kw = dict(receivers=np.array([[0.2, 0.05, 0.0]]), use_chief=False, backend="numpy",
+              verbose=False, solver="iterative")
+
+    def run(**extra):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [600.0, 1400.0], doa,
+                    str(fn), **kw, **extra)
+        with h5py.File(fn, "a") as f:
+            kernels = f.attrs["solver_kernels"]
+            f["freq_done"][1] = 0
+        return kernels
+
+    monkeypatch.setattr(cpu_kernels, "nb", None)
+    assert run() == "numpy"
+    monkeypatch.undo()
+    assert run(resume=True) == "numpy+numba"
+    assert run(resume=True) == "numpy+numba"
+
+
+def test_estimate_cost_follows_the_products_that_run(monkeypatch):
+    """The compiled CPU products run only with the analytic integration."""
+    kw = dict(n_chief=20, n_doa=1000, n_freq=1, n_panel=8, doa_chunk=4096, gpu=False,
+              solver="iterative", ka_max=6.0)
+    compiled = cpu_kernels.available()
+    analytic = estimate_cost(5120, **kw)["seconds"]
+    centroid = estimate_cost(5120, integration="centroid", **kw)["seconds"]
+    monkeypatch.setattr(cpu_kernels, "nb", None)
+    numpy = estimate_cost(5120, **kw)["seconds"]
+    assert centroid == numpy
+    assert (analytic < 0.2 * numpy) == compiled
 
 
 def test_estimate_cost_of_the_iterative_solver():

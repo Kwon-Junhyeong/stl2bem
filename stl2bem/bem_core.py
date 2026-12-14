@@ -69,7 +69,7 @@ _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", 
                    "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention",
                    "incidence", "formulation", "adjoint", "setup_sha256", "solve_seconds", "solver",
                    "solver_method", "solver_tol", "solver_maxiter", "preconditioner",
-                   "nearfield_radius_m", "krylov", "thin_fraction"}
+                   "nearfield_radius_m", "krylov", "thin_fraction", "solver_kernels"}
 
 
 # GPU memory per (element, direction) of a block of incident fields with their temporaries: plane
@@ -82,7 +82,7 @@ POINT_FIELD_BYTES = 104
 def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024,
                   gpu=True, adjoint=None, formulation="chief", budget_mb=256.0, n_free=0,
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
-                  krylov="lsqr", iterations=None):
+                  krylov="lsqr", iterations=None, integration="analytic"):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -127,6 +127,9 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     iterations : float, optional
         Iteration count of the iterative solver, for example ``solver_iterations`` of an earlier
         table of the same body. Default: `iterations_estimate`.
+    integration : {"analytic", "centroid"}
+        Integration of `solve_table`; the iterative solver on the CPU uses the compiled products
+        only with the analytic integration.
 
     Returns
     -------
@@ -175,7 +178,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if solver == "iterative":
         return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint,
                                    budget_mb, n_free, incidence, ka_max, tol, maxiter, krylov,
-                                   iterations)
+                                   iterations, integration)
     if solver != "direct":
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     bm = formulation == "burton-miller"
@@ -254,7 +257,8 @@ def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
 
 
 def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb,
-                        n_free, incidence, ka_max, tol, maxiter, krylov="lsqr", iterations=None):
+                        n_free, incidence, ka_max, tol, maxiter, krylov="lsqr", iterations=None,
+                        integration="analytic"):
     """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
 
     Memory in bytes, with M = N + n_chief rows, K columns per solve (R per receiver; per direction
@@ -281,7 +285,8 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     `maxiter`, unless `iterations` gives a count. The real count depends on the body and on the
     interior resonances; `solve_table` stores it (``solver_iterations``). The constants were
     fitted to timing runs on one machine (docs/validation.md, "Accuracy of the resource
-    estimate").
+    estimate"); those of the compiled CPU products (Numba installed, analytic integration) to
+    runs on 20 threads.
     """
     s = itemsize / 8
     M = N + n_chief
@@ -314,7 +319,12 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     else:
         mem += 0.5e9 + budget_mb * 2 ** 20
 
+    from .cpu_kernels import available as compiled_cpu
+    compiled = not gpu and integration == "analytic" and compiled_cpu()
+
     def product(k):  # one product with k columns
+        if compiled:  # Numba kernels, all cores
+            return M * N * (8e-10 + 1e-11 * k) * (2.7 if s > 1 else 1.0)
         if not gpu:
             return M * N * (6e-8 + 1e-10 * k) * s
         passes = [min(16, k - c) for c in range(0, k, 16)]
@@ -637,7 +647,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if iterative:  # element pairs of the near-field preconditioner (geometry only)
         from .iterative import (CHIEF_RESIDUAL_MAX, NEARFIELD_RADIUS, PROBE_MAXITER, THIN_FRACTION,
                                 IterativeSystem, double_layer_apply, mean_edge, nearfield_pairs,
-                                probe_field, thin_fraction)
+                                probe_field, product_kernels, thin_fraction)
         nf_radius = NEARFIELD_RADIUS * mean_edge(verts, tris)
         nf_pairs = nearfield_pairs(centroids, nf_radius)
         thin = thin_fraction(normals, centroids, nf_pairs)
@@ -863,7 +873,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 f.attrs.update({"solver": "iterative", "solver_method": krylov_used.upper(),
                                 "solver_tol": float(tol), "solver_maxiter": maxiter,
                                 "preconditioner": "near-field ILU", "nearfield_radius_m": nf_radius,
-                                "krylov": krylov, "thin_fraction": thin})
+                                "krylov": krylov, "thin_fraction": thin,
+                                "solver_kernels": product_kernels(el, integration)})
                 f.create_dataset("solver_iterations", data=np.full(n_freq, -1, dtype=np.int32))
                 f.create_dataset("solver_residual", data=np.full(n_freq, np.nan))
                 f.create_dataset("solver_products", data=np.zeros(n_freq, dtype=np.int64))
@@ -902,6 +913,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             if bk.name not in backends.split("+"):
                 # record that the table was finished on another backend
                 f.attrs["backend"] = f"{backends}+{bk.name}" if backends else bk.name
+            if iterative and "solver_kernels" in f.attrs:
+                kernels, now = f.attrs["solver_kernels"], product_kernels(el, integration)
+                kernels = kernels.decode() if isinstance(kernels, bytes) else str(kernels)
+                if now not in kernels.split("+"):
+                    f.attrs["solver_kernels"] = f"{kernels}+{now}"
 
         p_dset, done = f["p"], f["freq_done"][:]
         if verbose and done.sum():

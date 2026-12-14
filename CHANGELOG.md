@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.0 - 2026-12-14
+
+### Added
+
+- The attribute `solver_kernels` names the implementation of the products of the iterative solver (`numpy`,
+  `numba` or `cuda`), joined by `+` when a resumed table was finished with another one.
+- `estimate_cost(integration=...)`: the CPU estimate of the iterative solver uses the compiled products only for
+  the analytic integration, as `solve_table` does.
+
+### Changed
+
+- The iterative solver computes its products on the CPU with compiled, vectorized kernels when Numba is installed
+  (`pip install "stl2bem[numba]"`). The tables agree with the NumPy path to the solver tolerance.
+
 ## 0.3.1 - 2026-12-13
 
 ### Fixed
