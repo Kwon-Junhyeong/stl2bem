@@ -11,12 +11,13 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.11", "3.13"]
+        extras: ["", "[numba]"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -e . pytest sofar
+      - run: python -m pip install -e ".${{ matrix.extras }}" pytest sofar
       - run: python -m pytest -q
 
   # oldest supported Python, on the newest runner image that still provides it
@@ -43,7 +44,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m pip install -e . pytest sofar
+      - run: python -m pip install -e ".[numba]" pytest sofar
       - run: python -m pytest -q
 
   package:
