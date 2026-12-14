@@ -1,12 +1,42 @@
 # Validation and results
 
-The gallery, sphere, bempp-cl and benchmark numbers are produced by the scripts in [examples](../examples); the
-studies of edges and vertices, CHIEF points, point sources and the resource estimate by the scripts archived with the
-accompanying paper ([doi:10.5281/zenodo.25097516](https://doi.org/10.5281/zenodo.25097516)).
+## Comparisons with measurements
+
+These comparisons used the solver in [commit 8177dc5](https://github.com/Kwon-Junhyeong/stl2bem/commit/8177dc5ff9ce1ccd83a6c6ec7d5f4368fb87d6b8),
+which has the same numerical implementation as release 0.3.0. The metric, frequency range and calibration
+differ between experiments.
+
+| Experiment | Frequency range | Median absolute difference | Comparison |
+|---|---|---|---|
+| Rigid box, 4 microphones, 262 directions | 0.5–7 kHz | 0.73 dB in level | 2.40 dB for free-field microphones |
+| FABIAN head and torso, 11,105 directions | 0.6–3.7 kHz | 0.55 dB in band level | 0.59 dB for the published Virtual.Lab simulation |
+| KEMAR, 64,800 directions | 0.25–1.5 kHz | 4 µs in interaural time difference | 43 µs for a rigid sphere model |
+
+The box comparison fits channel responses and recording delays for both models. The FABIAN comparison
+uses processed measurements at elevations of −60° and above and excludes cross-faded frequencies.
+The KEMAR timing comparison uses unfitted responses.
+
+The [validation dataset](https://doi.org/10.5281/zenodo.25097516) includes the analysis scripts and results.
+To check the numbers without running the solver, download `scripts_logs_results.zip` and follow the dataset
+README. It lists the original measurement sources and the steps to reproduce the comparisons. The archive
+also covers edges and vertices, CHIEF points, point sources and resource estimates.
+
+## Numerical checks and scale
+
+The [examples](../examples) reproduce the following checks and benchmarks.
+
+- On a [5,120-element sphere](#rigid-sphere-against-the-exact-solution) at ka = 3.7, the median field
+  difference from the exact solution was 8.6 × 10⁻⁴ of the incident amplitude.
+- On the [six gallery meshes](#gallery-against-bempp-cl), median normalized field differences from
+  bempp-cl ranged from 0.01% to 0.4% across objects.
+- The [matrix-free solver](#iterative-solver) solved a 202,800-element sphere with 8 microphones and 6,840
+  directions. Peak active CuPy memory was 0.74 GB, excluding the CUDA context. The dense complex64
+  matrix alone would require about 330 GB.
 
 ## Gallery
 
-Six objects modeled in Fusion and exported as STL in mm ([examples/gallery](../examples/gallery)).
+Six objects modeled in Fusion and exported as STL in mm, with 3,800 to 12,000 triangles each
+([examples/gallery](../examples/gallery)).
 
 ![surface pressure](img/fig_gallery_surface.png)
 
