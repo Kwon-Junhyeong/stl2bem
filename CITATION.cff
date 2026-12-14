@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: "Kwon"
     given-names: "Junhyeong"
-version: 0.4.0
+version: 0.4.1
 doi: 10.5281/zenodo.24376763
 date-released: 2026-12-14
 license: MIT
