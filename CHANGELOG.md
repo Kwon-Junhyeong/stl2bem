@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 - 2026-12-14
+
+### Changed
+
+- `solve_table` uses dedicated GPU kernels for 8, 9, 16 and 17 active columns in single-precision
+  iterative solves with the default integration. The 17-column product runs in one pass.
+- `estimate_cost` accepts `dyn_quad` and accounts for the GPU pass width in time and memory estimates.
+
 ## 0.4.0 - 2026-12-14
 
 ### Added

@@ -155,7 +155,7 @@ def test_fused_products_match_the_assembled_matrix(real, integration, dyn_quad):
     tg = np.vstack([m.centroids, pts])
     rng = np.random.default_rng(0)
     tol = 2e-6 if real == np.float32 else 1e-13
-    for cols in (1, 8, 21):
+    for cols in (1, 7, 8, 9, 10, 15, 16, 17, 18, 21, 32):
         X = cp.asarray(rng.standard_normal((N, cols))
                        + 1j * rng.standard_normal((N, cols)), dtype=cdt)
         Y = cp.asarray(rng.standard_normal((len(tg), cols))

@@ -275,7 +275,7 @@ def main(argv=None):
         n_free=int(sources is None and float(freqs[0]) == 0.0),
         incidence="plane" if sources is None else "point", solver=args.solver,
         ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter,
-        krylov=krylov, integration=args.integration)
+        krylov=krylov, integration=args.integration, dyn_quad=args.dyn_quad)
     t = est["seconds"]
     when = f"{t:.0f} s" if t < 120 else (f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
     print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, "

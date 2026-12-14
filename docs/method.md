@@ -247,13 +247,16 @@ right-hand sides of a solve (the R receiver rows, or a block of directions) iter
 serves all of them; converged columns drop out of the products.
 
 **Products on the fly.** Each product evaluates the entries again, exactly as the assembly does (solid angle,
-1/3/7-point remainder, zero self term plus ½). On the GPU a CUDA kernel computes A X with a thread per row, another
-Aᴴ Y with a thread per element; each thread loops over the other index and accumulates the entries into up to 16
-columns, summing in chunks of 64 terms (two-level summation) so that the single-precision rounding error does not
-grow with N. On the CPU, with Numba installed, each thread fills a tile of up to 64 rows (Aᴴ Y: 64 conjugated
-columns) with compiled, vectorized code and multiplies it by BLAS; without Numba, row tiles are assembled with NumPy,
-multiplied and discarded. A product costs m N entry evaluations
-plus m N k multiply-adds and O((m + N) k) memory. Receivers per direction (p = p_inc − M p) are products too.
+1/3/7-point remainder, zero self term plus ½). The GPU computes A X with one thread per row and Aᴴ Y with
+one thread per element. Each thread sums in chunks of 64 terms to limit rounding error. In single precision
+with the default integration, CuPy compiles a kernel for each of 8, 9, 16 and 17 active columns on first use
+and caches it. This lets 17 columns share one evaluation of each entry. Other configurations use passes of
+up to 16 columns.
+
+On the CPU, with Numba installed, each thread fills a tile of up to 64 rows (Aᴴ Y uses 64 conjugated columns)
+with compiled, vectorized code and multiplies it by BLAS. Without Numba, row tiles are assembled with NumPy,
+multiplied and discarded. A product costs m N entry evaluations per pass plus m N k multiply-adds and
+O((m + N) k) memory. Receivers per direction (p = p_inc − M p) are products too.
 
 **Stopping rule.** GMRES stops on the true relative residual ‖b − C x‖ / ‖b‖ ≤ tol. With CHIEF rows the system is
 inconsistent and ‖A x − b‖ levels off at the residual of the CHIEF

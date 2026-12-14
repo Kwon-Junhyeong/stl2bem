@@ -82,7 +82,7 @@ POINT_FIELD_BYTES = 104
 def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024,
                   gpu=True, adjoint=None, formulation="chief", budget_mb=256.0, n_free=0,
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
-                  krylov="lsqr", iterations=None, integration="analytic"):
+                  krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -130,6 +130,8 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     integration : {"analytic", "centroid"}
         Integration of `solve_table`; the iterative solver on the CPU uses the compiled products
         only with the analytic integration.
+    dyn_quad : {1, 3, 7}
+        Quadrature points for the dynamic term. Determines the GPU product pass count.
 
     Returns
     -------
@@ -178,7 +180,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if solver == "iterative":
         return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint,
                                    budget_mb, n_free, incidence, ka_max, tol, maxiter, krylov,
-                                   iterations, integration)
+                                   iterations, integration, dyn_quad)
     if solver != "direct":
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     bm = formulation == "burton-miller"
@@ -258,7 +260,7 @@ def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
 
 def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb,
                         n_free, incidence, ka_max, tol, maxiter, krylov="lsqr", iterations=None,
-                        integration="analytic"):
+                        integration="analytic", dyn_quad=1):
     """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
 
     Memory in bytes, with M = N + n_chief rows, K columns per solve (R per receiver; per direction
@@ -267,8 +269,8 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
 
     - Krylov vectors and products: 16 (3 M + 5 N) K + 16 s (M + N + R) K, and 176 N K more for
       GMRES;
-    - partial sums of the kernels on the GPU: 128 s max(M, 3 * 10^5); on the CPU, tiles of rows
-      of `budget_mb`;
+    - partial sums on the GPU: 8 s times the pass width (16 or 17) times max(M, 3 * 10^5);
+      on the CPU, tiles of rows of `budget_mb`;
     - per receiver, the receiver rows and W = t A^+: 8 s R (N + M);
     - per receiver, the directions at once: B (field + 8 s (n_chief + 2 R)), with B as
       `solve_table` sizes it and field = ``PLANE_FIELD_BYTES`` s N or ``POINT_FIELD_BYTES`` N;
@@ -288,6 +290,8 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     estimate"); those of the compiled CPU products (Numba installed, analytic integration) to
     runs on 20 threads.
     """
+    from .cpu_kernels import available as compiled_cpu
+    from .cuda_kernels import MF_COLUMNS, fixed_product_width
     s = itemsize / 8
     M = N + n_chief
     ka = 10.0 if ka_max is None else float(ka_max)
@@ -315,11 +319,12 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     if adjoint:
         mem += 8 * s * R * (N + M) + held * B
     if gpu:
-        mem += 0.3e9 + 128 * s * max(M, 3e5) + 100 * s * N
+        # A wider solve may have 17 active columns after some columns converge.
+        wide = K >= 17 and fixed_product_width(17, itemsize, integration, dyn_quad)
+        mem += 0.3e9 + itemsize * (wide or MF_COLUMNS) * max(M, 3e5) + 100 * s * N
     else:
         mem += 0.5e9 + budget_mb * 2 ** 20
 
-    from .cpu_kernels import available as compiled_cpu
     compiled = not gpu and integration == "analytic" and compiled_cpu()
 
     def product(k):  # one product with k columns
@@ -327,7 +332,8 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
             return M * N * (8e-10 + 1e-11 * k) * (2.7 if s > 1 else 1.0)
         if not gpu:
             return M * N * (6e-8 + 1e-10 * k) * s
-        passes = [min(16, k - c) for c in range(0, k, 16)]
+        width = fixed_product_width(k, itemsize, integration, dyn_quad) or MF_COLUMNS
+        passes = [min(width, k - c) for c in range(0, k, width)]
         return M * N * sum(2.4e-11 + 3.6e-12 * kc for kc in passes) * (4.0 if s > 1 else 1.0)
 
     precond = lambda k: 1.1e-9 * nnz * k + 4e-4  # ILU solve, transfers

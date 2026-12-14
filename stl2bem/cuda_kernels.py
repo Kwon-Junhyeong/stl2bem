@@ -235,9 +235,10 @@ extern "C" __global__ void dl_matvec(
     const rt* __restrict__ v0, const rt* __restrict__ v1, const rt* __restrict__ v2,
     const rt* __restrict__ n2, const rt* __restrict__ nrm, const rt* __restrict__ cen,
     const rt* __restrict__ area, const rt* __restrict__ qp, const rt* __restrict__ qw, const rt k,
-    const long long N, const cplx* __restrict__ X, const int kc, const long long per,
+    const long long N, const cplx* __restrict__ X, const int columns, const long long per,
     cplx* __restrict__ part)
 {
+    const int kc = FIXED_COLUMNS ? KC : columns;
     const long long t = (long long)blockDim.x * blockIdx.x + threadIdx.x;
     if (t >= T) return;
     const long long j0 = per * blockIdx.y, j1 = min(N, j0 + per);
@@ -278,9 +279,10 @@ extern "C" __global__ void dl_rmatvec(
     const rt* __restrict__ v0, const rt* __restrict__ v1, const rt* __restrict__ v2,
     const rt* __restrict__ n2, const rt* __restrict__ nrm, const rt* __restrict__ cen,
     const rt* __restrict__ area, const rt* __restrict__ qp, const rt* __restrict__ qw, const rt k,
-    const long long N, const cplx* __restrict__ Y, const int kc, const long long per,
+    const long long N, const cplx* __restrict__ Y, const int columns, const long long per,
     cplx* __restrict__ part)
 {
+    const int kc = FIXED_COLUMNS ? KC : columns;
     const long long j = (long long)blockDim.x * blockIdx.x + threadIdx.x;
     if (j >= N) return;
     const long long t0 = per * blockIdx.y, t1 = min(T, t0 + per);
@@ -312,22 +314,30 @@ extern "C" __global__ void dl_rmatvec(
 }
 """
 
-# columns per pass of the product kernels (registers: two accumulators per column)
+# columns per pass of the generic product kernels (registers: two accumulators per column)
 MF_COLUMNS = 16
 # terms per chunk of the two-level summation
 _MF_INNER = 64
 _MF_THREADS = 128
 
 
+def fixed_product_width(columns, itemsize, integration, dyn_quad):
+    """Return the fixed width of a single pass, or None for generic passes."""
+    if itemsize == 8 and integration == "analytic" and dyn_quad == 1:
+        if columns in (8, 9, 16, 17):
+            return columns
+    return None
+
+
 @functools.lru_cache(maxsize=None)
-def _mf_kernels(real: str, nq: int, centroid: bool, kc: int):
+def _mf_kernels(real: str, nq: int, centroid: bool, kc: int, fixed: bool):
     """Compiled forward and adjoint product kernels for one real type, rule and column count."""
     import cupy as cp
     names = {"float": ("sqrtf", "sincosf", "atan2f"), "double": ("sqrt", "sincos", "atan2")}[real]
     src = (_MF_SRC.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
            .replace("ATAN2", names[2]))
     defs = (f"#define NQ {nq}\n#define KC {kc}\n#define INNER {_MF_INNER}\n"
-            f"#define CENTROID {int(centroid)}\n")
+            f"#define CENTROID {int(centroid)}\n#define FIXED_COLUMNS {int(fixed)}\n")
     mod = cp.RawModule(code=defs + src)
     return mod.get_function("dl_matvec"), mod.get_function("dl_rmatvec")
 
@@ -394,11 +404,14 @@ def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0
     per = -(-rows_in // splits)
     splits = -(-rows_in // per)
     real = "float" if rdt == np.float32 else "double"
-    for c0 in range(0, m, MF_COLUMNS):
-        c1 = min(m, c0 + MF_COLUMNS)
+    centroid = integration == "centroid"
+    fixed = fixed_product_width(m, cdt.itemsize, integration, nq)
+    width = fixed or MF_COLUMNS
+    for c0 in range(0, m, width):
+        c1 = min(m, c0 + width)
         kc = c1 - c0
-        kcap = 1 << (kc - 1).bit_length()  # compiled for 1, 2, 4, 8 or 16 columns
-        fn = _mf_kernels(real, nq, integration == "centroid", kcap)[int(adjoint)]
+        kcap = fixed or 1 << (kc - 1).bit_length()
+        fn = _mf_kernels(real, nq, centroid, kcap, fixed is not None)[int(adjoint)]
         Xc = cp.ascontiguousarray(X[:, c0:c1])
         part = cp.empty((splits, rows_out, kc), dtype=cdt)
         fn(((rows_out + _MF_THREADS - 1) // _MF_THREADS, splits), (_MF_THREADS,),

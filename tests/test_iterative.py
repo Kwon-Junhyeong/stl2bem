@@ -331,6 +331,27 @@ def test_estimate_cost_follows_the_products_that_run(monkeypatch):
     assert (analytic < 0.2 * numpy) == compiled
 
 
+def test_gpu_product_width_and_estimate():
+    """The 17-column product takes a single pass only for the specialized kernel."""
+    from stl2bem.cuda_kernels import fixed_product_width
+    for k in (8, 9, 16, 17):
+        assert fixed_product_width(k, 8, "analytic", 1) == k
+        assert fixed_product_width(k, 16, "analytic", 1) is None
+        assert fixed_product_width(k, 8, "centroid", 1) is None
+        assert fixed_product_width(k, 8, "analytic", 3) is None
+    for k in (1, 7, 10, 15, 18, 21, 32):
+        assert fixed_product_width(k, 8, "analytic", 1) is None
+    kw = dict(n_elem=24300, n_chief=20, n_doa=360, n_freq=1, doa_chunk=4096,
+              solver="iterative", gpu=True, iterations=9)
+    single = estimate_cost(n_panel=17, **kw)
+    generic = estimate_cost(n_panel=17, dyn_quad=3, **kw)
+    assert single["seconds"] < generic["seconds"]
+    assert generic == estimate_cost(n_panel=17, integration="centroid", **kw)
+    assert single["gpu_gb"] - generic["gpu_gb"] == pytest.approx(8 * 3e5 / 1e9)
+    assert (estimate_cost(n_panel=18, **kw)["seconds"]
+            == estimate_cost(n_panel=18, dyn_quad=7, **kw)["seconds"])
+
+
 def test_estimate_cost_of_the_iterative_solver():
     """Memory O(N k) (linear in N) instead of O(N^2); the iterations are an estimate that grows with
     ka.
