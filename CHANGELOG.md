@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The iterative solver computes its products on the CPU with compiled, vectorized kernels when Numba is installed
+  (`pip install "stl2bem[numba]"`). The tables agree with the NumPy path to the solver tolerance.
+
 ## 0.3.1 - 2026-12-13
 
 ### Fixed
