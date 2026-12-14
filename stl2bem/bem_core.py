@@ -69,7 +69,7 @@ _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", 
                    "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention",
                    "incidence", "formulation", "adjoint", "setup_sha256", "solve_seconds", "solver",
                    "solver_method", "solver_tol", "solver_maxiter", "preconditioner",
-                   "nearfield_radius_m", "krylov", "thin_fraction"}
+                   "nearfield_radius_m", "krylov", "thin_fraction", "solver_kernels"}
 
 
 # GPU memory per (element, direction) of a block of incident fields with their temporaries: plane
@@ -637,7 +637,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if iterative:  # element pairs of the near-field preconditioner (geometry only)
         from .iterative import (CHIEF_RESIDUAL_MAX, NEARFIELD_RADIUS, PROBE_MAXITER, THIN_FRACTION,
                                 IterativeSystem, double_layer_apply, mean_edge, nearfield_pairs,
-                                probe_field, thin_fraction)
+                                probe_field, product_kernels, thin_fraction)
         nf_radius = NEARFIELD_RADIUS * mean_edge(verts, tris)
         nf_pairs = nearfield_pairs(centroids, nf_radius)
         thin = thin_fraction(normals, centroids, nf_pairs)
@@ -863,7 +863,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 f.attrs.update({"solver": "iterative", "solver_method": krylov_used.upper(),
                                 "solver_tol": float(tol), "solver_maxiter": maxiter,
                                 "preconditioner": "near-field ILU", "nearfield_radius_m": nf_radius,
-                                "krylov": krylov, "thin_fraction": thin})
+                                "krylov": krylov, "thin_fraction": thin,
+                                "solver_kernels": product_kernels(el, integration)})
                 f.create_dataset("solver_iterations", data=np.full(n_freq, -1, dtype=np.int32))
                 f.create_dataset("solver_residual", data=np.full(n_freq, np.nan))
                 f.create_dataset("solver_products", data=np.zeros(n_freq, dtype=np.int64))
@@ -902,6 +903,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             if bk.name not in backends.split("+"):
                 # record that the table was finished on another backend
                 f.attrs["backend"] = f"{backends}+{bk.name}" if backends else bk.name
+            if iterative and "solver_kernels" in f.attrs:
+                kernels, now = f.attrs["solver_kernels"], product_kernels(el, integration)
+                kernels = kernels.decode() if isinstance(kernels, bytes) else str(kernels)
+                if now not in kernels.split("+"):
+                    f.attrs["solver_kernels"] = f"{kernels}+{now}"
 
         p_dset, done = f["p"], f["freq_done"][:]
         if verbose and done.sum():

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- The attribute `solver_kernels` names the implementation of the products of the iterative solver (`numpy`,
+  `numba` or `cuda`), joined by `+` when a resumed table was finished with another one.
+
 ### Changed
 
 - The iterative solver computes its products on the CPU with compiled, vectorized kernels when Numba is installed
