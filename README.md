@@ -45,6 +45,7 @@ peak of 0.74 GB. Conditions and further results:
 ```bash
 pip install stl2bem                  # NumPy, SciPy, h5py (CPU)
 pip install "stl2bem[prep,sofa]"     # optional: merging CAD parts, SOFA export
+pip install "stl2bem[numba]"         # optional: compiled CPU products of the iterative solver
 pip install cupy-cuda12x             # optional GPU backend; pick the CuPy package of your CUDA version
 ```
 
