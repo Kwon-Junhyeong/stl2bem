@@ -82,7 +82,7 @@ POINT_FIELD_BYTES = 104
 def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024,
                   gpu=True, adjoint=None, formulation="chief", budget_mb=256.0, n_free=0,
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
-                  krylov="lsqr", iterations=None):
+                  krylov="lsqr", iterations=None, integration="analytic"):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -127,6 +127,9 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     iterations : float, optional
         Iteration count of the iterative solver, for example ``solver_iterations`` of an earlier
         table of the same body. Default: `iterations_estimate`.
+    integration : {"analytic", "centroid"}
+        Integration of `solve_table`; the iterative solver on the CPU uses the compiled products
+        only with the analytic integration.
 
     Returns
     -------
@@ -175,7 +178,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if solver == "iterative":
         return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint,
                                    budget_mb, n_free, incidence, ka_max, tol, maxiter, krylov,
-                                   iterations)
+                                   iterations, integration)
     if solver != "direct":
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     bm = formulation == "burton-miller"
@@ -254,7 +257,8 @@ def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
 
 
 def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb,
-                        n_free, incidence, ka_max, tol, maxiter, krylov="lsqr", iterations=None):
+                        n_free, incidence, ka_max, tol, maxiter, krylov="lsqr", iterations=None,
+                        integration="analytic"):
     """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
 
     Memory in bytes, with M = N + n_chief rows, K columns per solve (R per receiver; per direction
@@ -281,7 +285,8 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     `maxiter`, unless `iterations` gives a count. The real count depends on the body and on the
     interior resonances; `solve_table` stores it (``solver_iterations``). The constants were
     fitted to timing runs on one machine (docs/validation.md, "Accuracy of the resource
-    estimate").
+    estimate"); those of the compiled CPU products (Numba installed, analytic integration) to
+    runs on 20 threads.
     """
     s = itemsize / 8
     M = N + n_chief
@@ -314,7 +319,12 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     else:
         mem += 0.5e9 + budget_mb * 2 ** 20
 
+    from .cpu_kernels import available as compiled_cpu
+    compiled = not gpu and integration == "analytic" and compiled_cpu()
+
     def product(k):  # one product with k columns
+        if compiled:  # Numba kernels, all cores
+            return M * N * (8e-10 + 1e-11 * k) * (2.7 if s > 1 else 1.0)
         if not gpu:
             return M * N * (6e-8 + 1e-10 * k) * s
         passes = [min(16, k - c) for c in range(0, k, 16)]

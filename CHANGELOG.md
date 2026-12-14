@@ -6,6 +6,8 @@
 
 - The attribute `solver_kernels` names the implementation of the products of the iterative solver (`numpy`,
   `numba` or `cuda`), joined by `+` when a resumed table was finished with another one.
+- `estimate_cost(integration=...)`: the CPU estimate of the iterative solver uses the compiled products only for
+  the analytic integration, as `solve_table` does.
 
 ### Changed
 
