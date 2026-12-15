@@ -6,7 +6,9 @@
 
 stl2bem computes microphone array transfer functions and head-related transfer functions (HRTFs) from a
 closed STL mesh and microphone positions. Use it to compare array layouts, design beamformers and test
-direction finding with microphones on a rigid body in free space.
+direction finding in free space. The body is rigid by default. You can assign
+[surface impedance](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#surface-materials)
+to the whole body or selected triangles.
 
 The boundary element method (BEM) accounts for sound scattering by the body. At each frequency, one adjoint
 solve per microphone covers all directions for plane waves or point sources. The solver runs on a CPU or
@@ -92,13 +94,13 @@ incident wave at the origin, in the phase convention of an STFT. `--sofa` also w
 | [Usage](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md) | CAD preparation, output format, phase convention and [localization error](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#localization-error-of-a-table) |
 | [Method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md) | boundary conditions, surface microphones, adjoint solves and [accuracy guidelines](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md#accuracy-guidelines) |
 | [Validation](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md) | measurements, numerical checks, convergence, time and memory |
-| [Examples](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples) | gallery, rigid sphere, bempp-cl cross-check and benchmarks |
+| [Examples](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples) | gallery, absorptive pad, rigid sphere, bempp-cl cross-check and benchmarks |
 | [Tests](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/tests) | CPU and GPU regression tests |
 | [Changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/CHANGELOG.md) | changes by version |
 
 ## Citation
 
-Kwon, J. stl2bem: transfer functions of microphones on rigid bodies from STL meshes. Zenodo.
+Kwon, J. stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries. Zenodo.
 [doi:10.5281/zenodo.24376763](https://doi.org/10.5281/zenodo.24376763). The metadata are in
 [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/CITATION.cff).
 

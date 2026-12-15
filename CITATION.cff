@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use stl2bem, please cite it using these metadata."
-title: "stl2bem: transfer functions of microphones on rigid bodies from STL meshes"
+title: "stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries"
 type: software
 authors:
   - family-names: "Kwon"
@@ -17,4 +17,5 @@ keywords:
   - array transfer function
   - head-related transfer function
   - array manifold
+  - surface impedance
   - CHIEF

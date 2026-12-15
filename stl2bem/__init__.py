@@ -1,4 +1,4 @@
-"""Boundary element transfer functions of microphones on rigid bodies given as closed STL meshes.
+"""Microphone transfer functions on closed STL meshes with rigid or impedance boundaries.
 
 The solver uses the conventional boundary integral equation with CHIEF points, for plane waves (far
 field) or point sources (near field), on the GPU (CuPy) or the CPU (NumPy).
