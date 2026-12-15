@@ -129,6 +129,51 @@ places 1.4-2.5 times the default's points (on a ball about 1.4 times, because th
 (46 per cube) at k_max R = 9.8, which gave 1.61-1.64 % (default 4.3-6.9 %); on a head and torso the head gets its own
 count (19 of 102 points at 3.7 kHz instead of 3 of 20). See [validation.md](validation.md#chief-points).
 
+## Locally reacting surfaces
+
+The normalized admittance of element l is βₗ(f) = ρc/Zₗ(f). Here ρ is the density of air,
+c is the speed of sound and Z is pressure divided by particle velocity **into** the body
+in Pa·s/m. With the outward normal and the time convention above, ∂p/∂n = +jkβₗp.
+Rigid elements have βₗ = 0. Omitting both material inputs uses the rigid solver.
+
+Replace M in the surface, CHIEF and field equations by M + V diag(d), where
+
+    Vₘₗ = ∫_{Tₗ} G(xₘ, y) dS_y,     dₗ = jkβₗ = j2πfρ/Zₗ.
+
+The coefficient multiplies the source column. Each row then sums contributions from all
+materials. One material covering the entire body gives the same coefficient for every column.
+
+The collocation diagonal includes both ½ and the single-layer self integral. For targets
+within eight triangle radii of the centroid (radius measured to the farthest vertex), the
+static 1/r integral is evaluated by edge integrals and the solid angle. The remainder uses
+the triangle rule with the limit −jk for (exp(−jkr) − 1)/r at r = 0. More distant pairs use
+the triangle rule for the full kernel.
+
+Choose `formulation="chief"` and `integration="analytic"` with either solver.
+For impedance input, `backend="auto"` and `"numpy"` use the double-precision CPU path.
+Explicit `backend="cupy"` supports single and double precision. The GPU direct solver
+adds V diag(d) in place. Matrix-free kernels add each contribution before conjugation and
+the preconditioner evaluates the selected single-layer entries on the GPU.
+Burton–Miller currently supports only rigid bodies. For finite β the
+single-layer term vanishes at DC. See [surface materials](usage.md#surface-materials)
+for the input convention.
+
+For a microphone on the surface, use the complete operator in the representation
+
+    rep = p_inc − [M + V diag(d)] p,     p_mic ≈ (1 + Σ wₗ) rep − Σ wₗ pₗ.
+
+The single layer is continuous across the surface. Only the double layer contributes
+to the jump, so the weights below depend on geometry alone. In the adjoint solve the
+row for the complete operator carries the same factor 1 + Σ wₗ.
+
+When the lateral distance to a seam on a flat face is comparable to the evaluation
+height h, the solid angles can differ substantially from their limits at h = 0.
+With `resolve_seams=True`, the candidate radius is the larger of the contact tolerance
+and √(hL), where L = √(2 area) for the closest triangle. If the nearby triangles lie in
+one oriented plane, their solid angles at the evaluation point are normalized to sum
+to one in the weights (S = ½). At noncoplanar edges the tangent-cone rule below still
+applies. The receiver coordinates are unchanged.
+
 ## Discretization
 
 Flat triangles, constant pressure per element, collocation at the element centroids (N unknowns).
@@ -254,9 +299,16 @@ and caches it. This lets 17 columns share one evaluation of each entry. Other co
 up to 16 columns.
 
 On the CPU, with Numba installed, each thread fills a tile of up to 64 rows (Aᴴ Y uses 64 conjugated columns)
-with compiled, vectorized code and multiplies it by BLAS. Without Numba, row tiles are assembled with NumPy,
+with compiled code and multiplies it by BLAS. Without Numba, row tiles are assembled with NumPy,
 multiplied and discarded. A product costs m N entry evaluations per pass plus m N k multiply-adds and
 O((m + N) k) memory. Receivers per direction (p = p_inc − M p) are products too.
+
+For impedance boundaries, the compiled CPU kernel shares distances and trigonometric
+values between the two layers. At each frequency it caches the near entries of V for
+nonrigid sources and inserts them in the tile before multiplication. Sparse storage
+is proportional to the number of such pairs. The cache uses row order for A and
+column order for Aᴴ. In the adjoint product the multiplier is conjugated with the
+single-layer entry. The same boundary operator enters the CHIEF probe and receiver rows.
 
 **Stopping rule.** GMRES stops on the true relative residual ‖b − C x‖ / ‖b‖ ≤ tol. With CHIEF rows the system is
 inconsistent and ‖A x − b‖ levels off at the residual of the CHIEF
@@ -270,12 +322,13 @@ recurrence estimates (no extra product). Single-precision products level the tru
 tolerances need `--precision double`.
 
 **Preconditioner.** Right preconditioning by an incomplete LU of the near-field matrix S, S_ij = A_ij for elements
-whose centroids are closer than 2 mean edges (about 35 per row) and S_ii = ½: LSQR on A P⁻¹ with x = P⁻¹ y per
+whose centroids are closer than 2 mean edges (about 35 per row) and S_ii = ½ + V_ii d_i
+(½ for rigid elements). LSQR runs on A P⁻¹ with x = P⁻¹ y per
 direction, on P⁻ᴴ Aᴴ w = P⁻ᴴ tᴴ per receiver (same solutions as Aᴴ w = tᴴ, so LSQR from zero still returns the
 minimum-norm one). Only the near pairs are evaluated; the factorization is SuperLU's `spilu` on the CPU (drop
 tolerance 10⁻³, fill factor 1, minimum-degree ordering of S + Sᵀ: factors about as large as S), and each
 application moves the k columns to the CPU and back. It cut the iterations by 20-45 % on the gallery star and
-changes nothing on a sphere. Jacobi scaling would do nothing (the CBIE diagonal is exactly ½).
+changes nothing on a rigid sphere. Jacobi scaling would do nothing on a rigid body.
 
 **Cost.** Per frequency, with n_it iterations and s = 1 (single) or 2 (double precision):
 
