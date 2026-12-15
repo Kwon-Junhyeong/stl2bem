@@ -844,18 +844,29 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                      formulation, precision, mode, incidence, bool(adjoint))).encode())
     if iterative:  # the direct solver keeps the fingerprint of version 0.2.2
         sha.update(repr(("iterative", float(tol), int(maxiter), krylov)).encode())
+    if beta:
+        sha.update(b"normalized_admittance:" + np.asarray(beta, dtype="<c16").tobytes())
     setup_sha = sha.hexdigest()
 
     fmode = "a" if (resume and os.path.exists(out_h5_path)) else "w"
     t_start = time.time()
     with h5py.File(out_h5_path, fmode) as f:
         if fmode == "w":
-            f.create_dataset("p", shape=(R, n_doa, n_freq), dtype="complex64")
+            # Each flush commits one frequency. Keep large slices contiguous on disk
+            # in blocks of at most 512 KiB, balancing the last block to limit padding.
+            chunks = None
+            if n_freq > 1 and R * n_doa >= 4096:
+                groups = (n_doa + 65535) // 65536
+                width = (n_doa + groups - 1) // groups
+                rows = 65536 // width
+                blocks = (R + rows - 1) // rows
+                chunks = ((R + blocks - 1) // blocks, width, 1)
+            f.create_dataset("p", shape=(R, n_doa, n_freq), dtype="complex64", chunks=chunks)
             f.create_dataset("freq_done", data=np.zeros(n_freq, dtype="u1"))
             f.create_dataset("doa_grid", data=doa_grid.astype("float32"))
             if incidence == "point":
                 f.create_dataset("source_positions", data=sources)
-            f.create_dataset("freqs", data=freqs.astype("float32"))
+            f.create_dataset("freqs", data=freqs if impedance is not None else freqs.astype("f4"))
             f.create_dataset("positions", data=positions.astype("float32"))
             # older name of "positions"
             f.create_dataset("centroids", data=positions.astype("float32"))
