@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-15
+
 ### Added
 
 - `solve_table` accepts [frequency-dependent surface impedance](docs/usage.md#surface-materials)

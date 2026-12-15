@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stl2bem"
-version = "0.4.1"
+version = "0.5.0"
 description = "Microphone transfer functions from STL meshes with rigid or impedance boundaries"
 readme = "README.md"
 requires-python = ">=3.10"
