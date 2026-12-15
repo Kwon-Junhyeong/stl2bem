@@ -38,6 +38,24 @@ flat. In Fusion, set the maximum edge length of the STL export to about λ/6 at 
 report prints the frequency limit from the longest element edge and warns when some elements are larger than λ/6
 at the highest frequency.
 
+## Sharing tables
+
+The CLI records the STL filename in `stl_file` and `description`. It omits the directory.
+Choose filenames and a body name suitable for sharing. The body name also supplies the
+default SOFA title.
+
+Tables from stl2bem 0.4.1 and earlier can contain local paths. Resuming a calculation
+preserves existing metadata. To prepare a separate copy, run
+
+```bash
+python -m stl2bem.clean_paths table.h5 shared.h5
+```
+
+The destination must be new. The command copies the datasets and removes directories
+from `stl_file`, `stl_path`, `mesh_file`, `sofa_file`, `body_id`, `reference_body` and
+the CLI's `STL: ` description. Editing attributes in place can leave old text in unused
+file space. Review custom metadata, filenames and any SOFA contact details separately.
+
 ## Output
 
 One HDF5 file per body:
