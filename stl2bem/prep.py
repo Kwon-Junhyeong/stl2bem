@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage
 
+from ._metadata import file_error, file_label
 from .stl_io import read_stl, resolve_scale, write_stl
 
 
@@ -152,13 +153,20 @@ def main(argv=None):
                     help="keep every connected body, not only the largest")
     ap.add_argument("--out", required=True, help="output STL (same units as the input)")
     args = ap.parse_args(argv)
+    try:
+        return _run(args)
+    except OSError as exc:
+        raise SystemExit(file_error(exc)) from None
+
+
+def _run(args):
     parts = [read_stl(p)[0] for p in args.parts]
     scale, _ = resolve_scale(np.concatenate(parts), args.units)
     verts, tris, info = voxel_union(parts, args.pitch, align_z=args.align_z,
                                     keep_largest=not args.keep_all)
     write_stl(args.out, verts[tris], header="stl2bem.prep voxel union")
     prep_report(verts, tris, info, unit_to_m=scale)
-    print(f"  written  : {args.out}")
+    print(f"  written  : {file_label(args.out)}")
     return 0
 
 

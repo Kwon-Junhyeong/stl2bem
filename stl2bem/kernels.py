@@ -1,4 +1,4 @@
-"""Boundary operators of the rigid-body (sound-hard) Helmholtz problem on flat triangles.
+"""Boundary operators of the Helmholtz problem on flat triangles.
 
 The elements are constant. Convention, as in the rest of the package: time dependence e^{+jwt},
 G(r) = exp(-jkr) / (4 pi r), incident plane wave p_inc(x) = exp(+jk d.x) with d the unit vector
@@ -375,6 +375,89 @@ def _inv_r_self(xp, v0, v1, v2, c):
         e2 = xp.where(s2 < 0, d2 / xp.where(s2 < 0, l2 - s2, 1), l2 + s2)
         tot = tot + d * xp.log(e2 / e1)
     return tot
+
+
+def _triangle_inv_r(points, v0, v1, v2, normals):
+    """Integrate 1/r for paired targets and triangles, including points on an edge."""
+    a, b, c = v0 - points, v1 - points, v2 - points
+
+    def dot(u, v):
+        return np.einsum("ij,ij->i", u, v)
+
+    height = np.abs(dot(a, normals))
+    la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
+    den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la
+    omega = 2 * np.arctan2(np.abs(dot(a, np.cross(b - a, c - a))), den)
+    total = -height * omega
+    for u, v in ((a, b), (b, c), (c, a)):
+        edge = v - u
+        tangent = edge / np.linalg.norm(edge, axis=1)[:, None]
+        dist = dot(u, np.cross(tangent, normals))  # signed outward distance in the plane
+        radius = np.hypot(dist, height)
+        radius[radius == 0] = 1  # zero edge contribution when the target lies on the line
+        total += dist * (np.arcsinh(dot(v, tangent) / radius)
+                         - np.arcsinh(dot(u, tangent) / radius))
+    return total
+
+
+def _near_radii(el):
+    """Source-centred radii for integrating the static part of V analytically."""
+    return 8 * np.maximum.reduce([np.linalg.norm(v - el.centroids, axis=1)
+                                  for v in (el.v0, el.v1, el.v2)])
+
+
+def single_layer_pairs(k, targets, el, rows, cols, chunk=32768):
+    """Selected entries of V on the host, including self and nearly singular pairs."""
+    if el.bk.gpu:
+        from .cuda_kernels import single_layer_gpu
+        return single_layer_gpu(k, targets, el, pairs=(rows, cols))
+    values = np.empty(len(rows), np.complex128)
+    radii = _near_radii(el)
+    for start in range(0, len(rows), chunk):
+        s = slice(start, start + chunk)
+        j = cols[s]
+        x = targets[rows[s]]
+        near = np.linalg.norm(x - el.centroids[j], axis=1) <= radii[j]
+        t = j[near]
+        block = np.zeros(len(j), np.complex128)
+        for q, weight in zip(el.qp, el.qw):
+            r = np.linalg.norm(x - q[j], axis=1)
+            term = np.exp(-1j * k * r)
+            term[near] = np.expm1(-1j * k * r[near])
+            block += weight * np.divide(term, r, where=r != 0, out=np.full(r.shape, -1j * k))
+        block *= el.areas[j]
+        block[near] += _triangle_inv_r(x[near], el.v0[t], el.v1[t], el.v2[t], el.normals[t])
+        values[s] = block / (4 * np.pi)
+    return values
+
+
+def add_single_layer(matrix, k, targets, el, coefficient, budget_mb):
+    """Add V diag(coefficient) in row tiles, with a scalar or one value per source column."""
+    if el.bk.gpu:
+        from .cuda_kernels import single_layer_gpu
+        return single_layer_gpu(k, targets, el, matrix, coefficient)
+    from scipy.spatial.distance import cdist
+    if not np.any(coefficient):
+        return
+    radii = _near_radii(el)
+    tile = max(1, int(budget_mb * 2 ** 20 / (512 * el.n)))
+    for start in range(0, len(targets), tile):
+        x = targets[start:start + tile]
+        i, j = np.nonzero(cdist(x, el.centroids) <= radii)
+        static = _triangle_inv_r(x[i], el.v0[j], el.v1[j], el.v2[j], el.normals[j])
+        block = np.zeros((len(x), el.n), np.complex128)
+        for q, weight in zip(el.qp, el.qw):
+            r = cdist(x, q)
+            near = r[i, j]
+            r[i, j] = 1
+            term = np.exp(-1j * k * r) / r
+            # The regular remainder tends to -ik at coincident quadrature points.
+            term[i, j] = np.divide(np.expm1(-1j * k * near), near, where=near != 0,
+                                   out=np.full(near.shape, -1j * k))
+            block += weight * term
+        block *= el.areas
+        block[i, j] += static
+        matrix[start:start + len(x)] += (coefficient / (4 * np.pi)) * block
 
 
 def hypersingular(k: float, el: Elements, cdtype, tile: int | None = None,

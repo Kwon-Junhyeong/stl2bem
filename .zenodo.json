@@ -1,5 +1,5 @@
 {
-  "title": "stl2bem: transfer functions of microphones on rigid bodies from STL meshes",
+  "title": "stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries",
   "upload_type": "software",
   "access_right": "open",
   "license": "mit-license",
@@ -15,7 +15,8 @@
     "array transfer function",
     "head-related transfer function",
     "array manifold",
+    "surface impedance",
     "CHIEF"
   ],
-  "description": "<p>stl2bem computes the transfer functions of microphones on a rigid body with the boundary element method: the complex pressure at each microphone for every direction of a grid of plane waves, or every point-source position, over frequency. Direction finding, beamforming and array design use this table; for the two ears these are head-related transfer functions. The input is a closed STL mesh with its units and the microphone positions; the output is an HDF5 file, with export to SOFA (AES69).</p>\n<p>It is for developers of microphone arrays on robots and other devices who have the CAD model of the body. The solver runs on a CPU (NumPy and SciPy, optionally Numba) or an NVIDIA GPU (CuPy), and the command-line dry run checks the mesh and estimates the memory and the run time before a run.</p>\n<p>The <a href=\"https://github.com/Kwon-Junhyeong/stl2bem#readme\">README</a> shows the usage, <a href=\"https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md\">docs/method.md</a> the equations and the cost, <a href=\"https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md\">docs/validation.md</a> the validation and the <a href=\"https://github.com/Kwon-Junhyeong/stl2bem/blob/main/CHANGELOG.md\">changelog</a> the changes of each version. Cite the DOI of the version you used; the <a href=\"https://doi.org/10.5281/zenodo.24376763\">concept DOI</a> identifies stl2bem across versions.</p>"
+  "description": "<p>stl2bem computes microphone array transfer functions and head-related transfer functions from a closed STL mesh and microphone positions. The boundary element solver models plane waves and point sources. The surface can be rigid or have a frequency-dependent impedance on all or part of the body.</p>\n<p>Use the results to compare array layouts, design beamformers and test direction finding. The solver runs on a CPU or an NVIDIA GPU and writes HDF5 or SOFA files. See the <a href=\"https://github.com/Kwon-Junhyeong/stl2bem#readme\">README</a>, <a href=\"https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md\">method</a> and <a href=\"https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md\">validation results</a>.</p>\n<p>Cite the DOI of the version you used. The <a href=\"https://doi.org/10.5281/zenodo.24376763\">concept DOI</a> identifies stl2bem across versions.</p>"
 }

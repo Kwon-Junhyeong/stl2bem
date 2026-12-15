@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+## 0.5.0 - 2026-12-15
+
+### Added
+
+- `solve_table` accepts [frequency-dependent surface impedance](docs/usage.md#surface-materials)
+  per material or a uniform `normalized_admittance` with field, element or corrected surface
+  receivers. Direct and iterative solves support double precision on the CPU and both
+  precisions on the GPU. The default remains a rigid boundary.
+- The CLI accepts `--impedance` for a uniform surface or `--materials` for an NPZ table.
+  The [pad example](examples/pad/run.py) compares microphone levels and phases with and without an absorptive pad.
+- `surface_receivers(..., resolve_seams=True)` uses the evaluation height to split the
+  correction between neighbouring triangles near a material interface on a flat face.
+
+### Changed
+
+- Large pressure tables use HDF5 chunks aligned with the frequency writes. The array
+  shape and indexing stay the same. Existing contiguous tables can still be resumed.
+
+### Fixed
+
+- The CLI omits directories from STL metadata and file reports. `mesh.info["stl_path"]`
+  holds the filename. Use [`stl2bem.clean_paths`](docs/usage.md#sharing-tables) to copy
+  older HDF5 tables before sharing them.
+
 ## 0.4.1 - 2026-12-14
 
 ### Changed

@@ -13,11 +13,14 @@ from __future__ import annotations
 import argparse
 import time
 from pathlib import Path
+from zipfile import BadZipFile
 
 import numpy as np
 
+from ._metadata import file_error, file_label
 from .backend import Backend
-from .bem_core import estimate_cost, solve_table, spherical_doa_grid, write_free_field
+from .bem_core import (_material_table, estimate_cost, solve_table, spherical_doa_grid,
+                       write_free_field)
 from .chief import chief_points
 from .panels import auto_panel_targets, load_mic_positions, map_to_elements, surface_receivers
 from .stl_io import build_mesh, valid_up_to_hz
@@ -60,8 +63,7 @@ def build_parser():
     """Argument parser of ``stl2bem``."""
     p = argparse.ArgumentParser(
         "stl2bem", formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        description="Compute the transfer functions of microphones on a rigid body from a closed "
-                    "STL mesh (BEM).")
+        description="Compute microphone transfer functions from a closed STL mesh (BEM).")
     g = p.add_argument_group("body")
     g.add_argument("--stl", required=True, help="closed STL surface of the body")
     g.add_argument("--units", required=True, choices=["m", "cm", "mm"],
@@ -76,6 +78,14 @@ def build_parser():
                         "wrong)")
     g.add_argument("--name", default=None,
                    help="body name in the output file (default: STL file name)")
+
+    g = p.add_argument_group("surface materials (default: rigid)")
+    choice = g.add_mutually_exclusive_group()
+    choice.add_argument("--impedance", type=complex,
+                        help="uniform surface impedance [Pa s/m], e.g. 600-150j")
+    choice.add_argument("--materials", help="NPZ with freqs and impedance, plus material_ids "
+                        "and centroids for mixed surfaces (see docs/usage.md)")
+    g.add_argument("--rho", type=float, help="air density [kg/m^3], required with impedance")
 
     g = p.add_argument_group("receivers")
     g.add_argument("--mics", default=None,
@@ -92,6 +102,8 @@ def build_parser():
                    help="largest allowed distance between a given receiver and the surface [m]")
     g.add_argument("--surface_offset", type=float, default=1e-9,
                    help="evaluation height above the surface [m]")
+    g.add_argument("--resolve_seams", action="store_true",
+                   help="split the surface correction near material seams on flat faces")
 
     g = p.add_argument_group("sources and frequencies")
     g.add_argument("--n_az", type=int, default=360,
@@ -131,10 +143,10 @@ def build_parser():
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
                    help="quadrature points for the smooth part of the kernel")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
-                   help="auto: GPU if it can be used, otherwise CPU")
+                   help="auto: CPU for impedance, otherwise GPU if available")
     g.add_argument("--precision", default=None, choices=["single", "double"],
-                   help="default: single")
-    g.add_argument("--dtype", default="c64", choices=["c64", "c128"],
+                   help="default: double for impedance, single for rigid bodies")
+    g.add_argument("--dtype", default=None, choices=["c64", "c128"],
                    help="older name of --precision")
     g.add_argument("--doa_chunk", type=_positive_int, default=4096,
                    help="directions solved at once (memory)")
@@ -170,18 +182,68 @@ def build_parser():
     return p
 
 
+def _load_materials(path, freqs, mesh):
+    """Check the frequency grid and triangle order before assigning material rows."""
+    with open(path, "rb") as stream:
+        data = np.load(stream, allow_pickle=False)
+        if not isinstance(data, np.lib.npyio.NpzFile):
+            raise ValueError("--materials expects an NPZ file")
+        with data:
+            keys = set(data.files)
+            required = {"freqs", "impedance"}
+            if keys != required and keys != required | {"material_ids", "centroids"}:
+                raise ValueError("expected freqs and impedance, plus both material_ids and "
+                                 "centroids for a mixed surface")
+            hz = data["freqs"]
+            if (hz.dtype.kind not in "iuf" or hz.shape != freqs.shape
+                    or not np.allclose(hz, freqs, rtol=1e-10, atol=1e-10)):
+                raise ValueError("freqs must match the FFT bins from --nfft and --fs, including DC")
+            if "material_ids" not in keys:
+                return data["impedance"], None
+            centers = data["centroids"]
+            if (centers.dtype.kind not in "iuf" or centers.shape != mesh.centroids.shape
+                    or not np.allclose(centers, mesh.centroids, rtol=0, atol=1e-12)):
+                raise ValueError("centroids do not match the final mesh in triangle order")
+            return data["impedance"], data["material_ids"]
+
+
 def main(argv=None):
     """Command line ``stl2bem``."""
     args = build_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except OSError as exc:
+        raise SystemExit(file_error(exc)) from None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def _run(args):
     t0 = time.time()
-    name = args.name or Path(args.stl).stem
+    stl_file = file_label(args.stl)
+    if args.name and file_label(args.name) != args.name:
+        raise SystemExit("--name must be a label without a directory")
+    name = args.name or Path(stl_file).stem
     if args.solver == "iterative" and args.formulation != "chief":
         raise SystemExit("--solver iterative solves the CHIEF formulation (or --no_chief), not "
                          "Burton-Miller")
     if args.solver == "iterative" and not 0 < args.tol < 1:
         raise SystemExit(f"--tol must lie between 0 and 1, not {args.tol:g}")
     use_chief = not args.no_chief and args.formulation == "chief"
-    precision = args.precision or ("double" if args.dtype == "c128" else "single")
+    coated = args.impedance is not None or args.materials is not None
+    if coated != (args.rho is not None):
+        raise SystemExit("supply --rho together with --impedance or --materials")
+    if args.resolve_seams and args.receivers != "surface":
+        raise SystemExit("--resolve_seams requires --receivers surface")
+    precision = args.precision or {"c64": "single", "c128": "double"}.get(args.dtype)
+    precision = precision or ("double" if coated else "single")
+    if coated:
+        if args.formulation != "chief" or args.integration != "analytic":
+            raise SystemExit("impedance requires --formulation chief and --integration analytic")
+        if args.backend == "auto":
+            args.backend = "numpy"
+        if precision == "single" and args.backend != "cupy":
+            raise SystemExit("single precision with impedance requires --backend cupy")
     if args.sofa:
         import importlib.util
         if importlib.util.find_spec("sofar") is None:
@@ -193,16 +255,29 @@ def main(argv=None):
     print(f"[stl2bem] {name}  (backend {bk.name}{note})")
     print("=" * 70)
 
-    try:
-        mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter,
-                          c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh)
-    except ValueError as e:
-        raise SystemExit(str(e))
+    mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter,
+                      c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh)
     if mesh.info["edge_mean_m"] <= 0:
         raise SystemExit("could not compute the element size")
 
     doa_grid, _, _ = spherical_doa_grid(args.n_az, args.n_el)
     freqs = np.fft.rfftfreq(args.nfft, 1.0 / args.fs)  # the bins of a real FFT, also for odd nfft
+    material = {}
+    if coated:
+        z, ids = args.impedance, None
+        try:
+            if args.materials is not None:
+                z, ids = _load_materials(args.materials, freqs, mesh)
+            table, labels, _ = _material_table(z, ids, args.rho, args.c_sound, freqs,
+                                                len(mesh.tris))
+        except OSError as exc:
+            raise SystemExit(f"surface materials: {file_error(exc)}") from None
+        except (EOFError, ValueError, BadZipFile) as exc:
+            raise SystemExit(f"surface materials: {exc}") from exc
+        material = dict(impedance=z, material_ids=ids, rho=args.rho)
+        print(f"  material : {len(table)} impedance row(s), {np.count_nonzero(labels)} of "
+              f"{len(labels)} triangles coated, {precision} precision")
+        print("  estimates exclude the extra work and storage for impedance")
     sources = None if args.source_distance is None else args.source_distance * doa_grid
     print(f"  doa      : {len(doa_grid)} ({args.n_az} x {args.n_el})"
           + (f", point sources at {args.source_distance:g} m" if sources is not None
@@ -234,7 +309,7 @@ def main(argv=None):
         mscale = ({"m": 1.0, "cm": 0.01, "mm": 0.001}[args.mic_units]
                   if args.mic_units else mesh.info["scale_to_m"])
         targets = load_mic_positions(args.mics, scale=mscale, shift=mesh.info["origin_shift"])
-        print(f"  mics     : {len(targets)} from {args.mics} (x{mscale:g})")
+        print(f"  mics     : {len(targets)} from {file_label(args.mics)} (x{mscale:g})")
     else:
         targets = auto_panel_targets(mesh, n=args.n_receivers)
         print(f"  mics     : {len(targets)} spread over the surface")
@@ -244,7 +319,8 @@ def main(argv=None):
         positions = mesh.centroids[panel_idx]
     elif args.receivers == "surface":
         receivers, rec_elem, _ = surface_receivers(targets, mesh, max_dist=args.max_receiver_dist,
-                                                   offset=args.surface_offset)
+                                                   offset=args.surface_offset,
+                                                   resolve_seams=args.resolve_seams)
         positions = receivers
     else:
         from .chief import points_inside
@@ -304,9 +380,11 @@ def main(argv=None):
         tag = ("burton-miller" if args.formulation == "burton-miller"
                else ("chief" if use_chief else "cbie"))
         dist = "" if sources is None else f"_r{args.source_distance:g}m"
+        if coated:
+            tag += "_impedance"
         out_path = out / (f"p_total_{name}_az{args.n_az}el{args.n_el}{dist}_{tag}_"
                           f"{len(positions)}receivers.h5")
-    print(f"  output   : {out_path}")
+    print(f"  output   : {file_label(out_path)}")
     for i, c in enumerate(positions):
         print(f"    receiver {i:>2d}: "
               f"({c[0] * 100:>+7.2f}, {c[1] * 100:>+7.2f}, {c[2] * 100:>+7.2f}) cm")
@@ -315,13 +393,13 @@ def main(argv=None):
         print("\n[dry_run] no solve.")
         return 0
 
-    meta = {"body_id": name, "mesh_type": "stl", "description": f"STL: {args.stl}",
+    meta = {"body_id": name, "mesh_type": "stl", "description": f"STL: {stl_file}",
             "n_az": args.n_az, "n_el": args.n_el, "fs": args.fs, "nfft": args.nfft,
             "n_chief": n_chief, "recenter": args.recenter, "formulation": args.formulation,
             "source_distance_m": -1.0 if sources is None else args.source_distance,
             **{k: (v.tolist() if isinstance(v, np.ndarray) else v)
                for k, v in mesh.info.items() if k != "stl_path"},
-            "stl_file": str(Path(args.stl).resolve()),
+            "stl_file": stl_file,
             **({"chief_rule": args.chief_rule} if args.chief_rule != "depth" else {})}
 
     solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
@@ -333,7 +411,8 @@ def main(argv=None):
                 budget_mb=args.budget_mb,
                 extra_metadata=meta, resume=args.resume,
                 adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
-                solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov)
+                solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov,
+                **material)
 
     written = [out_path]
     if args.free_field:
@@ -348,7 +427,8 @@ def main(argv=None):
     if args.sofa:
         from .sofa import write_sofa
         for h5 in written:
-            print(f"  sofa     : {write_sofa(h5, h5.with_suffix('.sofa'))}")
+            saved = write_sofa(h5, h5.with_suffix(".sofa"))
+            print(f"  sofa     : {file_label(saved)}")
     print(f"done ({time.time() - t0:.0f} s)")
     return 0
 

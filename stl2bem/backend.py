@@ -44,8 +44,7 @@ def gpu_available() -> tuple[bool, str]:
         float(_cp.abs(_cp.linalg.qr(a)[1]).sum())  # a kernel and cuSOLVER, as the solver uses them
         return True, ""
     except Exception as e:  # driver/runtime mismatch, missing libraries, ...
-        return False, (f"CuPy cannot use the GPU ({type(e).__name__}: "
-                       f"{str(e).splitlines()[0][:120]})")
+        return False, f"CuPy cannot use the GPU ({type(e).__name__})"
 
 
 # Householder QR on the GPU without forming Q (cuSOLVER geqrf and unmqr, cuBLAS trsm), for

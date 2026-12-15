@@ -100,6 +100,77 @@ Every source distance, receiver group and ka converges at observed orders 1.94-2
 receiver and per source gives the same stored table (direct solver, double precision) and tables 3.8 × 10⁻⁸ apart
 with the iterative solver (tolerance 10⁻⁸).
 
+## Sphere with two surface materials
+
+The [mixed sphere test](../tests/test_impedance.py) compares exterior pressures with an
+axisymmetric spherical wave expansion. The reference projects the boundary condition onto
+Legendre polynomials through degree 128, integrating each hemisphere separately. The incident
+wave comes from +z. Four receivers lie on the +x, +y, +z and −z axes at 1.5 times the radius.
+The error is the relative 2-norm of the four complex pressures. The mesh follows the equator.
+The CPU direct solver used double precision, four CHIEF points and seven-point quadrature.
+
+| ka | Northern β | Southern β | 88 elements | 336 elements | 1,312 elements |
+|---|---|---|---:|---:|---:|
+| 2 | 0.6 + 0.2j | 0 (rigid) | 3.497% | 0.890% | 0.223% |
+| 2 | 0.6 + 0.2j | 0.2 − 0.3j | 3.530% | 0.914% | 0.230% |
+| 1.5 | 0.3 − 0.2j | 0.2 + 0.4j | 3.506% | 0.895% | 0.225% |
+
+The automated test runs the first two mesh sizes. To include the third, use levels 1, 2 and 3
+in `test_mixed_sphere_convergence`. These checks use prescribed impedances.
+
+### Surface pressure
+
+For ka = 2 the [surface test](../tests/test_impedance.py) samples one face centre, one edge
+midpoint and one vertex in each hemisphere, plus an equatorial edge midpoint and vertex.
+Each mesh point is compared with the sphere at the same radial direction. The directions
+can change with refinement. The mixed reference uses the Legendre expansion on the surface.
+Increasing the maximum degree from 256 to 512 changed the pressure by less than 2 × 10⁻⁵
+of the incident amplitude at these points.
+
+| Relative 2-norm error at eight microphones | 88 elements | 336 elements | 1,312 elements |
+|---|---:|---:|---:|
+| Uniform β = 0.6 + 0.2j | 5.270% | 1.197% | 0.283% |
+| Same β in the north, rigid south | 4.501% | 0.991% | 0.238% |
+
+The largest absolute error at the equatorial edge and vertex of the finest mixed sphere
+was 0.332% of the incident amplitude. The automated test covers the first two meshes.
+
+### CPU iterative solver with impedance
+
+The [product tests](../tests/test_impedance.py) compare forward and conjugate transpose
+products against the assembled complex128 matrix for one, three and seven quadrature
+points. They also check the complex inner product and the near-field matrix including
+the single-layer diagonal. With a 320-element mixed sphere at 1,697.85, 1,715 and
+1,732.15 Hz, the relative difference between iterative and direct CHIEF tables was at
+most 1.70 × 10⁻⁹. On a 176-element box of thickness 3 mm at 500 and 2,000 Hz the
+largest difference was 2.30 × 10⁻⁸. Both checks used double precision, one-point
+quadrature, six incident directions, three surface microphones and a tolerance of 10⁻⁹.
+These comparisons hold the discretization fixed.
+
+### GPU solves with impedance
+
+For the sphere and thin box above, the largest relative differences from the CPU
+double-precision direct tables over both solve directions and all tested frequencies were
+
+| GPU solver | Sphere | Thin box |
+|---|---:|---:|
+| Direct, single | 7.21 × 10⁻⁷ | 7.84 × 10⁻⁶ |
+| Iterative, single, tolerance 10⁻⁵ | 5.73 × 10⁻⁶ | 2.02 × 10⁻⁴ |
+| Iterative, double, tolerance 10⁻⁹ | 1.70 × 10⁻⁹ | 2.30 × 10⁻⁸ |
+
+The GPU double-precision direct tables matched the CPU reference at the stored complex64
+precision. Tightening the single-precision iterative tolerance to 10⁻⁶ on the thin box
+reduced the largest relative difference to 2.43 × 10⁻⁵. The [GPU tests](../tests/test_gpu.py)
+also compare the matrix, near entries and products for all three quadrature rules.
+
+### Flat material interface
+
+The [seam test](../tests/test_impedance.py) moves a microphone in 1 nm steps from −100 to
++100 nm across x = 0 on a flat box face. The x > 0 half has β = 0.6 + 0.2j and the other
+half is rigid. With a 1 nm evaluation height, the largest change in complex pressure between
+successive samples was 0.0762 of the incident amplitude with zero-height weights and
+1.33 × 10⁻⁷ with `resolve_seams=True`. This measures continuity on a fixed mesh.
+
 ## Microphones on edges and vertices
 
 A box of 0.30 × 0.20 × 0.12 m has no exact solution, so the reference is a Richardson extrapolation of uniformly

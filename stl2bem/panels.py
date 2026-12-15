@@ -20,6 +20,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ._metadata import file_label
+
 
 def load_mic_positions(path: str | Path, scale: float = 1.0,
                        shift: np.ndarray | None = None) -> np.ndarray:
@@ -62,7 +64,7 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
                 rows.append(vals[:3])
         pts = np.asarray(rows, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) == 0:
-        raise ValueError(f"could not read microphone positions from {path}")
+        raise ValueError(f"could not read microphone positions from {file_label(path)}")
     pts = pts * scale
     return pts - shift if shift is not None else pts
 
@@ -281,7 +283,7 @@ def _points_into_triangle(q, u, tri, tol):
 
 
 def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-9,
-                      verbose: bool = True):
+                      verbose: bool = True, *, resolve_seams: bool = False):
     """Evaluation points and correction weights of microphones on the surface.
 
     Parameters
@@ -296,14 +298,18 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
         Height of the evaluation point above the surface [m].
     verbose : bool
         Print the distances and the number of microphones on edges and vertices.
+    resolve_seams : bool
+        Split the jump on a flat face using the solid angles at the actual evaluation
+        height. Useful near the interface between two materials. Keep this setting the
+        same when comparing coated and rigid surfaces.
 
     Returns
     -------
     points : ndarray, shape (R, 3)
         Evaluation points, `offset` outside the surface [m].
     weights : tuple of ndarray
-        ``(index, weight)``, both of shape (R, K): the elements that touch each surface point and
-        their weights w_j. Rows with fewer than K elements are padded with zero weights.
+        ``(index, weight)``, both of shape (R, K): touching elements and their weights w_j,
+        including nearby coplanar elements with `resolve_seams`. Short rows have zero padding.
     distance : ndarray, shape (R,)
         Distance of each given position from the surface [m].
 
@@ -331,6 +337,8 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
     normalized sum of the distinct normals of the touching elements. The sum S does not depend on
     that direction; only its split into the s_j does. See docs/method.md, "Discretization".
     """
+    if resolve_seams and (not np.isfinite(offset) or offset <= 0):
+        raise ValueError("resolve_seams requires a positive finite offset")
     pts, elem, dist = project_to_surface(points, mesh, max_dist=max_dist, offset=offset,
                                          verbose=verbose)
     v = mesh.verts[mesh.tris]
@@ -345,6 +353,20 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
         touch = np.nonzero(d <= tol)[0]
         if j not in touch:
             touch = np.append(touch, j)
+        if resolve_seams:
+            # Between the evaluation height and the local element size, the jump is
+            # shared by neighbours even when the projection lies on one triangle.
+            size = np.sqrt(2 * mesh.areas[j])
+            near = np.flatnonzero(d <= max(tol, np.sqrt(offset * size)))
+            if len(near) > 1 and np.all(np.abs(mesh.normals[near] - u0) < 1e-10):
+                separation = (a[near] - a[j]) @ u0
+                rounding = 64 * np.finfo(float).eps * max(size, np.abs(a[near]).max())
+                if np.all(np.abs(separation) <= rounding):
+                    angles = -solid_angle(x, a[near], b[near], c[near])
+                    if np.all(angles > 0):
+                        # S = 1/2 on a plane, so the weights must sum to one.
+                        rows.append((near, angles / angles.sum()))
+                        continue
         nt = mesh.normals[touch] / np.linalg.norm(mesh.normals[touch], axis=1, keepdims=True)
         bis = np.unique(np.round(nt, 9), axis=0).sum(axis=0)
         cands = [u0] + ([bis / np.linalg.norm(bis)] if np.linalg.norm(bis) > 1e-9 else [])
@@ -374,7 +396,7 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
     if verbose and K > 1:
         n_shared = sum(len(t) > 1 for t, _ in rows)
         n_body = sum(abs(w.sum() - 1.0) > 1e-9 for _, w in rows)
-        print(f"  receivers: {n_shared} of {len(rows)} lie on an element edge or vertex "
+        print(f"  receivers: {n_shared} of {len(rows)} use several elements "
               f"(up to {K} elements shared), {n_body} on an edge or vertex of the body"
               + (f", {n_moved} evaluated along the bisector of a concave edge or vertex"
                  if n_moved else ""))

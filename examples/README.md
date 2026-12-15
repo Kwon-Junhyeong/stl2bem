@@ -1,10 +1,11 @@
 # Examples
 
-Each example writes its numerical results with its scripts (`run.py` into `data/` and `results.json`; the benchmark
-scripts into their own JSON files).
+Run the examples from the repository root after installing stl2bem. Each example writes its
+results in its own folder by default.
 
 | folder | what |
 |---|---|
+| [pad](pad/run.py) | change in relative microphone level and phase when a pad covers half the top of a box. Run `python examples/pad/run.py` on the CPU. See [inputs and outputs](../docs/usage.md#absorptive-pad-example). |
 | [gallery](gallery) | six CAD objects from Fusion (star, toy boat, mug, wine bottle, bell, elbow pipe): pressure on a slice, on the surface, and inside the cavities over frequency |
 | [validation_sphere](validation_sphere) | rigid sphere against the exact series solution: field map, surface pressure at ka = 1, 3, 6, convergence with the element size, comparison with the original code |
 | [crosscheck_bempp](crosscheck_bempp) | the gallery meshes solved again with bempp-cl (Burton-Miller, P1 elements): field differences, surface levels, the two resonances. Needs `pip install bempp-cl` (separate environment recommended). `formulations.py` compares both stl2bem formulations with bempp-cl |

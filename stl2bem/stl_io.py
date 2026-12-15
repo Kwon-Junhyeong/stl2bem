@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ._metadata import file_label
+
 
 @dataclass
 class Mesh:
@@ -185,7 +187,7 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
     recenter : {"none", "bbox", "centroid"}
         Move the origin to the centre of the bounding box or to the centroid of the surface.
     source : str
-        Name recorded in ``info["stl_path"]``.
+        Source label recorded in ``info["stl_path"]`` without the directory.
 
     Returns
     -------
@@ -219,7 +221,7 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
     edge = np.linalg.norm(v[:, [1, 2, 0]] - v[:, [0, 1, 2]], axis=2)
     size = edge.max(axis=1)  # element size: its longest edge
     info = {
-        "stl_path": source, "units": "m", "scale_to_m": 1.0,
+        "stl_path": file_label(source), "units": "m", "scale_to_m": 1.0,
         "n_elements": len(tris), "n_verts": len(verts),
         "open_edges": open_edges, "winding_consistent": consistent,
         "n_degenerate_removed": n_degen,
@@ -292,9 +294,9 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
     if verbose:
         print_report(m, c=c, f_max=f_max)
     if m.info["open_edges"] and not allow_open:
-        raise ValueError(f"{path}: {m.info['open_edges']} open or non-manifold edges, the surface "
-                         f"is not closed. Repair it (e.g. stl2bem-prep) or allow it explicitly "
-                         f"(--allow_open_mesh).")
+        raise ValueError(f"{file_label(path)}: {m.info['open_edges']} open or non-manifold edges, "
+                         "the surface is not closed. Repair it (e.g. stl2bem-prep) or allow it "
+                         "explicitly (--allow_open_mesh).")
     return m
 
 
@@ -334,7 +336,7 @@ def valid_up_to_hz(mesh: Mesh, c: float = 343.0, per_wavelength: float = 6.0,
 def print_report(m: Mesh, c: float = 343.0, f_max: float = 8000.0):
     """Print the size, quality and valid frequency range of a mesh."""
     i = m.info
-    print(f"  STL      : {i['stl_path']}")
+    print(f"  STL      : {file_label(i['stl_path'])}")
     print(f"  units    : {i['units']} (x{i['scale_to_m']:g} -> m)")
     degen = (f"  ({i['n_degenerate_removed']} degenerate removed)" if i["n_degenerate_removed"]
              else "")

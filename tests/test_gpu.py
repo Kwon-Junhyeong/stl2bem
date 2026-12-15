@@ -15,6 +15,118 @@ def _box(n=8):
     return mesh_from_arrays(*box(0.3, 0.2, 0.15, n))
 
 
+@pytest.mark.parametrize("real", [np.float32, np.float64])
+@pytest.mark.parametrize("order", [1, 3, 7])
+def test_impedance_gpu_products(real, order):
+    """Check the assembly, self terms, ILU entries and both products against CPU quadrature."""
+    import cupy as cp
+    from stl2bem import mesh_from_arrays
+    from stl2bem.iterative import IterativeSystem
+    from stl2bem.kernels import Elements, add_single_layer, double_layer, single_layer_pairs
+    from stl2bem.shapes import icosphere
+    m = mesh_from_arrays(*icosphere(.1, 2))
+    n = len(m.tris)
+    k = 20.
+    d = 1j * k * np.choose(np.arange(n) % 3, [0, .6 + .2j, .2 - .4j])
+    pts = np.array([[0., 0., 0.], [.02, 0., 0.]])
+    targets = np.vstack((m.centroids, pts))
+    args = m.verts, m.tris, m.centroids, m.normals, m.areas, order
+    cpu = Elements(Backend("numpy"), *args, np.float64)
+    gpu = Elements(Backend("cupy"), *args, real)
+    cdt = np.complex64 if real == np.float32 else np.complex128
+    tol = 3e-6 if real == np.float32 else 1e-12
+    ref = double_layer(k, targets, cpu, np.complex128)
+    np.fill_diagonal(ref, .5)
+    add_single_layer(ref, k, targets, cpu, d, 16)
+    a = cp.empty(ref.shape, cdt, order="F")
+    for part in (slice(0, n), slice(n, None)):
+        double_layer(k, targets[part], gpu, cdt, out=a[part], exclude_self=part.start == 0)
+        add_single_layer(a[part], k, targets[part], gpu, d, 16)
+    a[cp.arange(n), cp.arange(n)] += .5
+    np.testing.assert_allclose(cp.asnumpy(a), ref, rtol=tol, atol=tol)
+    j = np.arange(n)
+    for i in (j, np.roll(j, 1)):
+        got = single_layer_pairs(k, gpu.centroids, gpu, i, j)
+        expected = single_layer_pairs(k, cpu.centroids, cpu, i, j)
+        np.testing.assert_allclose(got, expected, rtol=tol, atol=tol)
+    system = IterativeSystem(k, gpu, pts, cdt, coefficient=d)
+    rng = np.random.default_rng(42)
+    for cols in ((8, 9, 16, 17, 21) if order == 1 else (3,)):
+        x = rng.normal(size=(n, 2 * cols)).view(complex)
+        y = rng.normal(size=(len(targets), 2 * cols)).view(complex)
+        ax = cp.asnumpy(system.A(x))
+        ahy = cp.asnumpy(system.AH(y))
+        np.testing.assert_allclose(ax, ref @ x, rtol=tol, atol=tol)
+        np.testing.assert_allclose(ahy, ref.conj().T @ y, rtol=tol, atol=tol)
+        assert abs(np.vdot(ax, y) - np.vdot(x, ahy)) < tol * np.linalg.norm(ax) * np.linalg.norm(y)
+        assert system.chief_residual(x, ref @ x) < 10 * tol
+
+
+@pytest.mark.parametrize("precision", ["single", "double"])
+@pytest.mark.parametrize("point", [False, True])
+def test_impedance_gpu_tables(tmp_path, precision, point):
+    import h5py
+    from stl2bem import mesh_from_arrays, solve_table, surface_receivers
+    from stl2bem.shapes import icosphere
+    m = mesh_from_arrays(*icosphere(.1, 1))
+    rec, weights, _ = surface_receivers(m.verts[:3], m, verbose=False)
+    doa = np.vstack((np.eye(3), -np.eye(3)))
+    opts = dict(receivers=rec, receiver_elements=weights, use_chief=not point,
+                chief_points=np.vstack((np.zeros(3), .03 * np.eye(3))))
+    if point:
+        opts.update(sources=.5 * doa, normalized_admittance=.6 + .2j)
+    else:
+        opts.update(rho=1.2, impedance=[500., 450 - 80j, 620 + 110j],
+                    material_ids=(m.centroids[:, 2] > 0).astype(int))
+    path = tmp_path / "impedance.h5"
+
+    def run(backend, prec, solver, adjoint):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [0., 1000., 1715.],
+                    None if point else doa, path, precision=prec, backend=backend, solver=solver,
+                    adjoint=adjoint, tol=1e-5 if prec == "single" else 1e-10, verbose=False,
+                    **opts)
+        with h5py.File(path) as f:
+            assert f.attrs["backend"] == backend
+            if solver == "iterative":
+                assert f["solver_converged"][:][f["solver_iterations"][:] >= 0].all()
+            return f["p"][:]
+
+    ref = run("numpy", "double", "direct", False)
+    tol = 1e-4 if precision == "single" else 1e-6
+    for solver in ("direct", "iterative"):
+        for adjoint in (False, True):
+            got = run("cupy", precision, solver, adjoint)
+            np.testing.assert_allclose(got, ref, atol=tol, rtol=tol)
+
+
+def test_gpu_impedance_thin_box(tmp_path):
+    """With a thin wall the probe can switch the solver back to CHIEF least squares."""
+    import h5py
+    from stl2bem import mesh_from_arrays, solve_table, surface_receivers
+    from stl2bem.shapes import box
+    m = mesh_from_arrays(*box(.2, .1, .003, (8, 4, 1)))
+    rec, weights, _ = surface_receivers(m.verts[[1, 13, 20]], m, verbose=False)
+    path = tmp_path / "thin.h5"
+
+    def run(gpu):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500., 2000.],
+                    np.vstack((np.eye(3), -np.eye(3))), path, receivers=rec,
+                    receiver_elements=weights, backend="cupy" if gpu else "numpy",
+                    chief_points=[[0., 0., 0.], [.021, .012, 0.], [-.017, .017, 0.]],
+                    solver="iterative" if gpu else "direct", adjoint=False, tol=1e-6,
+                    precision="single" if gpu else "double", rho=1.2, verbose=False,
+                    impedance=1.2 * 343 / (.6 + .2j),
+                    material_ids=(m.centroids[:, 2] > 0).astype(int))
+        with h5py.File(path) as f:
+            if gpu:
+                assert f["solver_converged"][:].all()
+                assert (f["solver_krylov"][:] == b"lsqr").all()
+            return f["p"][:]
+
+    ref, got = run(False), run(True)
+    assert np.all(np.linalg.norm(got - ref, axis=(0, 1)) < 1e-4 * np.linalg.norm(ref, axis=(0, 1)))
+
+
 @pytest.mark.parametrize("real, integration, dyn_quad", [(np.float32, "analytic", 3),
                                                          (np.float64, "analytic", 7),
                                                          (np.float32, "centroid", 1)])

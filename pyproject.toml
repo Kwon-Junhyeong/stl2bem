@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stl2bem"
-version = "0.4.1"
-description = "BEM transfer functions of microphones on rigid bodies from STL meshes"
+version = "0.5.0"
+description = "Microphone transfer functions from STL meshes with rigid or impedance boundaries"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Junhyeong Kwon" }]
 keywords = ["acoustics", "boundary element method", "BEM", "microphone array", "array transfer function",
             "head-related transfer function", "steering vector", "array manifold", "direction of arrival", "CHIEF",
-            "adjoint", "GPU"]
+            "adjoint", "surface impedance", "GPU"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
