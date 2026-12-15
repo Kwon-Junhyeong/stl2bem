@@ -896,7 +896,8 @@ def test_surface_receiver_weights_on_faces_edges_and_vertices():
 
 
 @pytest.mark.parametrize("adjoint", [True, False])
-def test_corrected_value_on_an_edge_and_a_vertex_is_the_general_form(tmp_path, adjoint):
+@pytest.mark.parametrize("coated_top", [False, True])
+def test_corrected_value_on_an_edge_and_a_vertex_is_the_general_form(tmp_path, adjoint, coated_top):
     """On an edge or a vertex of the body the corrected value is (rep - sum_j s_j p_j) / (1 - S):
     rebuilt here from the plain representation at the same evaluation points and the element values
     of the touching elements.
@@ -904,6 +905,10 @@ def test_corrected_value_on_an_edge_and_a_vertex_is_the_general_form(tmp_path, a
     from stl2bem import surface_receivers
     m = mesh_from_arrays(*box(0.2, 0.1, 0.05, 4))
     rec, (idx, w), _ = surface_receivers(_box_edge_points(), m, verbose=False)
+    materials = {}
+    if coated_top:
+        materials = dict(rho=1.2, impedance=600 - 150j,
+                         material_ids=(m.normals[:, 2] > 0).astype(int))
     doa = np.array([[0.48, -0.62, 0.62], [-0.3, 0.2, -0.93]])
     doa /= np.linalg.norm(doa, axis=1, keepdims=True)
     pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
@@ -912,7 +917,7 @@ def test_corrected_value_on_an_edge_and_a_vertex_is_the_general_form(tmp_path, a
         fn = tmp_path / f"{name}.h5"
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [1500.0], doa, str(fn),
                     chief_points=pts, backend="numpy", precision="double", verbose=False,
-                    adjoint=adjoint, **kw)
+                    adjoint=adjoint, **materials, **kw)
         return load_table(fn).p[:, :, 0].astype(np.complex128)
     corr = table("corr", receivers=rec, receiver_elements=(idx, w))
     rep = table("rep", receivers=rec)
