@@ -54,6 +54,7 @@ def test_cli_file_labels(inputs, relative, monkeypatch, capsys):
 def test_file_errors(inputs, capsys):
     (inputs / "empty.csv").write_text("", encoding="utf-8")
     for args in (["--name", str(inputs / "body")],
+                 ["--materials", str(inputs / "missing.npz"), "--rho", "1.2"],
                  ["--stl", str(inputs / "missing.stl")],
                  ["--mics", str(inputs / "empty.csv")],
                  ["--mics", str(inputs / "missing.csv")]):
