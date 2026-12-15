@@ -1,9 +1,11 @@
-"""Double-layer matrix on the GPU in one CUDA kernel, one thread per (target, element) pair.
+"""GPU boundary matrices and matrix-free products.
 
 The kernel computes the quantities of ``kernels._fill_rows`` (the exact static part by the solid
 angle and the dynamic part G - G0 with the triangle rule, or the one-point centroid rule) in
 registers, without temporaries of size (tile x N x 3). The result is written straight into the
 output with its own strides, so the rows of a column-major system matrix are filled in place.
+For impedance boundaries the direct solver adds the single layer in place. The iterative
+products include it before conjugation, including on the diagonal.
 """
 from __future__ import annotations
 
@@ -230,13 +232,88 @@ __device__ __forceinline__ cplx entry(const rt xx, const rt xy, const rt xz, con
 #endif
 }
 
+#if IMPEDANCE
+// Edge contribution to the integral of 1/r. The signed distance is measured
+// in the triangle plane along the outward conormal of the oriented edge.
+__device__ __forceinline__ rt edge_term(rt ax, rt ay, rt az, rt bx, rt by, rt bz,
+                                         const Elem& e, rt height)
+{
+    rt u = bx - ax, v = by - ay, w = bz - az;
+    const rt len = SQRT(u*u + v*v + w*w);
+    u /= len; v /= len; w /= len;
+    const rt s = ax*(v*e.nz - w*e.ny) + ay*(w*e.nx - u*e.nz) + az*(u*e.ny - v*e.nx);
+    const rt radius = hypot(s, height);
+    if (radius == 0) return 0;
+    return s * (asinh((bx*u + by*v + bz*w)/radius) - asinh((ax*u + ay*v + az*w)/radius));
+}
+
+__device__ __forceinline__ rt triangle_static(const Elem& e, rt x, rt y, rt z)
+{
+    const rt ax = e.v0x-x, ay = e.v0y-y, az = e.v0z-z;
+    const rt bx = e.v1x-x, by = e.v1y-y, bz = e.v1z-z;
+    const rt cx = e.v2x-x, cy = e.v2y-y, cz = e.v2z-z;
+    const rt la = SQRT(ax*ax + ay*ay + az*az);
+    const rt lb = SQRT(bx*bx + by*by + bz*bz);
+    const rt lc = SQRT(cx*cx + cy*cy + cz*cz);
+    const rt den = la*lb*lc + (ax*bx + ay*by + az*bz)*lc
+                   + (ax*cx + ay*cy + az*cz)*lb + (bx*cx + by*cy + bz*cz)*la;
+    const rt h = fabs(ax*e.nx + ay*e.ny + az*e.nz);
+    const rt trip = fabs(ax*e.mx + ay*e.my + az*e.mz);
+    return edge_term(ax,ay,az,bx,by,bz,e,h) + edge_term(bx,by,bz,cx,cy,cz,e,h)
+           + edge_term(cx,cy,cz,ax,ay,az,e,h) - 2*h*ATAN2(trip, den);
+}
+
+__device__ __forceinline__ cplx single_layer(rt x, rt y, rt z, const Elem& e,
+                                              const rt* qw, rt k, rt cutoff2)
+{
+    const rt dx = x-e.cx, dy = y-e.cy, dz = z-e.cz;
+    const bool close = dx*dx + dy*dy + dz*dz <= cutoff2;
+    cplx val(0, 0);
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const rt a = x-e.q[3*q], b = y-e.q[3*q+1], c = z-e.q[3*q+2];
+        const rt r = SQRT(a*a + b*b + c*c);
+        rt sn, cs;
+        SINCOS(k*r, &sn, &cs);
+        // cos(kr)-1 loses its significant digits at a nearly coincident point.
+        if (close) cs = cs > 0 ? -sn*sn / ((rt)1 + cs) : cs - (rt)1;
+        val += qw[q] * (r == 0 ? cplx(0, -k) : cplx(cs, -sn)/r);
+    }
+    val *= e.area;
+    if (close) val += triangle_static(e, x, y, z);
+    return val / (rt)12.566370614359172;
+}
+
+// Add V diag(d) to a strided matrix, or return selected entries of V for the ILU.
+extern "C" __global__ void sl_entries(
+    const rt* x, const rt* v0, const rt* v1, const rt* v2, const rt* n2, const rt* nrm,
+    const rt* cen, const rt* area, const rt* qp, const rt* qw, const rt k, const long long N,
+    const rt* cutoff2, const cplx* d, const long long* rows, const long long* cols,
+    const long long count, const long long T, const long long st, const long long sj, cplx* out)
+{
+    const long long i = (long long)blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= count) return;
+    const long long j = cols ? cols[i] : (st == 1 ? i / T : i % N);
+    if (d && d[j] == cplx(0, 0)) return;
+    const long long t = rows ? rows[i] : (st == 1 ? i % T : i / N);
+    Elem e;
+    load_elem(e, v0, v1, v2, n2, nrm, cen, area, qp, j, N);
+    const cplx v = single_layer(x[3*t], x[3*t+1], x[3*t+2], e, qw, k, cutoff2[j]);
+    if (d) out[t*st + j*sj] += d[j]*v;
+    else out[i] = v;
+}
+#define MATERIAL_ARGS , const rt* cutoff2, const cplx* d
+#else
+#define MATERIAL_ARGS
+#endif
+
 extern "C" __global__ void dl_matvec(
     const rt* __restrict__ x, const long long T, const long long n_self, const rt diag,
     const rt* __restrict__ v0, const rt* __restrict__ v1, const rt* __restrict__ v2,
     const rt* __restrict__ n2, const rt* __restrict__ nrm, const rt* __restrict__ cen,
     const rt* __restrict__ area, const rt* __restrict__ qp, const rt* __restrict__ qw, const rt k,
     const long long N, const cplx* __restrict__ X, const int columns, const long long per,
-    cplx* __restrict__ part)
+    cplx* __restrict__ part MATERIAL_ARGS)
 {
     const int kc = FIXED_COLUMNS ? KC : columns;
     const long long t = (long long)blockDim.x * blockIdx.x + threadIdx.x;
@@ -260,6 +337,13 @@ extern "C" __global__ void dl_matvec(
                 load_elem(e, v0, v1, v2, n2, nrm, cen, area, qp, j, N);
                 a = entry(xx, xy, xz, e, qw, k);
             }
+#if IMPEDANCE
+            if (d[j] != cplx(0, 0)) {
+                if (t < n_self && t == j)
+                    load_elem(e, v0, v1, v2, n2, nrm, cen, area, qp, j, N);
+                a += d[j] * single_layer(xx, xy, xz, e, qw, k, cutoff2[j]);
+            }
+#endif
             const cplx* xj = X + j * kc;
 #pragma unroll
             for (int c = 0; c < KC; ++c)
@@ -280,7 +364,7 @@ extern "C" __global__ void dl_rmatvec(
     const rt* __restrict__ n2, const rt* __restrict__ nrm, const rt* __restrict__ cen,
     const rt* __restrict__ area, const rt* __restrict__ qp, const rt* __restrict__ qw, const rt k,
     const long long N, const cplx* __restrict__ Y, const int columns, const long long per,
-    cplx* __restrict__ part)
+    cplx* __restrict__ part MATERIAL_ARGS)
 {
     const int kc = FIXED_COLUMNS ? KC : columns;
     const long long j = (long long)blockDim.x * blockIdx.x + threadIdx.x;
@@ -298,6 +382,10 @@ extern "C" __global__ void dl_rmatvec(
         for (int c = 0; c < KC; ++c) sub[c] = cplx(0, 0);
         for (long long t = tb; t < te; ++t) {
             cplx a = (t < n_self && t == j) ? cplx(diag, 0) : entry(x[3 * t], x[3 * t + 1], x[3 * t + 2], e, qw, k);
+#if IMPEDANCE
+            if (d[j] != cplx(0, 0))
+                a += d[j] * single_layer(x[3*t], x[3*t+1], x[3*t+2], e, qw, k, cutoff2[j]);
+#endif
             a = conj(a);
             const cplx* yt = Y + t * kc;
 #pragma unroll
@@ -330,16 +418,63 @@ def fixed_product_width(columns, itemsize, integration, dyn_quad):
 
 
 @functools.lru_cache(maxsize=None)
-def _mf_kernels(real: str, nq: int, centroid: bool, kc: int, fixed: bool):
+def _mf_kernels(real: str, nq: int, centroid: bool, kc: int, fixed: bool, impedance=False):
     """Compiled forward and adjoint product kernels for one real type, rule and column count."""
     import cupy as cp
     names = {"float": ("sqrtf", "sincosf", "atan2f"), "double": ("sqrt", "sincos", "atan2")}[real]
     src = (_MF_SRC.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
            .replace("ATAN2", names[2]))
     defs = (f"#define NQ {nq}\n#define KC {kc}\n#define INNER {_MF_INNER}\n"
-            f"#define CENTROID {int(centroid)}\n#define FIXED_COLUMNS {int(fixed)}\n")
+            f"#define CENTROID {int(centroid)}\n#define FIXED_COLUMNS {int(fixed)}\n"
+            f"#define IMPEDANCE {int(impedance)}\n")
     mod = cp.RawModule(code=defs + src)
-    return mod.get_function("dl_matvec"), mod.get_function("dl_rmatvec")
+    kernels = mod.get_function("dl_matvec"), mod.get_function("dl_rmatvec")
+    return kernels + (mod.get_function("sl_entries"),) if impedance else kernels
+
+
+def _cutoff2(el):
+    """Squared distance for switching to the static integral on the GPU."""
+    import cupy as cp
+    if not hasattr(el, "_sl_cutoff2"):
+        distances = [cp.sum((v - el.centroids)**2, axis=1) for v in (el.v0, el.v1, el.v2)]
+        el._sl_cutoff2 = 64 * cp.maximum(cp.maximum(distances[0], distances[1]), distances[2])
+    return el._sl_cutoff2
+
+
+def _device_coefficients(el, coefficient):
+    import cupy as cp
+    dtype = cp.complex64 if el.real_dtype == np.float32 else cp.complex128
+    d = cp.asarray(coefficient, dtype=dtype)
+    return cp.ascontiguousarray(cp.broadcast_to(d, (el.n,)))
+
+
+def single_layer_gpu(k, x, el, out=None, coefficient=None, pairs=None):
+    """Add V diag(d) in place or return a host vector of selected V entries for the ILU."""
+    import cupy as cp
+    rdt = np.dtype(el.real_dtype)
+    real = "float" if rdt == np.float32 else "double"
+    dtype = cp.complex64 if rdt == np.float32 else cp.complex128
+    null = np.uint64(0)
+    if pairs is not None:
+        rows, cols = (cp.asarray(v, dtype=cp.int64, order="C") for v in pairs)
+        out = cp.empty(len(rows), dtype=dtype)
+        st = sj = 0
+        d = null
+    else:
+        if out.dtype != dtype:
+            raise ValueError("single-layer output must match the geometry precision")
+        rows = cols = null
+        d = _device_coefficients(el, coefficient)
+        st, sj = (s // out.itemsize for s in out.strides)
+    if out.size:
+        fn = _mf_kernels(real, len(el.qw), False, 1, False, True)[2]
+        fn(((out.size + 127) // 128,), (128,),
+           (cp.asarray(x, dtype=rdt, order="C"), el.v0, el.v1, el.v2, el.n2, el.normals,
+            el.centroids, el.areas, el.qp, cp.asarray(el.qw, dtype=rdt), rdt.type(k),
+            np.int64(el.n), _cutoff2(el), d, rows, cols, np.int64(out.size), np.int64(len(x)),
+            np.int64(st), np.int64(sj), out))
+    if pairs is not None:
+        return cp.asnumpy(out)
 
 
 @functools.lru_cache(maxsize=None)
@@ -350,7 +485,7 @@ def _sm_count() -> int:
 
 
 def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0,
-                           diag: float = 0.0, adjoint: bool = False):
+                           diag: float = 0.0, adjoint: bool = False, coefficient=None):
     """Product with the double-layer rows of the targets, without storing them.
 
     The matrix is A[t, j] = M[t, j], except A[t, t] = `diag` for t < `n_self`.
@@ -374,6 +509,8 @@ def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0
         Diagonal entry of those targets.
     adjoint : bool
         Multiply by A^H.
+    coefficient : complex or array, optional
+        Add V diag(coefficient) before conjugation, also on the diagonal.
 
     Returns
     -------
@@ -407,17 +544,18 @@ def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0
     centroid = integration == "centroid"
     fixed = fixed_product_width(m, cdt.itemsize, integration, nq)
     width = fixed or MF_COLUMNS
+    material = () if coefficient is None else (_cutoff2(el), _device_coefficients(el, coefficient))
     for c0 in range(0, m, width):
         c1 = min(m, c0 + width)
         kc = c1 - c0
         kcap = fixed or 1 << (kc - 1).bit_length()
-        fn = _mf_kernels(real, nq, centroid, kcap, fixed is not None)[int(adjoint)]
+        fn = _mf_kernels(real, nq, centroid, kcap, fixed is not None, bool(material))[int(adjoint)]
         Xc = cp.ascontiguousarray(X[:, c0:c1])
         part = cp.empty((splits, rows_out, kc), dtype=cdt)
         fn(((rows_out + _MF_THREADS - 1) // _MF_THREADS, splits), (_MF_THREADS,),
            (x, np.int64(T), np.int64(n_self), rdt.type(diag), el.v0, el.v1, el.v2, el.n2,
             el.normals, el.centroids, el.areas, el.qp, qw, rdt.type(k), np.int64(N), Xc,
-            np.int32(kc), np.int64(per), part))
+            np.int32(kc), np.int64(per), part, *material))
         out[:, c0:c1] = part.sum(axis=0) if splits > 1 else part[0]
         del part, Xc
     return out

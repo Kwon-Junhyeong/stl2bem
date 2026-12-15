@@ -1,11 +1,13 @@
-"""Products with the double-layer matrix on the CPU, compiled with Numba (optional dependency).
+"""CPU boundary products compiled with Numba (optional dependency).
 
 Each thread fills a tile of rows (A X) or of conjugated columns (A^H Y) and multiplies it by BLAS,
 so the outputs of the threads are disjoint. The entries are those of ``kernels._fill_rows`` with
-the analytic integration. The loop over the elements is vectorized: the geometry is passed as
+the analytic integration. To allow vectorization, the geometry is passed as
 arrays of shape (3, N), and atan2, sin and cos are branch-free polynomials (Cephes), whose error
 is a few units in the last place. The functions are generic in the precision; the polynomials and
-constants of float32 or float64 are chosen at compile time.
+constants of float32 or float64 are chosen at compile time. For impedance products the scratch
+vector v shares distances and phases with M. The cached near entries replace its quadrature
+values before multiplication by the source coefficients, including on the diagonal.
 """
 from __future__ import annotations
 
@@ -151,10 +153,10 @@ if nb is not None:
         si = u * u2 * (e3 - u2 * e30)
         nr = sr if u < small else one - cs - u * sn
         ni = si if u < small else sn - u * cs
-        return nr, ni
+        return nr, ni, sn, cs
 
     @nb.njit(**jit)
-    def _row(x0, x1, x2, k, V0, V1, V2, N2, NR, QP, wq, er, ei):
+    def _row(x0, x1, x2, k, V0, V1, V2, N2, NR, QP, wq, er, ei, v):
         """er + j ei = row of M for the target x (every element)."""
         one, zero, half, inv2pi, inv4pi, small, e8, e144, e3, e30 = _constants(x0)
         N = V0.shape[1]
@@ -172,23 +174,27 @@ if nb is not None:
             r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
             rn = r0 * NR[0, j] + r1 * NR[1, j] + r2 * NR[2, j]
             rs = r if r > zero else one
-            nr, ni = _dynamic(k * r)
+            nr, ni, sn, cs = _dynamic(k * r)
             w = wq[0, j] * (rn / rs) * inv4pi / (rs * rs)
             er[j] = _atan2(trip, den) * inv2pi + w * nr
             ei[j] = w * ni
+            if v is not None:
+                v[j] = complex(cs, -sn) * (wq[0, j] * inv4pi / rs)
         for q in range(1, QP.shape[0]):
             for j in range(N):
                 r0 = x0 - QP[q, 0, j]; r1 = x1 - QP[q, 1, j]; r2 = x2 - QP[q, 2, j]
                 r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
                 rn = r0 * NR[0, j] + r1 * NR[1, j] + r2 * NR[2, j]
                 rs = r if r > zero else one
-                nr, ni = _dynamic(k * r)
+                nr, ni, sn, cs = _dynamic(k * r)
                 w = wq[q, j] * (rn / rs) * inv4pi / (rs * rs)
                 er[j] += w * nr
                 ei[j] += w * ni
+                if v is not None:
+                    v[j] += complex(cs, -sn) * (wq[q, j] * inv4pi / rs)
 
     @nb.njit(**jit)
-    def _col(j, XT, k, V0, V1, V2, N2, NR, QP, wq, er, ei):
+    def _col(j, XT, k, V0, V1, V2, N2, NR, QP, wq, er, ei, v):
         """er + j ei = column j of M (every target)."""
         one, zero, half, inv2pi, inv4pi, small, e8, e144, e3, e30 = _constants(k)
         v00, v01, v02 = V0[0, j], V0[1, j], V0[2, j]
@@ -213,10 +219,12 @@ if nb is not None:
             r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
             rn = r0 * m0 + r1 * m1 + r2 * m2
             rs = r if r > zero else one
-            nr, ni = _dynamic(k * r)
+            nr, ni, sn, cs = _dynamic(k * r)
             w = wj * (rn / rs) * inv4pi / (rs * rs)
             er[t] = _atan2(trip, den) * inv2pi + w * nr
             ei[t] = w * ni
+            if v is not None:
+                v[t] = complex(cs, -sn) * (wj * inv4pi / rs)
         for q in range(1, QP.shape[0]):
             q0, q1, q2, wj = QP[q, 0, j], QP[q, 1, j], QP[q, 2, j], wq[q, j]
             for t in range(T):
@@ -224,43 +232,60 @@ if nb is not None:
                 r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
                 rn = r0 * m0 + r1 * m1 + r2 * m2
                 rs = r if r > zero else one
-                nr, ni = _dynamic(k * r)
+                nr, ni, sn, cs = _dynamic(k * r)
                 w = wj * (rn / rs) * inv4pi / (rs * rs)
                 er[t] += w * nr
                 ei[t] += w * ni
+                if v is not None:
+                    v[t] += complex(cs, -sn) * (wj * inv4pi / rs)
 
     @nb.njit(parallel=True, **jit)
-    def _forward(x, k, n_self, diag, tile, V0, V1, V2, N2, NR, QP, wq, X, out):
+    def _forward(x, k, n_self, diag, tile, V0, V1, V2, N2, NR, QP, wq, X, out, layer):
         T, N = x.shape[0], V0.shape[1]
         for c in nb.prange((T + tile - 1) // tile):
             t0 = c * tile
             t1 = min(T, t0 + tile)
             er = np.empty(N, x.dtype)
             ei = np.empty(N, x.dtype)
+            v = None if layer is None else np.empty(N, np.complex128)
             blk = np.empty((t1 - t0, N), X.dtype)
             for t in range(t0, t1):
-                _row(x[t, 0], x[t, 1], x[t, 2], k, V0, V1, V2, N2, NR, QP, wq, er, ei)
+                _row(x[t, 0], x[t, 1], x[t, 2], k, V0, V1, V2, N2, NR, QP, wq, er, ei, v)
                 for j in range(N):
                     blk[t - t0, j] = complex(er[j], ei[j])
                 if t < n_self:
                     blk[t - t0, t] = diag
+                if layer is not None:
+                    d, ptr, index, values = layer
+                    for i in range(ptr[t], ptr[t + 1]):
+                        v[index[i]] = values[i]
+                    for j in range(N):
+                        blk[t - t0, j] += v[j] * d[j]
             out[t0:t1] = np.dot(blk, X)
 
     @nb.njit(parallel=True, **jit)
-    def _adjoint(XT, k, n_self, diag, tile, V0, V1, V2, N2, NR, QP, wq, Y, out):
+    def _adjoint(XT, k, n_self, diag, tile, V0, V1, V2, N2, NR, QP, wq, Y, out, layer):
         T, N = XT.shape[1], V0.shape[1]
         for c in nb.prange((N + tile - 1) // tile):
             j0 = c * tile
             j1 = min(N, j0 + tile)
             er = np.empty(T, XT.dtype)
             ei = np.empty(T, XT.dtype)
+            v = None if layer is None else np.empty(T, np.complex128)
             blk = np.empty((j1 - j0, T), Y.dtype)
             for j in range(j0, j1):
-                _col(j, XT, k, V0, V1, V2, N2, NR, QP, wq, er, ei)
+                _col(j, XT, k, V0, V1, V2, N2, NR, QP, wq, er, ei, v)
                 for t in range(T):
                     blk[j - j0, t] = complex(er[t], -ei[t])
                 if j < n_self:
                     blk[j - j0, j] = diag
+                if layer is not None:
+                    d, ptr, index, values = layer
+                    if d[j] != 0:
+                        for i in range(ptr[j], ptr[j + 1]):
+                            v[index[i]] = values[i]
+                        for t in range(T):
+                            blk[j - j0, t] += (v[t] * d[j]).conjugate()
             out[j0:j1] = np.dot(blk, Y)
 
 
@@ -279,7 +304,7 @@ def _geometry(el):
 
 
 def double_layer_apply_cpu(k: float, x, el, X, n_self: int = 0, diag: float = 0.0,
-                           adjoint: bool = False, budget_mb: float = 256.0):
+                           adjoint: bool = False, budget_mb: float = 256.0, layer=None):
     """A X or A^H X with the compiled kernels; arguments as ``iterative.double_layer_apply``.
 
     `x` (T, 3) and `X` are NumPy arrays of the real and complex type of `el`. The tiles of all
@@ -291,7 +316,7 @@ def double_layer_apply_cpu(k: float, x, el, X, n_self: int = 0, diag: float = 0.
     long = T if adjoint else N
     tile = int(max(1, min(MAX_TILE, budget_mb * 2 ** 20 // (nb.get_num_threads() * long * X.itemsize))))
     out = np.empty((N if adjoint else T, X.shape[1]), X.dtype)
-    args = (rdt.type(k), int(n_self), X.dtype.type(diag), tile, *_geometry(el), X, out)
+    args = (rdt.type(k), int(n_self), X.dtype.type(diag), tile, *_geometry(el), X, out, layer)
     if adjoint:
         _adjoint(np.ascontiguousarray(x.T), *args)
     else:
