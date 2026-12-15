@@ -648,6 +648,27 @@ def test_command_line_needs_units(tmp_path):
         main(["--stl", str(tmp_path / "x.stl"), "--out", str(tmp_path)])
 
 
+def test_frequency_chunks_resume(tmp_path):
+    """A large direction grid can be read by receiver and resumed by frequency."""
+    import h5py
+    from stl2bem import spherical_doa_grid
+
+    mesh = mesh_from_arrays(*icosphere(0.05, 0))
+    grid, _, _ = spherical_doa_grid(512, 4)
+    path = tmp_path / "chunked.h5"
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [0., 400., 800.], grid, path)
+    opts = dict(panel_indices=[0, 1], backend="numpy", use_chief=False, verbose=False)
+    solve_table(*args, **opts)
+    with h5py.File(path, "r+") as f:
+        assert f["p"].chunks[-1] == 1
+        expected = f["p"][:]
+        f["freq_done"][1] = 0
+        f["p"][:, :, 1] = np.nan
+    solve_table(*args, resume=True, **opts)
+    np.testing.assert_array_equal(load_table(path).p, expected)
+
+
 def test_command_line(tmp_path):
     """The stl2bem command: dry run, then a small solve that writes a readable table."""
     from stl2bem import write_stl
