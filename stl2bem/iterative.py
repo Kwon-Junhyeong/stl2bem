@@ -6,7 +6,9 @@ directions) are computed on the fly from the entries of the direct assembly
 (``kernels.double_layer``): on the GPU by CUDA kernels that evaluate each entry and accumulate it
 into the product (``cuda_kernels.double_layer_apply_gpu``), on the CPU by tiles of rows that are
 assembled, multiplied and discarded (compiled by Numba if it is installed, ``cpu_kernels``). The
-memory is O((N + N_c) k) for k columns, not O(N^2).
+memory for the input and output vectors is O((N + N_c) k) for k columns. For impedance
+boundaries M includes V diag(jk beta), also in the preconditioner and CHIEF residual.
+The compiled CPU products cache the near entries of V for the active source columns.
 
 The least-squares problems are solved by LSQR (Paige & Saunders 1982) with all columns in lockstep,
 so that every product serves the k columns at once; a column leaves the products when it has
@@ -36,7 +38,8 @@ import time
 
 import numpy as np
 
-from .kernels import _dynamic_factor, double_layer
+from .kernels import (_dynamic_factor, _near_radii, add_single_layer, double_layer,
+                      single_layer_pairs)
 
 # near-field radius of the preconditioner, in mean element edges
 NEARFIELD_RADIUS = 2.0
@@ -117,9 +120,47 @@ def product_kernels(el, integration: str = "analytic") -> str:
     return "numba" if cpu_kernels.supported(el, integration) else "numpy"
 
 
+class _SingleLayer:
+    """Frequency-local coefficients and near entries of V, in the original element order."""
+
+    def __init__(self, k, targets, el, coefficient):
+        from scipy.spatial import cKDTree
+        from scipy.sparse import csc_matrix
+
+        self.d = np.broadcast_to(np.asarray(coefficient, np.complex128), (el.n,)).copy()
+        active = np.flatnonzero(self.d)
+        tree = cKDTree(targets)
+        radii = _near_radii(el)
+        # Build CSC in source order without holding all neighbour lists as Python objects.
+        counts = np.zeros(el.n, np.int64)
+        counts[active] = tree.query_ball_point(el.centroids[active], radii[active],
+                                                return_length=True)
+        ptr = np.r_[0, counts.cumsum()]
+        rows = np.empty(ptr[-1], np.int32 if len(targets) < 2**31 else np.int64)
+        values = np.empty(ptr[-1], complex)
+        for start in range(0, len(active), 1024):
+            j = active[start:start + 1024]
+            s = slice(ptr[j[0]], ptr[j[-1] + 1])
+            neighbours = tree.query_ball_point(el.centroids[j], radii[j])
+            rows[s] = np.concatenate(neighbours)
+            values[s] = single_layer_pairs(k, targets, el, rows[s], np.repeat(j, counts[j]))
+        self.near = csc_matrix((values, rows, ptr), shape=(len(targets), el.n))
+        self.buffers = {}
+
+    def arrays(self, count, adjoint):
+        """CSR for rows, CSC for conjugated columns, with or without CHIEF targets."""
+        key = count, adjoint
+        if key not in self.buffers:
+            a = self.near if count == self.near.shape[0] else self.near[:count]
+            a = a if adjoint else a.tocsr()
+            self.buffers[key] = self.d, a.indptr, a.indices, a.data
+        return self.buffers[key]
+
+
 def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "analytic",
                        n_self: int = 0, diag: float = 0.0, adjoint: bool = False,
-                       budget_mb: float = 256.0, fused: bool = True):
+                       budget_mb: float = 256.0, fused: bool = True, coefficient=None,
+                       layer=None):
     """Product with the double-layer rows of the targets, without storing them.
 
     The matrix is A[t, j] = M[t, j] (``kernels.double_layer``), except A[t, t] = `diag` for the
@@ -152,6 +193,11 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
         Use the compiled kernels: CUDA on the GPU, Numba on the CPU if it is installed (analytic
         integration). False uses tiles of rows assembled by ``kernels.double_layer``.
 
+    coefficient : complex or ndarray, optional
+        Add V diag(coefficient) after setting the double-layer diagonal.
+    layer : _SingleLayer, optional
+        Cached near entries for the leading rows of the same targets and coefficients.
+
     Returns
     -------
     Y : array of complex
@@ -160,17 +206,27 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
     bk, xp = el.bk, el.bk.xp
     x = bk.asarray(targets, dtype=el.real_dtype)
     X = xp.asarray(X, dtype=cdtype)
+    if coefficient is not None:
+        if (not bk.gpu and cdtype != np.complex128) or integration != "analytic":
+            raise ValueError("impedance products require analytic integration and double "
+                             "precision on the CPU")
+        if not bk.gpu and not np.any(coefficient):
+            coefficient = None
     if bk.gpu and fused:
         from .cuda_kernels import double_layer_apply_gpu, supported
         if supported(el, X):
             return double_layer_apply_gpu(k, x, el, X, integration, n_self=n_self, diag=diag,
-                                          adjoint=adjoint)
+                                          adjoint=adjoint, coefficient=coefficient)
     if fused and not bk.gpu:
         from . import cpu_kernels
         if cpu_kernels.supported(el, integration):
+            if coefficient is not None and layer is None:
+                layer = _SingleLayer(k, x, el, coefficient)
+            arrays = None if layer is None else layer.arrays(len(x), adjoint)
             with _one_blas_thread():
-                return cpu_kernels.double_layer_apply_cpu(k, x, el, X, n_self=n_self, diag=diag,
-                                                          adjoint=adjoint, budget_mb=budget_mb)
+                return cpu_kernels.double_layer_apply_cpu(
+                    k, x, el, X, n_self=n_self, diag=diag, adjoint=adjoint, budget_mb=budget_mb,
+                    layer=arrays)
     T, N = x.shape[0], el.n
     m = X.shape[1]
     out = xp.zeros((N if adjoint else T, m), dtype=cdtype)
@@ -181,6 +237,8 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
         if t0 < n_self:
             idx = xp.arange(t0, min(t1, n_self))
             blk[idx - t0, idx] = diag
+        if coefficient is not None:
+            add_single_layer(blk, k, x[t0:t1], el, coefficient, budget_mb / 2)
         if adjoint:
             out += blk.conj().T @ X[t0:t1]
         else:
@@ -263,7 +321,7 @@ def _one_blas_thread():
 class NearFieldILU:
     """Right preconditioner from the near-field part of the CBIE block 1/2 I + M.
 
-    The sparse matrix S holds A[i, j] for the given element pairs and the diagonal 1/2. Its
+    The sparse matrix S holds A[i, j] for the given element pairs and the full diagonal. Its
     incomplete LU factorization (scipy ``spilu``) is computed in double precision on the CPU.
 
     Parameters
@@ -280,6 +338,8 @@ class NearFieldILU:
         Integration of the kernel.
     drop_tol, fill_factor, ordering
         Settings of ``spilu``.
+    coefficient : complex or ndarray, optional
+        Single-layer multiplier jk beta for each source, including its self integral.
 
     Attributes
     ----------
@@ -292,7 +352,7 @@ class NearFieldILU:
     """
 
     def __init__(self, k, el, pairs, cdtype, integration="analytic", drop_tol=ILU_DROP_TOL,
-                 fill_factor=ILU_FILL_FACTOR, ordering=ILU_ORDERING):
+                 fill_factor=ILU_FILL_FACTOR, ordering=ILU_ORDERING, coefficient=None):
         import scipy.sparse as sp
         import scipy.sparse.linalg as spla
         t0 = time.perf_counter()
@@ -300,9 +360,15 @@ class NearFieldILU:
         rows, cols = pairs
         vals = pair_entries(k, el, rows, cols, cdtype, integration).astype(np.complex128)
         diag = np.arange(N)
-        S = sp.csc_matrix((np.concatenate([np.full(N, 0.5, np.complex128), vals]),
-                           (np.concatenate([diag, rows]), np.concatenate([diag, cols]))),
-                          shape=(N, N))
+        rows = np.concatenate([diag, rows])
+        cols = np.concatenate([diag, cols])
+        vals = np.concatenate([np.full(N, 0.5, np.complex128), vals])
+        if coefficient is not None:
+            d = np.broadcast_to(coefficient, (N,))
+            active = d[cols] != 0
+            v = single_layer_pairs(k, el.centroids, el, rows[active], cols[active])
+            vals[active] += v * d[cols[active]]
+        S = sp.csc_matrix((vals, (rows, cols)), shape=(N, N))
         self.nnz_per_row = S.nnz / max(N, 1)
         with _one_blas_thread():
             self.ilu = spla.spilu(S, drop_tol=drop_tol, fill_factor=fill_factor,
@@ -576,6 +642,8 @@ class IterativeSystem:
     krylov : {"lsqr", "gmres"}
         ``"lsqr"`` solves the least-squares system with the CHIEF rows. ``"gmres"`` solves the
         square CBIE rows only; the CHIEF rows are then used by `chief_residual` alone.
+    coefficient : complex or ndarray, optional
+        Single-layer multiplier jk beta, uniform or one value per source element.
 
     Attributes
     ----------
@@ -585,7 +653,7 @@ class IterativeSystem:
     """
 
     def __init__(self, k, el, chief, cdtype, integration="analytic", pairs=None, tol=1e-5,
-                 maxiter=1000, budget_mb=256.0, krylov="lsqr"):
+                 maxiter=1000, budget_mb=256.0, krylov="lsqr", coefficient=None):
         if krylov not in ("lsqr", "gmres"):
             raise ValueError(f"unknown krylov {krylov!r} (lsqr or gmres)")
         self.krylov = krylov
@@ -598,34 +666,40 @@ class IterativeSystem:
             [el.centroids, bk.asarray(chief, dtype=el.real_dtype)])
         self.M = int(self.targets.shape[0])
         self.tol, self.maxiter = float(tol), int(maxiter)
-        self.P = (NearFieldILU(k, el, pairs, cdtype, integration) if pairs is not None
-                  else Identity())
+        self.coefficient = coefficient if coefficient is not None and np.any(coefficient) else None
+        start = time.perf_counter()
+        self.layer = None
+        if self.coefficient is not None and product_kernels(el, integration) == "numba":
+            self.layer = _SingleLayer(k, self.targets, el, coefficient)
+        self.P = (NearFieldILU(k, el, pairs, cdtype, integration, coefficient=self.coefficient)
+                  if pairs is not None else Identity())
+        if bk.gpu and self.coefficient is not None:
+            from .cuda_kernels import _device_coefficients
+            self.coefficient = _device_coefficients(el, self.coefficient)
         self.stats = {"iterations": 0, "residual": 0.0, "converged": True, "products": 0,
-                      "setup_seconds": self.P.seconds}
+                      "setup_seconds": time.perf_counter() - start}
+
+    def _apply(self, targets, X, adjoint):
+        return double_layer_apply(
+            self.k, targets, self.el, X, self.cdt, self.integration, n_self=self.N, diag=0.5,
+            adjoint=adjoint, budget_mb=self.budget_mb, coefficient=self.coefficient,
+            layer=self.layer).astype(np.complex128)
 
     def A(self, X):
         """A X (M, m) for X (N, m), in complex128."""
-        return double_layer_apply(self.k, self.targets, self.el, X, self.cdt, self.integration,
-                                  n_self=self.N, diag=0.5,
-                                  budget_mb=self.budget_mb).astype(np.complex128)
+        return self._apply(self.targets, X, False)
 
     def AH(self, Y):
         """A^H Y (N, m) for Y (M, m), in complex128."""
-        return double_layer_apply(self.k, self.targets, self.el, Y, self.cdt, self.integration,
-                                  n_self=self.N, diag=0.5, adjoint=True,
-                                  budget_mb=self.budget_mb).astype(np.complex128)
+        return self._apply(self.targets, Y, True)
 
     def A_sq(self, X):
-        """(1/2 I + M) X, the product with the square CBIE rows."""
-        return double_layer_apply(self.k, self.el.centroids, self.el, X, self.cdt, self.integration,
-                                  n_self=self.N, diag=0.5,
-                                  budget_mb=self.budget_mb).astype(np.complex128)
+        """Product with the square CBIE rows."""
+        return self._apply(self.el.centroids, X, False)
 
     def AH_sq(self, Y):
-        """(1/2 I + M)^H Y."""
-        return double_layer_apply(self.k, self.el.centroids, self.el, Y, self.cdt, self.integration,
-                                  n_self=self.N, diag=0.5, adjoint=True,
-                                  budget_mb=self.budget_mb).astype(np.complex128)
+        """Conjugate transpose product with the square CBIE rows."""
+        return self._apply(self.el.centroids, Y, True)
 
     def restart(self, columns):
         """Restart length of GMRES, between 10 and 60.
@@ -647,7 +721,8 @@ class IterativeSystem:
         xp = self.xp
         b = xp.asarray(b, dtype=np.complex128)[self.N:]
         hx = double_layer_apply(self.k, self.targets[self.N:], self.el, x, self.cdt,
-                                self.integration, budget_mb=self.budget_mb).astype(np.complex128)
+                                self.integration, budget_mb=self.budget_mb,
+                                coefficient=self.coefficient).astype(np.complex128)
         num = xp.linalg.norm(hx - b, axis=0)
         den = xp.linalg.norm(b, axis=0)
         return float((num / xp.where(den > 0, den, 1)).max())

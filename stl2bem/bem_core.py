@@ -1,4 +1,4 @@
-"""BEM solver for a rigid body: tables of the total pressure at receivers.
+"""BEM solver for a rigid body or a body with locally reacting surfaces.
 
 Convention: engineering time dependence e^{+jwt}; p_inc = exp(+jk d.r) with d the unit vector
 towards the source; G = exp(-jkr) / (4 pi r); normals point out of the body. An FFT or STFT with
@@ -14,6 +14,8 @@ centroids and augmented with CHIEF rows M_c p = p_inc at interior points, solved
 to remove the irregular frequencies of the CBIE. The receivers are then evaluated with
 p(x) = p_inc(x) - (M p)(x) (see kernels.py), so they need not coincide with element centroids. Only
 the receiver rows are stored; the full surface solution never leaves the device.
+For element admittances beta, replace M by M + jk V diag(beta) in all three equations,
+where V is the single layer and beta is normalized by the characteristic impedance.
 """
 from __future__ import annotations
 
@@ -26,8 +28,8 @@ import numpy as np
 
 from ._metadata import file_label, table_attribute
 from .backend import Backend
-from .kernels import (Elements, double_layer, hypersingular, plane_waves, plane_waves_dn,
-                      point_sources, point_sources_dn)
+from .kernels import (Elements, add_single_layer, double_layer, hypersingular, plane_waves,
+                      plane_waves_dn, point_sources, point_sources_dn)
 
 C_SOUND = 343.0
 CONVENTION = ("engineering e^{+jwt}; p_inc = exp(+jk d.r), d = unit vector towards the source; "
@@ -70,7 +72,8 @@ _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", 
                    "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention",
                    "incidence", "formulation", "adjoint", "setup_sha256", "solve_seconds", "solver",
                    "solver_method", "solver_tol", "solver_maxiter", "preconditioner",
-                   "nearfield_radius_m", "krylov", "thin_fraction", "solver_kernels"}
+                   "nearfield_radius_m", "krylov", "thin_fraction", "solver_kernels",
+                   "normalized_admittance", "rho", "impedance", "material_ids"}
 
 
 # GPU memory per (element, direction) of a block of incident fields with their temporaries: plane
@@ -419,6 +422,44 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
 
 # Solver
 
+def _material_table(impedance, material_ids, rho, c, freqs, n):
+    """Validate Z (M, F) and element IDs (N,), and tabulate jk beta (F, M+1) including rigid."""
+    for name, value in (("rho", rho), ("c", c)):
+        value = np.asarray(value)
+        if (value.ndim or value.dtype.kind not in "iuf" or not np.isfinite(value)
+                or value <= 0):
+            raise ValueError(f"{name} must be a positive finite scalar")
+    if (freqs.ndim != 1 or not freqs.size or not np.all(np.isfinite(freqs))
+            or np.any(freqs < 0)):
+        raise ValueError("impedance requires finite nonnegative frequencies")
+    z = np.asarray(impedance)
+    if z.dtype.kind not in "iufc":
+        raise ValueError("impedance must contain numeric values in Pa s/m")
+    if z.ndim == 0:
+        z = np.full((1, len(freqs)), z, np.complex128)
+    elif z.ndim == 1:
+        z = z[None, :]
+    if z.ndim != 2 or not len(z) or z.shape[1] != len(freqs):
+        raise ValueError("impedance must be a scalar or have shape (F,) or (M, F)")
+    z = np.asarray(z, np.complex128)
+    if not np.isfinite(z).all() or (z.real < 0).any() or (z == 0).any():
+        raise ValueError("impedance must be finite and nonzero with nonnegative real part")
+    ids = np.ones(n, np.int64) if material_ids is None else np.asarray(material_ids)
+    if ids.shape != (n,) or ids.dtype.kind not in "iu":
+        raise ValueError("material_ids must give one integer per final triangle")
+    if (ids < 0).any() or (ids > len(z)).any():
+        raise ValueError(f"material_ids must be in [0, {len(z)}] (0 is rigid)")
+    ids = np.array(ids, np.int64, copy=True)
+    if not np.bincount(ids, minlength=len(z) + 1)[1:].all():
+        raise ValueError("material_ids must use every row of impedance")
+    coeff = np.zeros((len(freqs), len(z) + 1), np.complex128)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        coeff[:, 1:] = (2j * np.pi * freqs[:, None] * float(rho)) / z.T
+    if not np.isfinite(coeff).all():
+        raise ValueError("impedance gives a nonfinite boundary coefficient")
+    return z, ids, coeff
+
+
 def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_path,
                 receivers=None, panel_indices=None, receiver_elements=None,
                 chief_points=None, use_chief=True,
@@ -426,7 +467,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 integration="analytic", dyn_quad=1, budget_mb=256.0,
                 extra_metadata=None, resume=False, verbose=True, sources=None, formulation="chief",
                 adjoint="auto", solver="direct", tol=1e-5, maxiter=None, krylov="auto",
-                chief_rule="depth"):
+                chief_rule="depth", normalized_admittance=0.0, *, impedance=None,
+                material_ids=None, rho=None):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -505,6 +547,21 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         ``CHIEF_RESIDUAL_MAX``.
     chief_rule : {"depth", "parts"}
         Rule for the number of automatic CHIEF points (see `stl2bem.chief_points`).
+    normalized_admittance : complex
+        Uniform, frequency-independent beta = rho*c/Z, with Z defined using velocity into
+        the body. Zero gives the rigid boundary. Nonzero beta requires analytic integration
+        and either double precision on NumPy or single or double precision on CuPy.
+    impedance : complex or array_like, shape (F,) or (M, F), optional
+        Surface impedance Z [Pa s/m] for velocity into the body. A scalar applies at all
+        frequencies. Each row gives one material in the exact order of `freqs`, without
+        interpolation. Values must be finite, nonzero and have nonnegative real part.
+        Requires `rho` and the same solver settings as nonzero `normalized_admittance`.
+        Supply only one of these two boundary descriptions.
+    material_ids : array_like of int, shape (N,), optional
+        One ID per final triangle in `tris`. Zero denotes rigid, 1 through M select rows
+        of `impedance` in order. All rows must be used. Defaults to 1 for a single material.
+    rho : float, optional
+        Positive fluid density [kg/m^3] for `impedance`.
 
     Returns
     -------
@@ -533,6 +590,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     value is (p_inc - M p)(x) / (1 - S) - sum_j s_j p_j / (1 - S), which is second-order accurate
     at smooth points. With the weights w_j = s_j / (1 - S) of `surface_receivers` it reads
     (1 + sum_j w_j) (p_inc - M p)(x) - sum_j w_j p_j; one element per receiver means weight 1.
+    With surface impedance, M here includes the single layer V diag(jk beta). This term
+    is continuous through the surface, so only the double layer supplies the jump weights.
 
     The receiver values are linear in the surface solution, t x with t (R, N) and x = A^+ b. Per
     direction every right-hand side b is solved, O(N^2) each. Per receiver the transposed system
@@ -541,10 +600,38 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
 
     See docs/method.md for the formulation, the CHIEF points and the iterative solver.
     """
+    if np.ndim(normalized_admittance) != 0:
+        raise ValueError("normalized_admittance must be a scalar")
+    try:
+        beta = complex(normalized_admittance)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("normalized_admittance must be a complex scalar") from exc
+    if not np.isfinite(beta) or beta.real < 0:
+        raise ValueError("normalized_admittance must be finite with nonnegative real part")
+    if impedance is not None and np.iscomplexobj(freqs):
+        raise ValueError("impedance requires real frequencies")
+    freqs = np.asarray(freqs, np.float64)
+    if impedance is not None:
+        if beta:
+            raise ValueError("give impedance or normalized_admittance, not both")
+        z, ids, coeff = _material_table(impedance, material_ids, rho, c, freqs, len(tris))
+        uniform = np.all(ids == 1)
+    elif material_ids is not None or rho is not None:
+        raise ValueError("material_ids and rho require impedance")
+    if beta or impedance is not None:
+        if (backend not in ("numpy", "auto", "cupy") or precision not in ("single", "double")
+                or (precision != "double" and backend != "cupy")
+                or formulation != "chief" or integration != "analytic"):
+            raise ValueError("impedance or normalized_admittance requires CBIE, analytic "
+                             "integration and double precision unless backend='cupy'")
+        if backend == "auto":
+            backend = "numpy"
     if int(doa_chunk) < 1:
         raise ValueError(f"doa_chunk must be a positive integer, not {doa_chunk!r}")
     if (receivers is None) == (panel_indices is None):
         raise ValueError("give exactly one of receivers= or panel_indices=")
+    if receiver_elements is not None and receivers is None:
+        raise ValueError("receiver_elements requires receivers")
     if formulation not in ("chief", "burton-miller"):
         raise ValueError(f"unknown formulation {formulation!r} (chief or burton-miller)")
     if solver not in ("direct", "iterative"):
@@ -577,7 +664,6 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     bk = Backend(backend)
     xp = bk.xp
     rdt, cdt = (np.float32, np.complex64) if precision == "single" else (np.float64, np.complex128)
-    freqs = np.asarray(freqs, np.float64)
     if sources is not None:
         sources = np.atleast_2d(np.asarray(sources, np.float64))
         r0 = np.linalg.norm(sources, axis=1)
@@ -604,14 +690,18 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             mode = "surface"  # corrected representation, see the Notes of the docstring
             if isinstance(receiver_elements, tuple):
                 # (index (R, K), weight (R, K)) of panels.surface_receivers
-                r_idx = np.asarray(receiver_elements[0], np.int64)
+                r_idx = np.asarray(receiver_elements[0])
                 r_w = np.asarray(receiver_elements[1], np.float64)
             else:  # one element per receiver
-                r_idx = np.asarray(receiver_elements, np.int64)[:, None]
+                r_idx = np.asarray(receiver_elements)[..., None]
                 r_w = np.ones(r_idx.shape)
-            if r_idx.shape[0] != len(positions) or r_idx.shape != r_w.shape:
+            if (r_idx.ndim != 2 or r_idx.shape[0] != len(positions) or r_idx.shape[1] == 0
+                    or r_idx.shape != r_w.shape):
                 raise ValueError("receiver_elements: one element index (or index/weight row) per "
                                  "receiver")
+            if r_idx.dtype.kind not in "iu" or (r_idx < 0).any() or (r_idx >= N).any():
+                raise ValueError(f"receiver_elements out of range [0, {N})")
+            r_idx = r_idx.astype(np.int64, copy=False)
             # 1 / (1 - S): 2 on a face, more on an edge or a vertex
             r_scale = 1.0 + r_w.sum(axis=1)
             if not np.all(np.isfinite(r_scale)) or (r_scale < 1).any():
@@ -709,20 +799,23 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         el_rec = el
     rec64 = bk.asarray(positions, dtype=np.float64)
 
-    def receiver_matrix(k, r0=0, r1=None):
-        """Rows r0:r1 of the double-layer matrix of the receivers, in the type of the solver."""
-        return double_layer(k, rec64[r0:r1], el_rec, np.complex128 if el_rec is not el else cdt,
-                            integration, budget_mb=budget_mb).astype(cdt, copy=False)
+    def receiver_matrix(k, coefficient, r0=0, r1=None):
+        """Rows r0:r1 of the boundary operator at the receivers."""
+        rows = double_layer(k, rec64[r0:r1], el_rec, np.complex128 if el_rec is not el else cdt,
+                            integration, budget_mb=budget_mb)
+        if coefficient is not None:
+            add_single_layer(rows, k, rec64[r0:r1], el_rec, coefficient, budget_mb)
+        return rows.astype(cdt, copy=False)
 
     buf = np.empty((R, n_doa), dtype=np.complex64)
 
-    def receiver_rows(k):
+    def receiver_rows(k, coefficient=None):
         """Rows t (R, N): the receiver values are c_inc * p_inc(receivers) + t @ solution."""
         if mode == "element":
             t = xp.zeros((R, N), dtype=cdt)
             t[xp.arange(R), pidx_g] = 1
         else:
-            t = -receiver_matrix(k)
+            t = -receiver_matrix(k, coefficient)
             if mode == "surface":
                 t *= scale_g[:, None]
                 for kk in range(ridx_g.shape[1]):
@@ -751,7 +844,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             buf[:, d0:d1] = bk.asnumpy(out).astype(np.complex64)
             del out
 
-    def solve_iterative(k):
+    def solve_iterative(k, coefficient):
         """Solve one frequency with the matrix-free solver, fill buf and return the statistics.
 
         GMRES solves the square CBIE rows. With CHIEF points it first solves a probe field and
@@ -762,7 +855,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         method = krylov_used
         system = IterativeSystem(k, el, chief_g if use_chief else None, cdt, integration,
                                  pairs=nf_pairs, tol=tol, maxiter=maxiter, budget_mb=budget_mb,
-                                 krylov=method)
+                                 krylov=method, coefficient=coefficient)
         chief_res = float("nan")
         if method == "gmres" and use_chief:
             bp = probe_field(k, el.centroids, chief_g, cdt, xp)
@@ -776,7 +869,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 method = system.krylov = "lsqr"
         system.stats.update(krylov=method, chief_residual=chief_res)
         if adjoint:
-            W = system.adjoint(receiver_rows(k)).astype(cdt, copy=False)
+            W = system.adjoint(receiver_rows(k, coefficient)).astype(cdt, copy=False)
             # directions at a time: their incident fields (N + N_c + R values each, and 88 bytes per
             # element for the double-precision differences of point sources) fit budget_mb, so that
             # the memory stays O(N)
@@ -808,7 +901,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 # the receiver rows from double-precision geometry, as for the direct solver
                 rdl = double_layer_apply(k, rec64, el_rec, sol,
                                          np.complex128 if el_rec is not el else cdt, integration,
-                                         budget_mb=budget_mb)
+                                         budget_mb=budget_mb, coefficient=coefficient)
                 out = incident(k, rec_g, d0, d1) - rdl.astype(cdt, copy=False)
                 del rdl
                 if mode == "surface":
@@ -835,6 +928,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         arrays += [("receiver_index", r_idx, np.int64), ("receiver_weight", r_w, rdt)]
     if mode == "element":
         arrays.append(("panel_indices", panel_indices, np.int64))
+    if impedance is not None:
+        arrays += [("rho", rho, np.float64), ("impedance", z, np.complex128),
+                   ("material_ids", ids, np.int64)]
     for name, a, dt in arrays:
         a = np.ascontiguousarray(np.asarray(a, dtype=dt), dtype=np.dtype(dt).newbyteorder("<"))
         sha.update(f"{name}:{a.dtype.str}:{a.shape};".encode())
@@ -888,6 +984,12 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 "incidence": incidence, "formulation": formulation, "adjoint": bool(adjoint),
                 "setup_sha256": setup_sha,
             })
+            if beta:
+                f.attrs["normalized_admittance"] = beta
+            if impedance is not None:
+                f.attrs["rho"] = float(rho)
+                f.create_dataset("impedance", data=z).attrs["units"] = "Pa s/m"
+                f.create_dataset("material_ids", data=ids)
             if iterative:
                 f.attrs.update({"solver": "iterative", "solver_method": krylov_used.upper(),
                                 "solver_tol": float(tol), "solver_maxiter": maxiter,
@@ -925,7 +1027,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                                  "receivers cannot be checked; start a new file")
             if old != setup_sha:
                 raise ValueError("cannot resume: the mesh, CHIEF points, receivers, frequencies, "
-                                 "directions or sources, speed of sound or solver settings "
+                                 "directions or sources, speed of sound, materials or settings "
                                  "(dyn_quad, solves per receiver or direction, direct or iterative "
                                  "solver and its tolerance) differ from the existing table")
             if verbose and any(isinstance(v, (str, bytes)) and table_attribute(k, v) != v
@@ -957,8 +1059,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 f["freq_done"][i] = 1
                 continue
             k = 2.0 * np.pi * freq / c
+            coefficient = 1j * k * beta if beta else None
+            if impedance is not None:
+                coefficient = coeff[i, 1] if uniform else coeff[i, ids]
             if iterative:
-                stats = solve_iterative(k)
+                stats = solve_iterative(k, coefficient)
                 p_dset[:, :, i] = buf
                 for key in ("iterations", "residual", "products", "converged", "krylov",
                             "chief_residual"):
@@ -979,6 +1084,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             double_layer(k, cen_g, el, cdt, integration, exclude_self=True, budget_mb=budget_mb,
                          out=A[:N])
             A[xp.arange(N), xp.arange(N)] += 0.5
+            if coefficient is not None:
+                add_single_layer(A[:N], k, cen_g, el, coefficient, budget_mb)
             # k = 0 (point source, DC): the CBIE is unique
             alpha = (-1j / k) if (bm and k > 0) else None
             if alpha is not None:
@@ -988,6 +1095,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 del H
             if use_chief:
                 double_layer(k, chief_g, el, cdt, integration, budget_mb=budget_mb, out=A[N:])
+                if coefficient is not None:
+                    add_single_layer(A[N:], k, chief_g, el, coefficient, budget_mb)
                 fac = bk.lstsq_factor(A)
                 del A
             else:
@@ -997,7 +1106,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 # receiver values = c_inc * p_inc(receivers) + t @ solution with t (R, N), so with
                 # W = t A^+ (t A^-1 for the square system) every direction costs a product W b and
                 # not a solve
-                t = receiver_rows(k)
+                t = receiver_rows(k, coefficient)
                 if use_chief:
                     W = bk.lstsq_adjoint(fac, t).astype(cdt, copy=False)
                     del fac
@@ -1022,7 +1131,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             # rows in complex128
             r_step = max(1, int(budget_mb * 2 ** 20 // (N * 16))) if needs_m else R
             r_chunks = [(r0, min(r0 + r_step, R)) for r0 in range(0, R, r_step)]
-            Mrec = receiver_matrix(k) if needs_m and len(r_chunks) == 1 else None
+            Mrec = receiver_matrix(k, coefficient) if needs_m and len(r_chunks) == 1 else None
 
             for d0 in range(0, n_doa, doa_chunk):
                 d1 = min(d0 + doa_chunk, n_doa)
@@ -1038,7 +1147,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 if not needs_m:
                     buf[:, d0:d1] = bk.asnumpy(sol[pidx_g, :]).astype(np.complex64)
                 for r0, r1 in (r_chunks if needs_m else []):
-                    Mc = Mrec if Mrec is not None else receiver_matrix(k, r0, r1)
+                    Mc = Mrec if Mrec is not None else receiver_matrix(k, coefficient, r0, r1)
                     out = incident(k, rec_g[r0:r1], d0, d1) - Mc @ sol
                     if mode == "surface":
                         out = scale_g[r0:r1, None] * out
