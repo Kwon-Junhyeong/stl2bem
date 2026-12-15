@@ -1,6 +1,6 @@
-"""Reference solutions for a rigid sphere: plane waves and point sources.
+"""Reference solutions for spherical scatterers.
 
-Physics form (e^{-iwt}, incident wave exp(i k u.r), u the direction of propagation):
+Rigid sphere (e^{-iwt}, incident wave exp(i k u.r), u the direction of propagation):
 
     p = sum_n (2n + 1) i^n [j_n(kr) - j_n'(ka) / h_n'(ka) h_n(kr)] P_n(cos gamma),
 
@@ -135,6 +135,37 @@ def rigid_sphere(k: float, a: float, points, doa) -> np.ndarray:
         coef = (2 * n + 1) * (1j ** n)
         out[~on] = np.einsum("n,np,npd->pd", coef, radial, P[:, ~on])
     return np.conj(out)
+
+
+def impedance_sphere(k, a, points, doa, normalized_admittance):
+    """Plane-wave pressure on or outside a sphere with constant beta = rho*c/Z."""
+    beta = complex(normalized_admittance)
+    if not np.isfinite(beta) or beta.real < 0 or a <= 0 or k < 0:
+        raise ValueError("expected a positive radius, nonnegative k and finite passive beta")
+    points = np.atleast_2d(np.asarray(points, np.float64))
+    doa = np.atleast_2d(np.asarray(doa, np.float64))
+    r = np.linalg.norm(points, axis=1)
+    if (r < a * (1 - 1e-12)).any():
+        raise ValueError("points inside the sphere")
+    p = np.exp(1j * k * (points @ doa.T))
+    if k == 0:
+        return p
+    mu = (points / r[:, None]) @ doa.T
+    z = k * a
+    n = np.arange(_n_terms(z) + 1)
+    # Outgoing h^(2) for exp(+i omega t), with dp/dn = ik beta p on the sphere.
+    with np.errstate(invalid="ignore", over="ignore"):
+        den = _hankel(n, z, True).conj() - 1j * beta * _hankel(n, z).conj()
+    bad = np.flatnonzero(~np.isfinite(den))
+    count = int(bad[0]) if bad.size else len(n)
+    m = n[:count]
+    num = spherical_jn(m, z, True) - 1j * beta * spherical_jn(m, z)
+    coef = -(2 * m + 1) * 1j ** m * num / den[:count]
+    radial = coef[:, None] * _hankel(m[:, None], k * r[None]).conj()
+    _check_dropped(np.abs(radial).max(axis=1), count, len(n))
+    for order, term in zip(m, radial):
+        p += term[:, None] * eval_legendre(order, mu)
+    return p
 
 
 def rigid_sphere_point(k: float, a: float, points, sources) -> np.ndarray:
