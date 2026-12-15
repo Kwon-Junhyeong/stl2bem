@@ -26,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._metadata import file_error, file_label, table_attribute
 from .analysis import Table, load_table
 
 COMMENT = ("Transfer functions computed by the boundary element method (stl2bem). Data[m, r, n] is "
@@ -69,7 +70,8 @@ def to_sofa(table, title: str = "", author_contact: str = "", organization: str 
     dist = np.ones_like(az) if t.sources is None else np.linalg.norm(t.sources, axis=1)
     s.SourcePosition = np.column_stack([az, el, dist])
     s.ReceiverPosition = np.asarray(t.positions, np.float64)
-    s.GLOBAL_Title = title or str(t.attrs.get("body_id", "stl2bem table"))
+    body = str(t.attrs.get("body_id", "stl2bem table"))
+    s.GLOBAL_Title = title or table_attribute("body_id", body)
     s.GLOBAL_Comment = COMMENT + (COMMENT_PLANE if t.sources is None else COMMENT_POINT)
     s.GLOBAL_Origin = f"stl2bem {__version__}"
     s.GLOBAL_History = "; ".join(
@@ -116,7 +118,9 @@ def main(argv=None):
     src = Path(argv[0])
     dst = Path(argv[1]) if len(argv) > 1 else src.with_suffix(".sofa")
     try:
-        print(f"wrote {write_sofa(src, dst)}")
+        print(f"wrote {file_label(write_sofa(src, dst))}")
+    except OSError as exc:
+        raise SystemExit(file_error(exc)) from None
     except ImportError as e:  # sofar missing: one line instead of a traceback
         raise SystemExit(str(e))
     return 0

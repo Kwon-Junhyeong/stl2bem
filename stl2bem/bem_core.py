@@ -24,6 +24,7 @@ import time
 import h5py
 import numpy as np
 
+from ._metadata import file_label, table_attribute
 from .backend import Backend
 from .kernels import (Elements, double_layer, hypersingular, plane_waves, plane_waves_dn,
                       point_sources, point_sources_dn)
@@ -372,7 +373,7 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
     c : float
         Speed of sound [m/s].
     extra_metadata : dict, optional
-        Attributes added to the file.
+        Attributes added to the file. Standard file labels omit directories.
     freq_chunk : int
         Frequencies computed at once.
     verbose : bool
@@ -410,9 +411,9 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
                         "n_panels": N, "n_doa": G, "n_freq": F, "c_sound": c,
                         "convention": CONVENTION + " Free field: p = p_inc (no body)."})
         for key, val in (extra_metadata or {}).items():
-            f.attrs[key] = val
+            f.attrs[key] = table_attribute(key, val)
     if verbose:
-        print(f"[FF ] saved free-field table: {out_h5_path} "
+        print(f"[FF ] saved free-field table: {file_label(out_h5_path)} "
               f"({os.path.getsize(out_h5_path) / 1024 ** 2:.1f} MB)")
 
 
@@ -474,7 +475,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     budget_mb : float
         Memory for the temporaries of the assembly and for the blocks of the iterative solver [MB].
     extra_metadata : dict, optional
-        Attributes added to the file. The attributes of the solver are not replaced.
+        Attributes added to the file. Standard file labels omit directories.
+        The attributes of the solver are not replaced.
     resume : bool
         Continue an interrupted file of the same problem.
     verbose : bool
@@ -866,7 +868,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 f.create_dataset("chief_points", data=np.asarray(chief_points, "float32"))
             for key, val in (extra_metadata or {}).items():
                 if key not in _RESERVED_ATTRS:  # the attributes of the solver are never replaced
-                    f.attrs[key] = val
+                    f.attrs[key] = table_attribute(key, val)
             f.attrs.update({
                 "c_sound": c, "use_chief": use_chief, "layout": "panel_major",
                 "n_panels": R, "n_full_mesh": N, "n_doa": n_doa, "n_freq": n_freq,
@@ -915,6 +917,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                                  "directions or sources, speed of sound or solver settings "
                                  "(dyn_quad, solves per receiver or direction, direct or iterative "
                                  "solver and its tolerance) differ from the existing table")
+            if verbose and any(isinstance(v, (str, bytes)) and table_attribute(k, v) != v
+                               for k, v in f.attrs.items()):
+                print("  [WARN] existing table contains directory names. Before sharing, "
+                      "make a copy with python -m stl2bem.clean_paths INPUT OUTPUT")
             backends = str(f.attrs.get("backend", ""))
             if bk.name not in backends.split("+"):
                 # record that the table was finished on another backend
@@ -1046,7 +1052,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                                     + (time.time() - t_start))
 
     if verbose:
-        print(f"[BEM] saved table: {out_h5_path} "
+        print(f"[BEM] saved table: {file_label(out_h5_path)} "
               f"({os.path.getsize(out_h5_path) / 1024 ** 2:.1f} MB)")
     return out_h5_path
 

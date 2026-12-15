@@ -189,7 +189,7 @@ def main():
             for solver_rows in rows.values():
                 results["cases"] += solver_rows
         json.dump(results, open(args.out, "w"), indent=1)
-    print(f"saved {args.out}")
+    print(f"saved {os.path.basename(args.out)}")
 
 
 if __name__ == "__main__":

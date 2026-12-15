@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The CLI omits directories from STL metadata and file reports. `mesh.info["stl_path"]`
+  holds the filename. Use [`stl2bem.clean_paths`](docs/usage.md#sharing-tables) to copy
+  older HDF5 tables before sharing them.
+
 ## 0.4.1 - 2026-12-14
 
 ### Changed

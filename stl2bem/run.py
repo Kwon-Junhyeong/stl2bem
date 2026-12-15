@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._metadata import file_error, file_label
 from .backend import Backend
 from .bem_core import estimate_cost, solve_table, spherical_doa_grid, write_free_field
 from .chief import chief_points
@@ -173,8 +174,20 @@ def build_parser():
 def main(argv=None):
     """Command line ``stl2bem``."""
     args = build_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except OSError as exc:
+        raise SystemExit(file_error(exc)) from None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+
+def _run(args):
     t0 = time.time()
-    name = args.name or Path(args.stl).stem
+    stl_file = file_label(args.stl)
+    if args.name and file_label(args.name) != args.name:
+        raise SystemExit("--name must be a label without a directory")
+    name = args.name or Path(stl_file).stem
     if args.solver == "iterative" and args.formulation != "chief":
         raise SystemExit("--solver iterative solves the CHIEF formulation (or --no_chief), not "
                          "Burton-Miller")
@@ -193,11 +206,8 @@ def main(argv=None):
     print(f"[stl2bem] {name}  (backend {bk.name}{note})")
     print("=" * 70)
 
-    try:
-        mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter,
-                          c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh)
-    except ValueError as e:
-        raise SystemExit(str(e))
+    mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter,
+                      c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh)
     if mesh.info["edge_mean_m"] <= 0:
         raise SystemExit("could not compute the element size")
 
@@ -234,7 +244,7 @@ def main(argv=None):
         mscale = ({"m": 1.0, "cm": 0.01, "mm": 0.001}[args.mic_units]
                   if args.mic_units else mesh.info["scale_to_m"])
         targets = load_mic_positions(args.mics, scale=mscale, shift=mesh.info["origin_shift"])
-        print(f"  mics     : {len(targets)} from {args.mics} (x{mscale:g})")
+        print(f"  mics     : {len(targets)} from {file_label(args.mics)} (x{mscale:g})")
     else:
         targets = auto_panel_targets(mesh, n=args.n_receivers)
         print(f"  mics     : {len(targets)} spread over the surface")
@@ -306,7 +316,7 @@ def main(argv=None):
         dist = "" if sources is None else f"_r{args.source_distance:g}m"
         out_path = out / (f"p_total_{name}_az{args.n_az}el{args.n_el}{dist}_{tag}_"
                           f"{len(positions)}receivers.h5")
-    print(f"  output   : {out_path}")
+    print(f"  output   : {file_label(out_path)}")
     for i, c in enumerate(positions):
         print(f"    receiver {i:>2d}: "
               f"({c[0] * 100:>+7.2f}, {c[1] * 100:>+7.2f}, {c[2] * 100:>+7.2f}) cm")
@@ -315,13 +325,13 @@ def main(argv=None):
         print("\n[dry_run] no solve.")
         return 0
 
-    meta = {"body_id": name, "mesh_type": "stl", "description": f"STL: {args.stl}",
+    meta = {"body_id": name, "mesh_type": "stl", "description": f"STL: {stl_file}",
             "n_az": args.n_az, "n_el": args.n_el, "fs": args.fs, "nfft": args.nfft,
             "n_chief": n_chief, "recenter": args.recenter, "formulation": args.formulation,
             "source_distance_m": -1.0 if sources is None else args.source_distance,
             **{k: (v.tolist() if isinstance(v, np.ndarray) else v)
                for k, v in mesh.info.items() if k != "stl_path"},
-            "stl_file": str(Path(args.stl).resolve()),
+            "stl_file": stl_file,
             **({"chief_rule": args.chief_rule} if args.chief_rule != "depth" else {})}
 
     solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
@@ -348,7 +358,8 @@ def main(argv=None):
     if args.sofa:
         from .sofa import write_sofa
         for h5 in written:
-            print(f"  sofa     : {write_sofa(h5, h5.with_suffix('.sofa'))}")
+            saved = write_sofa(h5, h5.with_suffix(".sofa"))
+            print(f"  sofa     : {file_label(saved)}")
     print(f"done ({time.time() - t0:.0f} s)")
     return 0
 

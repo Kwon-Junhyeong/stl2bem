@@ -20,6 +20,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ._metadata import file_label
+
 
 def load_mic_positions(path: str | Path, scale: float = 1.0,
                        shift: np.ndarray | None = None) -> np.ndarray:
@@ -62,7 +64,7 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
                 rows.append(vals[:3])
         pts = np.asarray(rows, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) == 0:
-        raise ValueError(f"could not read microphone positions from {path}")
+        raise ValueError(f"could not read microphone positions from {file_label(path)}")
     pts = pts * scale
     return pts - shift if shift is not None else pts
 
