@@ -78,6 +78,12 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     Returns
     -------
     table : Table
+
+    Raises
+    ------
+    ValueError
+        If the selected frequencies include unfinished or unconverged results,
+        or the selected pressures contain non-finite values.
     """
     with h5py.File(path, "r") as f:
         doa = f["doa_grid"][:].astype(np.float64)
@@ -95,7 +101,21 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
             d_idx = np.arange(len(doa))
         f_idx = (np.arange(len(freqs)) if band is None
                  else np.nonzero((freqs >= band[0]) & (freqs <= band[1]))[0])
+        if "solver_converged" in f:
+            failed = (f["solver_iterations"][:][f_idx] >= 0) & (f["solver_converged"][:][f_idx] == 0)
+            if failed.any():
+                hz = freqs[f_idx[failed][0]]
+                raise ValueError(f"iterative solver did not converge at {hz:g} Hz. "
+                                 "Resume with a higher iteration limit or select a converged band.")
+        if "freq_done" in f:
+            pending = f["freq_done"][:][f_idx] == 0
+            if pending.any():
+                hz = freqs[f_idx[pending][0]]
+                raise ValueError(f"incomplete table at {hz:g} Hz. Resume the calculation "
+                                 "or select a completed band.")
         p = f["p"][np.sort(r_idx)][:, np.sort(d_idx)][:, :, np.sort(f_idx)]
+        if not np.isfinite(p).all():
+            raise ValueError("selected pressures contain non-finite values")
         src = f["source_positions"][:][np.sort(d_idx)] if "source_positions" in f else None
     return Table(p, doa[np.sort(d_idx)], freqs[np.sort(f_idx)], pos[np.sort(r_idx)], attrs, src)
 

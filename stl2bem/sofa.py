@@ -121,6 +121,8 @@ def main(argv=None):
         print(f"wrote {file_label(write_sofa(src, dst))}")
     except OSError as exc:
         raise SystemExit(file_error(exc)) from None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     except ImportError as e:  # sofar missing: one line instead of a traceback
         raise SystemExit(str(e))
     return 0
