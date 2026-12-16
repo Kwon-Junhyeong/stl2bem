@@ -130,7 +130,9 @@ class _SingleLayer:
         self.d = np.broadcast_to(np.asarray(coefficient, np.complex128), (el.n,)).copy()
         active = np.flatnonzero(self.d)
         tree = cKDTree(targets)
-        radii = _near_radii(el)
+        # The tree compares squared distances. Include ties that round up there
+        # and let single_layer_pairs apply the integration cutoff to each pair.
+        radii = _near_radii(el).astype(np.float64) * (1 + 8 * np.finfo(float).eps)
         # Build CSC in source order without holding all neighbour lists as Python objects.
         counts = np.zeros(el.n, np.int64)
         counts[active] = tree.query_ball_point(el.centroids[active], radii[active],
