@@ -40,9 +40,8 @@ Six objects modeled in Fusion and exported as STL in mm, with 3,800 to 12,000 tr
 
 ![surface pressure](img/fig_gallery_surface.png)
 
-Pressure level on the surface for the waves of the README gallery, relative to the incident wave: louder on the
-side facing the source, quieter in the shadow, strongly shaped by cavities. This is the level a microphone on the
-surface would measure.
+The maps show the level a surface microphone would measure relative to the incident wave.
+Each frequency matches the corresponding [pressure animation](../examples#gallery-models).
 
 ![resonances](img/fig_resonance.png)
 
