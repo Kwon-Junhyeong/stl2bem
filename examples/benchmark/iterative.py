@@ -1,21 +1,7 @@
-"""Benchmark of the iterative solver: time, memory and agreement against the direct solver, and
-large meshes.
+"""Measure time, memory and pressure error for direct and iterative solves.
 
-Bodies: a rigid sphere of radius 0.1 m meshed as a cube sphere (cs<n>: 12 n^2 triangles), or a
-gallery model by name (star, boat, ...). 8 microphones on the surface (random points of the exact
-sphere, projected; gallery: auto_panel_targets), 6,840 plane-wave directions (1 degree in azimuth x
-10 degrees in elevation), 20 CHIEF points, single precision, solves per receiver, tol 1e-5. Every
-mesh and solver runs in its own process. Times are per frequency (one solve_table call per frequency
-after a warm-up), the near-field setup is timed separately. GPU memory is the peak of CuPy's memory
-pool (arrays in use, without the CUDA context of the process).
-Agreement: max |p_iterative - p_direct| / max |p_direct| over the table; sphere error:
-mean |p - p_exact| / mean |p_exact| against the series solution at the exact microphone positions.
-
-    python examples/benchmark/iterative.py --mesh cs20,cs29 --freqs 1000,1715,2453,4000
-    python examples/benchmark/iterative.py --mesh star,boat --freqs 1000,4000,8000
-    python examples/benchmark/iterative.py --mesh cs70,cs130 --freqs 1715,4000 --solvers iterative
-
-(results_iterative.json: these runs with --pool_limit_gb 1.1 on an idle GPU.)
+Agreement is max |p_iterative - p_direct| / max |p_direct|. Sphere error is
+mean |p - p_exact| / mean |p_exact| at the prescribed microphone positions.
 """
 from __future__ import annotations
 
@@ -72,7 +58,7 @@ def child(args):
         pool.set_limit(int(args.pool_limit_gb * 1e9))
     peak = [0]
 
-    def malloc(size):                                                   # peak of the arrays in use
+    def malloc(size):
         mem = pool.malloc(size)
         peak[0] = max(peak[0], pool.used_bytes())
         return mem
@@ -150,9 +136,9 @@ def main():
     ap.add_argument("--doa_chunk", type=int, default=1024)
     ap.add_argument("--budget_mb", type=float, default=256.0)
     ap.add_argument("--pool_limit_gb", type=float, default=None,
-                    help="limit of CuPy's memory pool (shared GPU)")
+                    help="CuPy memory pool limit in GB")
     ap.add_argument("--note", default="",
-                    help="test conditions to record, e.g. other jobs on the GPU")
+                    help="benchmark conditions to include in the results")
     ap.add_argument("--out", default=os.path.join(HERE, "results_iterative.json"))
     ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--solver", help=argparse.SUPPRESS)
@@ -177,7 +163,7 @@ def main():
                        "--budget_mb", str(args.budget_mb),
                        "--tmp", tmp] + (["--pool_limit_gb", str(args.pool_limit_gb)]
                                         if args.pool_limit_gb else [])
-                subprocess.run(cmd, check=True)                 # one GPU process at a time
+                subprocess.run(cmd, check=True)
                 res = json.load(open(os.path.join(tmp, f"{solver}.json")))
                 rows[solver] = res["rows"]
                 results["machine"] = res["machine"]
