@@ -60,6 +60,20 @@ a plane wave, a point source is scattered even at 0 Hz (its field is not uniform
 Sources must lie outside the body; within about two element sizes of the surface the incident field varies across
 elements and the mesh should be refined there.
 
+### Rigid sphere reference solution
+
+For a plane wave travelling along **u**, let γ be the angle between **u** and the
+receiver radius vector. In the exp(−jωt) convention the pressure at radius r ≥ a is
+
+    p(r, γ) = Σₙ (2n + 1) jⁿ [jₙ(kr) − jₙ′(ka) hₙ(kr) / hₙ′(ka)] Pₙ(cos γ).
+
+Here jₙ and hₙ are the spherical Bessel and first-kind Hankel functions.
+At r = a the Wronskian reduces the bracket to j / [(ka)² hₙ′(ka)].
+The solver convention uses the complex conjugate of this series with **u** = −**d**.
+
+At small ka, hₙ′(ka) can overflow at high orders. The implementation checks that
+the last retained terms have converged before discarding any terms affected by overflow.
+
 ## Boundary integral equations
 
 With the double-layer operator
@@ -190,9 +204,9 @@ Flat triangles, constant pressure per element, collocation at the element centro
   r → 0 (a series is used for kr < 0.1). It is integrated with a symmetric 1-, 3- or 7-point triangle rule.
 * The self term (x at the centroid of its own flat element) is zero.
 
-The original, unreleased code evaluated the whole kernel once at the element centroid (one-point rule). That rule
-is exact in the far field but fails when the distance between elements is comparable to their size;
-`--integration centroid` keeps it for comparison.
+With `--integration centroid`, one sample at the triangle centroid represents the
+entire kernel. The approximation loses accuracy when the source and target
+separation is comparable to the element size.
 
 **Receivers.** After solving for the element pressures p_j:
 
@@ -244,8 +258,8 @@ is exact in the far field but fails when the distance between elements is compar
   changed the error by at most 0.52 %, while at 0.1 and 1 mm the corrected value was 5-10 and 15-30 times less accurate
   than at 1 nm; on faces, edges and vertices of the test polyhedra the change grew in proportion to the height from
   10 nm to 0.1 mm, and the 1 nm value equalled the zero-height limit to 1.1 × 10⁻⁶.
-* *Original code*: the value of the element whose centroid is closest (`--receivers snap`), 2-4 mm away on typical
-  meshes; first-order accurate.
+* *Nearest centroid* (`--receivers snap`): each receiver takes the pressure of the
+  element whose centroid is closest. The position error is first order in the element size.
 
 **Linear algebra.** For every frequency: assemble ½I + M (N×N) and the CHIEF rows (N_c×N) into one matrix A (on the
 GPU in one CUDA kernel, a thread per pair of target and element), then
