@@ -71,11 +71,15 @@ def build_parser():
     g.add_argument("--scale", type=float, default=None, help="factor to meters; overrides --units")
     g.add_argument("--recenter", default="bbox", choices=["bbox", "centroid", "none"],
                    help="origin of the output and phase reference: bounding-box center (bbox), "
-                        "volume centroid (centroid) or CAD origin (none); --mics stay in the "
+                        "surface centroid (centroid) or CAD origin (none); --mics stay in the "
                         "coordinates of the STL")
-    g.add_argument("--allow_open_mesh", action="store_true",
-                   help="solve even if the surface has open or non-manifold edges (results may be "
-                        "wrong)")
+    topology = g.add_mutually_exclusive_group()
+    topology.add_argument("--allow_open_mesh", action="store_true",
+                          help="solve even if the surface has open or non-manifold edges "
+                               "(results may be wrong)")
+    topology.add_argument("--exterior_only", action="store_true",
+                          help="omit enclosed shells for exterior scattering on disjoint "
+                               "closed surfaces")
     g.add_argument("--name", default=None,
                    help="body name in the output file (default: STL file name)")
 
@@ -256,7 +260,8 @@ def _run(args):
     print("=" * 70)
 
     mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter,
-                      c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh)
+                      c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh,
+                      exterior_only=args.exterior_only)
     if mesh.info["edge_mean_m"] <= 0:
         raise SystemExit("could not compute the element size")
 
