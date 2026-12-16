@@ -36,12 +36,12 @@ def test_dynamic_factor_at_small_radii(dtype, tiny, k):
 
 
 def test_nearly_coincident_quadrature_point():
-    mesh = mesh_from_arrays(*icosphere(0.05, 1))
+    # All three vertices of each bottom triangle have z = 0, regardless of rounding.
+    mesh = mesh_from_arrays(*box(0.1, 0.1, 0.1, 1, center=(0., 0., 0.05)))
     el = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas)
-    points = el.qp[0].copy()
-    zeros = points == 0
-    assert zeros.any()
-    points[zeros] = 1e-21
+    points = el.qp[0, el.qp[0, :, 2] == 0].copy()
+    assert len(points) == 2
+    points[:, 2] = -1e-21
     with np.errstate(over="raise", divide="raise", invalid="raise"):
         matrix = double_layer(10., points, el, np.complex64, threads=1)
     assert np.isfinite(matrix).all()
