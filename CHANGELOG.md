@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+### Added
+
+- The [example meshes](examples#arrays-and-cavities) include a ported housing,
+  two microphone arrays and two enclosures with open cavities.
+- [`stl2bem-prep --report_passages`](docs/usage.md#checking-straight-passages)
+  locates straight openings in a closed STL. With `--pitch` it also checks
+  which sampled paths remain clear after voxelization.
+- The mesh report flags possible enclosed shells. To omit them without
+  remeshing, use [`--exterior_only`](docs/usage.md#hollow-bodies) or pass
+  `exterior_only=True` to `build_mesh` or `mesh_from_arrays`.
+- `Mesh.source_triangle_indices` maps retained triangles to their input facets.
+- [Local mesh refinement](docs/usage.md#refining-a-closed-mesh) splits triangles
+  near ports or microphones while preserving the original surface. Use
+  `stl2bem-prep --max_edge` or `stl2bem.prep.refine_mesh`.
+- `stl2bem-prep --max_gap` and `--max_wall` can [locate refinement regions](docs/usage.md#finding-gaps-and-thin-walls)
+  on opposite sides of a narrow air gap or a thin wall.
+- [Edge limits](docs/usage.md#sizing-edges-by-frequency-and-width) can follow the
+  highest frequency (`--f_max`) and the width of each sampled gap or wall
+  (`--edges_per_span`).
+- [`stl2bem-prep`](docs/usage.md#preparing-cad) checks for lost air spaces and
+  changes in through holes on single closed shells. Use `--air_point X Y Z`
+  to stop before writing if a point falls on or inside the prepared body.
+
+### Changed
+
+- The NumPy double-layer kernel evaluates the small-distance series without
+  dividing by tiny squared distances. This prevents overflow near a quadrature
+  point and can change the last digits of stored pressures.
+- Iterative impedance solves with Numba include triangle pairs that rounding
+  could exclude at the near-field cutoff in 0.5.0. To apply both corrections
+  at every frequency, write to a new file. `--resume` keeps completed frequencies.
+
+### Fixed
+
+- After repairing triangle winding from the STL normals, the loader rechecks
+  the surface before identifying enclosed shells.
+- During mesh refinement, `--air_point` rejects points inside sealed cavities
+  even when the inner and outer walls have opposite orientations.
+- With `--keep_all`, `stl2bem-prep` omits the warning about discarded bodies
+  when all disconnected bodies are retained.
+
 ## 0.5.0 - 2026-12-15
 
 ### Added
