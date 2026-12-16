@@ -1,6 +1,5 @@
 """Compute horizontal plane-wave responses for the two microphone arrays.
 
-Run python examples/devices/directivity.py from the repository root.
 Angles start at the front of the robot (-y) and increase towards +x.
 """
 
@@ -62,7 +61,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=["head", "speaker", "both"], default="both")
     parser.add_argument("--backend", choices=["numpy", "cupy"], default="numpy")
-    parser.add_argument("--dense", action="store_true", help="use the finer meshes and iterative solver")
+    parser.add_argument("--dense", action="store_true",
+                        help="use the finer meshes and iterative solver")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     out = args.out or HERE / "data" / ("dense" if args.dense else "standard")
