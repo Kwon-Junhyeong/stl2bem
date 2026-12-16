@@ -69,7 +69,9 @@ jobs:
               p = f["p"][:]
               assert p.shape == (4, 84, 5)
               assert f["freq_done"][:].all() and np.isfinite(p).all()
-              np.testing.assert_allclose(f["doa_grid"][3], [1, 0, 0], atol=1e-6)
-              assert f["freqs"][-1] == 2000
+              az = np.deg2rad(np.arange(0, 360, 30))
+              horizontal = np.column_stack((np.cos(az), np.sin(az), np.zeros_like(az)))
+              np.testing.assert_allclose(f["doa_grid"][3::7], horizontal, atol=1e-6)
+              np.testing.assert_array_equal(f["freqs"][:], [0, 500, 1000, 1500, 2000])
               np.testing.assert_allclose(abs(p[:2, 3, -1]), [0.904, 1.034], rtol=0, atol=0.0005)
           PY
