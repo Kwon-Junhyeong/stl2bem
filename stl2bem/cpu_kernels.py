@@ -52,7 +52,7 @@ if nb is not None:
     f4, i4 = np.float32, np.int32
     jit = dict(error_model="numpy", cache=True)
 
-    @nb.njit(inline="always", **jit)
+    @nb.njit(**jit)
     def _sincos32(u):  # Cephes sinf, cosf
         n = i4(u * f4(0.63661977236758134) + f4(0.5))
         nf = f4(n)
@@ -84,7 +84,7 @@ if nb is not None:
         r = f4(3.1415926535897931) - r if x < f4(0.0) else r
         return math.copysign(r, y)
 
-    @nb.njit(inline="always", **jit)
+    @nb.njit(**jit)
     def _sincos64(u):  # Cephes sin, cos
         n = i4(u * 0.63661977236758134 + 0.5)
         nf = float(n)
