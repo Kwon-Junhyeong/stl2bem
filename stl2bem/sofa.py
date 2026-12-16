@@ -1,23 +1,8 @@
-"""Export of stl2bem tables to SOFA (AES69), convention GeneralTF 2.0.
+"""Export complex pressure tables in the SOFA GeneralTF 2.0 convention (AES69).
 
-    from stl2bem.sofa import write_sofa
-    write_sofa("table.h5", "table.sofa")
-
-or, from the command line, ``python -m stl2bem.sofa table.h5 [table.sofa]``.
-
-Layout: ``Data.Real`` and ``Data.Imag`` have the shape (M directions, R receivers, N frequencies).
-``SourcePosition`` holds the azimuth and elevation in degrees and the distance in metres of each
-source, ``ReceiverPosition`` the receiver positions in the mesh frame in metres, and ``N`` the
-frequencies in Hz.
-
-The data are the complex pressure at each receiver for the source at ``SourcePosition``, relative to
-the free-field pressure that source produces at the coordinate origin. In the usual FFT and STFT
-convention (kernel e^{-jwt}), the spectrum at receiver r of a source signal s(t) arriving from
-direction m is ``S(w) * Data[m, r, w]``, without conjugation (see docs/method.md). For plane waves
-the distance in ``SourcePosition`` is a nominal 1 m, which GeneralTF requires; for point sources it
-is the real distance.
-
-The export needs the optional package sofar (``pip install sofar``).
+Data.Real and Data.Imag have axes (source, receiver, frequency). SourcePosition
+contains azimuth and elevation in degrees and distance in metres. The distance
+is nominally 1 m for plane waves. ReceiverPosition uses mesh coordinates in metres.
 """
 from __future__ import annotations
 
@@ -110,7 +95,18 @@ def write_sofa(table, path, compression: int = 4, **kwargs) -> Path:
 
 
 def main(argv=None):
-    """Command line: ``python -m stl2bem.sofa table.h5 [out.sofa]``."""
+    """Export an HDF5 pressure table to SOFA.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Arguments excluding the program name. Defaults to ``sys.argv[1:]``.
+
+    Returns
+    -------
+    int
+        Zero on success.
+    """
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] in ("-h", "--help"):
         print("usage: python -m stl2bem.sofa table.h5 [out.sofa]")
@@ -121,6 +117,8 @@ def main(argv=None):
         print(f"wrote {file_label(write_sofa(src, dst))}")
     except OSError as exc:
         raise SystemExit(file_error(exc)) from None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     except ImportError as e:  # sofar missing: one line instead of a traceback
         raise SystemExit(str(e))
     return 0

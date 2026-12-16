@@ -200,8 +200,6 @@ def plate(lx: float, ly: float, thickness: float, edge: float, center=(0.0, 0.0,
     return box(lx, ly, thickness, (nx, ny, nz), center)
 
 
-# Helpers
-
 def _strip(outer, inner, verts):
     """Triangles between two closed rings, which may differ in vertex count, matched by angle."""
     ang = lambda i: np.arctan2(verts[i][1], verts[i][0]) % (2 * np.pi)

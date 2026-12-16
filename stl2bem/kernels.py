@@ -1,28 +1,8 @@
-"""Boundary operators of the Helmholtz problem on flat triangles.
+"""Evaluate Helmholtz boundary operators on constant triangular elements.
 
-The elements are constant. Convention, as in the rest of the package: time dependence e^{+jwt},
-G(r) = exp(-jkr) / (4 pi r), incident plane wave p_inc(x) = exp(+jk d.x) with d the unit vector
-towards the source, and normals pointing out of the body. For a rigid body the total pressure p
-satisfies
-
-    on the surface (smooth point):   p(x)/2 + (M p)(x) = p_inc(x)
-    outside the body (receivers):    p(x)   = p_inc(x) - (M p)(x)
-    inside the body (CHIEF points):  0      = p_inc(x) - (M p)(x)
-
-with  (M p)(x) = - sum_j p_j  int_{T_j} dG/dn_y (x, y) dS_y.
-
-The kernel is split as G = G0 + (G - G0), G0 = 1 / (4 pi r):
-
-* The static part is integrated exactly: int_T dG0/dn_y dS = -Omega / (4 pi), Omega being the signed
-  solid angle of the triangle seen from x (Van Oosterom & Strackee, IEEE Trans. Biomed. Eng. 30(2),
-  1983). This is the singular and nearly singular part, so elements close to the evaluation point
-  (neighbours, the two faces of a thin plate, a receiver just above the surface) are integrated
-  exactly.
-* The dynamic part G - G0 is bounded and smooth, d/dr[(e^{-jkr} - 1) / (4 pi r)] -> -k^2 / (8 pi)
-  as r -> 0, and is integrated with a symmetric triangle rule of 1, 3 or 7 points.
-
-``integration="centroid"`` evaluates the whole kernel at the element centroid (one-point rule),
-for comparison.
+The Green function is exp(-jkr)/(4πr) with outward normals. Analytic integration
+uses the signed solid angle for the static double layer and a symmetric triangle
+rule for the dynamic remainder. See the discretization section of docs/method.md.
 """
 from __future__ import annotations
 
@@ -105,12 +85,14 @@ def _dynamic_factor(xp, k, r, cdtype):
     kr = (k * r).astype(r.dtype)
     z = (-1j * kr).astype(cdtype)
     num_direct = (z - 1) * xp.exp(z) + 1
-    z2 = z * z
-    # sum_{n>=2} z^n (n-1)/n!
-    num_series = z2 * (0.5 + z * (1 / 3 + z * (1 / 8 + z * (1 / 30 + z / 144))))
-    num = xp.where(kr < 0.1, num_series, num_direct)
+    # Cancel z^2 / r^2 = -k^2 before dividing. The reciprocal of r^2 can overflow
+    # when a quadrature point and a centroid differ only by roundoff.
+    small = kr < 0.1
+    poly = 0.5 + z * (1 / 3 + z * (1 / 8 + z * (1 / 30 + z / 144)))
+    num = xp.where(small, -(float(k) ** 2) * poly, num_direct)
+    radius = xp.where(small, 1, r)
     rs = xp.where(r > 0, r, 1)
-    return (num / (4 * math.pi * rs * rs)).astype(cdtype), rs
+    return (num / (4 * math.pi * radius * radius)).astype(cdtype), rs
 
 
 def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "analytic",
@@ -282,25 +264,10 @@ def point_sources(k: float, sources, points, cdtype, xp):
     return _by_rows(xp, len(x), len(s), cdtype, fill)
 
 
-# Burton-Miller: hypersingular operator and normal derivatives of the incident field
-#
-# Normal derivative of the representation at a surface point x with normal n_x:
-#     (N p)(x) = d/dn_x (M p)(x),    and for a rigid body  N p = dp_inc/dn.
-# With G = G0 + g, g(r) = (e^{-jkr} - 1) / (4 pi r), R = x - y:
-#   static part, exactly: d/dn_x [Omega_j(x) / (4 pi)] = n_x . grad Omega_j / (4 pi), where the
-#     gradient of the solid angle of a triangle is a sum over its edges (the Biot-Savart field of
-#     the edge loop), continuous across the element, so the self term is the finite-part value
-#     directly;
-#   dynamic part: int_Tj [ B(r) (n_x . n_y) - A(r) (R.n_x)(R.n_y) / r^2 ] dS_y,
-#     B = g'/r = f / (4 pi r^3),  A = g'/r - g'' = (3 f - z^2 e^z) / (4 pi r^3),
-#     f = (z - 1) e^z + 1,  z = -jkr.
-#     A and B both behave like -k^2 / (8 pi r): on the element itself (R.n = 0, n_x = n_y) the 1/r
-#     part is integrated analytically and the bounded rest with the 7-point rule.
-
 def _hyper_factors(xp, k, r, cdtype):
     """A(r) and B(r) of the dynamic hypersingular kernel, and r with its zeros replaced by 1.
 
-    A series is used for small kr. At r = 0 the values are finite but meaningless.
+    For small kr the factors use a series expansion. Exclude entries with r = 0.
     """
     kr = (k * r).astype(r.dtype)
     z = (-1j * kr).astype(cdtype)

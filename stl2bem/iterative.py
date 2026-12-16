@@ -1,33 +1,9 @@
-"""Matrix-free iterative solver for the CBIE + CHIEF system (``solve_table(solver="iterative")``).
+"""Solve boundary integral equations with matrix-free LSQR or GMRES.
 
-The system matrix A = [1/2 I + M; M_chief], of size (N + N_c) x N, is never formed. Products A X
-and A^H Y with a few columns (the receiver rows of the solve per receiver, or a block of
-directions) are computed on the fly from the entries of the direct assembly
-(``kernels.double_layer``): on the GPU by CUDA kernels that evaluate each entry and accumulate it
-into the product (``cuda_kernels.double_layer_apply_gpu``), on the CPU by tiles of rows that are
-assembled, multiplied and discarded (compiled by Numba if it is installed, ``cpu_kernels``). The
-memory for the input and output vectors is O((N + N_c) k) for k columns. For impedance
-boundaries M includes V diag(jk beta), also in the preconditioner and CHIEF residual.
-The compiled CPU products cache the near entries of V for the active source columns.
-
-The least-squares problems are solved by LSQR (Paige & Saunders 1982) with all columns in lockstep,
-so that every product serves the k columns at once; a column leaves the products when it has
-converged. The right preconditioner P is an incomplete LU factorization of the near-field part of
-the CBIE block (the entries between elements whose centroids are closer than about two mean edges,
-and the diagonal 1/2), assembled on the fly as well.
-
-* Solve per direction: min ||A x - b||, by LSQR on A P^-1 with x = P^-1 y. With CHIEF rows the
-  system is inconsistent and ||A x - b|| stalls at the level of the CHIEF residual, so the
-  iteration stops on the residual of the normal equations,
-  ||(A P^-1)^H r|| / ||(A P^-1)^H b|| <= tol. The square CBIE (no CHIEF points) stops on
-  ||r|| / ||b|| <= tol.
-* Solve per receiver: W = t A^+ is the minimum-norm solution of A^H w = t^H, which is consistent
-  because A has full column rank. LSQR started from zero on the equivalent system
-  P^-H A^H w = P^-H t^H returns that solution; it stops on
-  ||P^-H (t^H - A^H w)|| / ||P^-H t^H|| <= tol.
-
-The residuals are the recurrence estimates of LSQR. With products in single precision the true
-residual levels off near 1e-6, so tolerances below about 1e-6 need ``precision="double"``.
+The rigid-body operator has N surface rows and one additional row per CHIEF point.
+For impedance boundaries the double layer includes V diag(jk beta). Products with
+the operator and its adjoint use blocks of right-hand sides. See the iterative
+solver section of docs/method.md for preconditioning and stopping criteria.
 """
 from __future__ import annotations
 
@@ -43,9 +19,7 @@ from .kernels import (_dynamic_factor, _near_radii, add_single_layer, double_lay
 
 # near-field radius of the preconditioner, in mean element edges
 NEARFIELD_RADIUS = 2.0
-# scipy spilu settings of the preconditioner: the factors are about as large as S. The
-# minimum-degree ordering of S + S^T (S is structurally symmetric) factorizes much faster than the
-# default COLAMD of SuperLU, with the same iterations.
+# SuperLU incomplete factorization of the sparse near-field matrix.
 ILU_DROP_TOL = 1e-3
 ILU_FILL_FACTOR = 1.0
 ILU_ORDERING = "MMD_AT_PLUS_A"
@@ -110,8 +84,6 @@ def mean_edge(verts, tris) -> float:
     return float(np.linalg.norm(v[:, [1, 2, 0]] - v[:, [0, 1, 2]], axis=2).mean())
 
 
-# Products
-
 def product_kernels(el, integration: str = "analytic") -> str:
     """Implementation of `double_layer_apply` for these elements: "cuda", "numba" or "numpy"."""
     if el.bk.gpu:
@@ -130,7 +102,9 @@ class _SingleLayer:
         self.d = np.broadcast_to(np.asarray(coefficient, np.complex128), (el.n,)).copy()
         active = np.flatnonzero(self.d)
         tree = cKDTree(targets)
-        radii = _near_radii(el)
+        # The tree compares squared distances. Include ties that round up there
+        # and let single_layer_pairs apply the integration cutoff to each pair.
+        radii = _near_radii(el).astype(np.float64) * (1 + 8 * np.finfo(float).eps)
         # Build CSC in source order without holding all neighbour lists as Python objects.
         counts = np.zeros(el.n, np.int64)
         counts[active] = tree.query_ball_point(el.centroids[active], radii[active],
@@ -246,8 +220,6 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
         del blk
     return out
 
-
-# Near-field preconditioner
 
 def nearfield_pairs(centroids, radius: float):
     """Every ordered pair of distinct elements whose centroids are closer than `radius`.
@@ -409,8 +381,6 @@ class Identity:
     solve_h = solve
 
 
-# LSQR
-
 def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp):
     """LSQR for the columns of a block of right-hand sides, in lockstep.
 
@@ -497,8 +467,6 @@ def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp):
         active[act[r <= tol]] = False
     return x, its, res, products
 
-
-# GMRES
 
 def gmres(op, b, tol: float, maxiter: int, restart: int, xp):
     """Restarted GMRES for the columns of a block of right-hand sides, in lockstep.
@@ -614,8 +582,6 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp):
     return x, its, res, products
 
 
-# The system [1/2 I + M; M_chief] at one frequency
-
 class IterativeSystem:
     """Products with A = [1/2 I + M; M_chief] (M x N) and the preconditioned Krylov solves.
 
@@ -710,7 +676,7 @@ class IterativeSystem:
                                // (16 * self.N * max(columns, 1)) - 1)))
 
     def chief_residual(self, x, b):
-        """How far solutions of the square CBIE miss the interior equation.
+        """Maximum relative CHIEF residual across the columns of the CBIE solution.
 
         Returns the maximum over the columns of ||M_chief x - b_chief|| / ||b_chief|| for
         solutions x (N, m) of the right-hand sides b (M, m). It is large near the interior

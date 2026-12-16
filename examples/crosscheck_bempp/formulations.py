@@ -1,13 +1,6 @@
-"""CBIE + CHIEF (default) against Burton-Miller (--formulation burton-miller), both measured against
-bempp-cl.
+"""Compare CBIE with CHIEF and Burton-Miller against bempp-cl.
 
-Uses the data of run.py / ours.py / resonance.py in this folder:
-  * field on the gallery slices (same frequency and direction as run.py; the resonators off
-    resonance), difference to bempp-cl relative to max(|p|, 1), and the solve time;
-  * the two resonances, swept around the peaks with Burton-Miller and fitted like resonance.py.
-Writes results_formulations.json.
-
-    python examples/crosscheck_bempp/formulations.py [--backend cupy]
+The comparison uses gallery pressure fields and fitted cavity resonances.
 """
 from __future__ import annotations
 

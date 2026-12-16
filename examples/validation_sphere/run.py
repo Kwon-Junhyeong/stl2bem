@@ -1,13 +1,8 @@
-"""Validation, step 1 (compute): rigid sphere (r = 10 cm) against the exact series solution.
+"""Compare pressure on and around a rigid sphere with the exact series solution.
 
-Stores in data/:
-  field.npz        pressure on the plane y = 0 (exact and stl2bem), plane wave from +x, ka = 3.66
-  ring.npz         surface pressure on a great circle at ka = 1, 3, 6 (exact, stl2bem, original
-                   code)
-  convergence.json error versus element size, original code and stl2bem
-The numbers quoted in the documents: summarize.py. The sphere goes through an STL file in mm.
-
-    python examples/validation_sphere/run.py [--backend cupy|numpy]
+The centroid calculation uses one quadrature point per element and evaluates
+the pressure at the nearest centroid. The surface calculation uses analytic
+integration and projected receivers.
 """
 from __future__ import annotations
 
@@ -40,7 +35,7 @@ def sphere_mesh(sub):
 
 def table(mesh, freqs, doa, mics, method, backend):
     pts = chief_points(mesh, n=20, seed=0, use_gpu=(backend != "numpy"), verbose=False)
-    if method == "original":           # unreleased code this package grew from
+    if method == "original":
         kw = dict(panel_indices=map_to_elements(mics, mesh, verbose=False), integration="centroid")
     else:
         rec, elem, _ = surface_receivers(mics, mesh, verbose=False)
@@ -60,7 +55,6 @@ def main():
     out = os.path.join(HERE, "data")
     os.makedirs(out, exist_ok=True)
 
-    # field on y = 0
     f_field, doa = 2000.0, np.array([1.0, 0.0, 0.0])
     mesh = sphere_mesh(4)
     half = 0.3
@@ -73,7 +67,6 @@ def main():
                         exact=p_ex.reshape(shape), half=half, freq=f_field,
                         ka=2 * np.pi * f_field / C * A, elements=len(mesh.tris))
 
-    # surface ring at ka = 1, 3, 6
     th = np.radians(np.arange(0, 360, 2.0))
     ring = A * np.column_stack([np.cos(th), np.zeros_like(th), np.sin(th)])
     kas = np.array([1.0, 3.0, 6.0])
@@ -88,7 +81,6 @@ def main():
                                   args.backend)[:, 0, :],
                         elements=len(m3.tris))
 
-    # convergence
     rng = np.random.default_rng(1)
     mics = rng.normal(size=(24, 3))
     mics = A * mics / np.linalg.norm(mics, axis=1, keepdims=True)

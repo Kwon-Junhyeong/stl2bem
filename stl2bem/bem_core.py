@@ -1,21 +1,8 @@
-"""BEM solver for a rigid body or a body with locally reacting surfaces.
+"""Compute microphone transfer functions for rigid or locally reacting surfaces.
 
-Convention: engineering time dependence e^{+jwt}; p_inc = exp(+jk d.r) with d the unit vector
-towards the source; G = exp(-jkr) / (4 pi r); normals point out of the body. An FFT or STFT with
-the usual e^{-jwt} kernel returns the phase of the table for a positive-frequency bin, without
-conjugation; a time signal x_m(t) = s(t - tau_m) has tau_m = -(d . r_m) / c.
-
-Point sources (near field): p_inc = (r0 / r) exp(-jk (r - r0)) with r = |x - s| and r0 = |s|, that
-is relative to the free-field pressure that the source produces at the origin (the normalization of
-near-field HRTFs). Far away it tends to the plane wave from d = s / r0.
-
-For every frequency the surface equation (1/2 I + M) p = p_inc is collocated at the element
-centroids and augmented with CHIEF rows M_c p = p_inc at interior points, solved by least squares,
-to remove the irregular frequencies of the CBIE. The receivers are then evaluated with
-p(x) = p_inc(x) - (M p)(x) (see kernels.py), so they need not coincide with element centroids. Only
-the receiver rows are stored; the full surface solution never leaves the device.
-For element admittances beta, replace M by M + jk V diag(beta) in all three equations,
-where V is the single layer and beta is normalized by the characteristic impedance.
+The time convention is exp(+jωt). For a unit vector d towards the source, the
+incident plane wave is exp(+jk d·x). Point sources are normalized to unit
+free-field pressure at the origin. Normals point out of the body.
 """
 from __future__ import annotations
 
@@ -37,8 +24,6 @@ CONVENTION = ("engineering e^{+jwt}; p_inc = exp(+jk d.r), d = unit vector towar
               "(e^{-jwt} kernel) have the same phase as this table. Point sources: "
               "p_inc = (r0/r) exp(-jk(r - r0)), relative to the free field at the origin.")
 
-
-# Grids and resource estimate
 
 def spherical_doa_grid(n_az: int = 360, n_el: int = 181):
     """Uniform grid of azimuths in [0, 360) and elevations in [-90, 90] degrees.
@@ -357,8 +342,6 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
             "nearfield_gb": 2e3 * N / 1e9, "columns": K, "krylov": krylov}
 
 
-# Free field (reference without the body)
-
 def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
                      extra_metadata=None, freq_chunk=16, verbose=True, sources=None):
     """Write the table of the incident field alone, without the body.
@@ -383,6 +366,10 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
         Print the name and size of the file.
     sources : array_like, shape (S, 3), optional
         Positions of point sources [m].
+
+    Returns
+    -------
+    None
     """
     panel_pos = np.asarray(panel_pos, dtype=np.float64)
     if sources is not None:
@@ -419,8 +406,6 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
         print(f"[FF ] saved free-field table: {file_label(out_h5_path)} "
               f"({os.path.getsize(out_h5_path) / 1024 ** 2:.1f} MB)")
 
-
-# Solver
 
 def _material_table(impedance, material_ids, rho, c, freqs, n):
     """Validate Z (M, F) and element IDs (N,), and tabulate jk beta (F, M+1) including rigid."""
@@ -520,7 +505,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Attributes added to the file. Standard file labels omit directories.
         The attributes of the solver are not replaced.
     resume : bool
-        Continue an interrupted file of the same problem.
+        Continue the same problem, retrying unfinished and unconverged frequencies.
+        The iteration limit may be increased.
     verbose : bool
         Print the setup and show the progress.
     sources : array_like, shape (S, 3), optional
@@ -536,7 +522,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         ``"direct"`` assembles and factorizes the matrix. ``"iterative"`` is the matrix-free
         solver of `stl2bem.iterative`, for the CHIEF formulation or the CBIE alone.
     tol : float
-        Tolerance of the relative residual of the iterative solver.
+        Tolerance on the iterative solver's relative residual estimate.
     maxiter : int, optional
         Iteration limit of the iterative solver. Default: 1000.
     krylov : {"auto", "lsqr", "gmres"}
@@ -938,11 +924,16 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     sha.update(repr((float(c), bool(use_chief),
                      int(dyn_quad) if integration == "analytic" else None, integration,
                      formulation, precision, mode, incidence, bool(adjoint))).encode())
-    if iterative:  # the direct solver keeps the fingerprint of version 0.2.2
-        sha.update(repr(("iterative", float(tol), int(maxiter), krylov)).encode())
-    if beta:
-        sha.update(b"normalized_admittance:" + np.asarray(beta, dtype="<c16").tobytes())
-    setup_sha = sha.hexdigest()
+
+    def fingerprint(limit):
+        digest = sha.copy()
+        if iterative:
+            digest.update(repr(("iterative", float(tol), int(limit), krylov)).encode())
+        if beta:
+            digest.update(b"normalized_admittance:" + np.asarray(beta, dtype="<c16").tobytes())
+        return digest.hexdigest()
+
+    setup_sha = fingerprint(maxiter)
 
     fmode = "a" if (resume and os.path.exists(out_h5_path)) else "w"
     t_start = time.time()
@@ -1025,11 +1016,17 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 raise ValueError("cannot resume: the existing table has no setup fingerprint "
                                  "(written by an earlier version), so its mesh, CHIEF points and "
                                  "receivers cannot be checked; start a new file")
-            if old != setup_sha:
+            previous = f.attrs.get("solver_maxiter", maxiter) if iterative else maxiter
+            if iterative and maxiter < previous:
+                raise ValueError(f"cannot resume: maxiter must be at least {previous}")
+            if old != fingerprint(previous):
                 raise ValueError("cannot resume: the mesh, CHIEF points, receivers, frequencies, "
                                  "directions or sources, speed of sound, materials or settings "
                                  "(dyn_quad, solves per receiver or direction, direct or iterative "
                                  "solver and its tolerance) differ from the existing table")
+            if iterative and maxiter > previous:
+                f.attrs["solver_maxiter"] = maxiter
+                f.attrs["setup_sha256"] = setup_sha
             if verbose and any(isinstance(v, (str, bytes)) and table_attribute(k, v) != v
                                for k, v in f.attrs.items()):
                 print("  [WARN] existing table contains directory names. Before sharing, "
@@ -1045,6 +1042,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                     f.attrs["solver_kernels"] = f"{kernels}+{now}"
 
         p_dset, done = f["p"], f["freq_done"][:]
+        if iterative and fmode == "a":
+            # Plane-wave DC has no iterations and no convergence flag.
+            failed = (f["solver_iterations"][:] >= 0) & (f["solver_converged"][:] == 0)
+            if failed.any():
+                done[failed] = 0
+                f["freq_done"][:] = done
+                f.flush()
         if verbose and done.sum():
             print(f"          resume: {int(done.sum())}/{n_freq} frequencies already done")
         it = enumerate(freqs)
@@ -1068,7 +1072,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 for key in ("iterations", "residual", "products", "converged", "krylov",
                             "chief_residual"):
                     f[f"solver_{key}"][i] = stats[key].encode() if key == "krylov" else stats[key]
-                f["freq_done"][i] = 1
+                f["freq_done"][i] = int(stats["converged"])
                 f.flush()
                 bk.free()
                 if verbose:

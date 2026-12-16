@@ -1,13 +1,4 @@
-"""Command line ``stl2bem``: HDF5 table of the pressure at receivers from a closed STL surface.
-
-    stl2bem --stl body.stl --units mm --mics mics.csv --out out/
-    stl2bem --stl body.stl --units mm --n_receivers 24 --out out/ --dry_run
-    stl2bem --stl body.stl --units mm --mics mics.csv --out out/ --source_distance 0.5
-
-The last line computes point sources at 0.5 m (near field). The table is written to
-``<out>/p_total_<name>_az<A>el<E>[_r<R>m]_<formulation>_<N>receivers.h5``; docs/usage.md describes
-its format.
-"""
+"""Compute microphone transfer functions from an STL mesh on the command line."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +6,7 @@ import time
 from pathlib import Path
 from zipfile import BadZipFile
 
+import h5py
 import numpy as np
 
 from ._metadata import file_error, file_label
@@ -71,11 +63,15 @@ def build_parser():
     g.add_argument("--scale", type=float, default=None, help="factor to meters; overrides --units")
     g.add_argument("--recenter", default="bbox", choices=["bbox", "centroid", "none"],
                    help="origin of the output and phase reference: bounding-box center (bbox), "
-                        "volume centroid (centroid) or CAD origin (none); --mics stay in the "
+                        "surface centroid (centroid) or CAD origin (none); --mics stay in the "
                         "coordinates of the STL")
-    g.add_argument("--allow_open_mesh", action="store_true",
-                   help="solve even if the surface has open or non-manifold edges (results may be "
-                        "wrong)")
+    topology = g.add_mutually_exclusive_group()
+    topology.add_argument("--allow_open_mesh", action="store_true",
+                          help="solve even if the surface has open or non-manifold edges "
+                               "(results may be wrong)")
+    topology.add_argument("--exterior_only", action="store_true",
+                          help="omit enclosed shells for exterior scattering on disjoint "
+                               "closed surfaces")
     g.add_argument("--name", default=None,
                    help="body name in the output file (default: STL file name)")
 
@@ -138,8 +134,7 @@ def build_parser():
     g.add_argument("--no_chief", action="store_true",
                    help="CBIE only (wrong near the irregular frequencies)")
     g.add_argument("--integration", default="analytic", choices=["analytic", "centroid"],
-                   help="analytic: exact singular part; centroid: one-point rule of the original "
-                        "code")
+                   help="integrate the singular part analytically or use centroid quadrature")
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
                    help="quadrature points for the smooth part of the kernel")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
@@ -160,7 +155,7 @@ def build_parser():
                         "matrix-free LSQR or GMRES (--krylov) with a near-field preconditioner "
                         "(memory ~ N, see docs/method.md)")
     g.add_argument("--tol", type=float, default=1e-5,
-                   help="relative residual of --solver iterative")
+                   help="relative residual estimate for --solver iterative")
     g.add_argument("--maxiter", type=_positive_int, default=1000,
                    help="iterations per solve of --solver iterative")
     g.add_argument("--krylov", default="auto", choices=["auto", "lsqr", "gmres"],
@@ -176,7 +171,8 @@ def build_parser():
     g.add_argument("--sofa", action="store_true",
                    help="also write the table(s) as SOFA (GeneralTF; needs sofar)")
     g.add_argument("--resume", action="store_true",
-                   help="continue an interrupted table with the same settings")
+                   help="retry incomplete and unconverged frequencies with the same settings "
+                        "or a higher --maxiter")
     g.add_argument("--dry_run", action="store_true",
                    help="check the mesh, receivers and resources, then stop")
     return p
@@ -208,7 +204,18 @@ def _load_materials(path, freqs, mesh):
 
 
 def main(argv=None):
-    """Command line ``stl2bem``."""
+    """Compute a pressure table from an STL mesh.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Arguments excluding the program name. Defaults to ``sys.argv[1:]``.
+
+    Returns
+    -------
+    int
+        Zero on success.
+    """
     args = build_parser().parse_args(argv)
     try:
         return _run(args)
@@ -256,7 +263,8 @@ def _run(args):
     print("=" * 70)
 
     mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter,
-                      c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh)
+                      c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh,
+                      exterior_only=args.exterior_only)
     if mesh.info["edge_mean_m"] <= 0:
         raise SystemExit("could not compute the element size")
 
@@ -282,8 +290,9 @@ def _run(args):
     print(f"  doa      : {len(doa_grid)} ({args.n_az} x {args.n_el})"
           + (f", point sources at {args.source_distance:g} m" if sources is not None
              else ", plane waves"))
-    print(f"  freq     : {len(freqs)} bins (0 ~ {args.fs / 2:.0f} Hz); mesh valid up to "
-          f"~{valid_up_to_hz(mesh, args.c_sound):.0f} Hz (every element <= wavelength / 6)")
+    print(f"  freq     : {len(freqs)} bins (0 ~ {args.fs / 2:.0f} Hz)")
+    print(f"  lambda/6 : ~{valid_up_to_hz(mesh, args.c_sound):.0f} Hz "
+          f"(guideline based on the longest edge)")
     size = body_size(mesh.verts)
     d_far = 2 * size ** 2 / (args.c_sound / (args.fs / 2))  # Fraunhofer distance 2 D^2 / lambda
     print(f"  far field: plane waves are accurate for sources beyond 2D^2/lambda = {d_far:.2f} m "
@@ -413,6 +422,14 @@ def _run(args):
                 adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
                 solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov,
                 **material)
+
+    if args.solver == "iterative":
+        with h5py.File(out_path, "r") as f:
+            failed = np.flatnonzero(f["freq_done"][:] == 0)
+        if failed.size:
+            raise SystemExit(f"Iterative solver did not converge at {freqs[failed[0]]:g} Hz "
+                             f"({failed.size} of {len(freqs)} frequencies incomplete). "
+                             "Retry with --resume and a higher --maxiter.")
 
     written = [out_path]
     if args.free_field:

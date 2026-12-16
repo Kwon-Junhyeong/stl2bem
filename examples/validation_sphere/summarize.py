@@ -1,8 +1,4 @@
-"""Validation, step 2: the numbers quoted in the README and docs/validation.md (results.json,
-results.md) from the data that run.py wrote.
-
-    python examples/validation_sphere/summarize.py
-"""
+"""Summarize rigid-sphere field errors, surface errors and mesh convergence."""
 from __future__ import annotations
 
 import json
@@ -12,9 +8,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 D = os.path.join(HERE, "data")
-RADIUS = 0.1                                       # sphere of run.py
+RADIUS = 0.1  # m
 
-# field map
 f = np.load(os.path.join(D, "field.npz"))
 bem, ex = f["bem"], f["exact"]
 vmax = float(np.nanpercentile(np.abs(np.real(ex)), 99.5))
@@ -22,7 +17,6 @@ ok = np.isfinite(bem) & np.isfinite(ex)
 d = np.abs(bem - ex)
 half, n = float(f["half"]), bem.shape[0]
 g = np.linspace(-half, half, n)
-# distance of each point from the sphere
 gap_mm = (np.hypot(*np.meshgrid(g, g, indexing="xy")) - RADIUS) * 1e3
 near = ok & (gap_mm < 1.0)
 vals = {"vmax": vmax, "ka": float(f["ka"]), "elements": int(f["elements"]), "points": int(ok.sum()),
@@ -31,7 +25,6 @@ vals = {"vmax": vmax, "ka": float(f["ka"]), "elements": int(f["elements"]), "poi
         "points_within_1mm": int(near.sum()),
         "max_err_from_2mm": float(d[ok & (gap_mm >= 2.0)].max())}
 
-# surface ring
 r = np.load(os.path.join(D, "ring.npz"))
 idx_old = [int(np.argmin(np.abs(r["deg"] - d))) for d in r["old_deg"]]
 vals["ring_err_new"] = [float(np.abs(r["new"][:, i] - r["exact"][:, i]).mean()
@@ -40,7 +33,6 @@ vals["ring_err_new"] = [float(np.abs(r["new"][:, i] - r["exact"][:, i]).mean()
 vals["ring_err_old"] = [float(np.abs(r["old"][:, i] - r["exact"][idx_old, i]).mean()
                               / np.abs(r["exact"][idx_old, i]).mean()) for i in range(3)]
 
-# convergence
 c = json.load(open(os.path.join(D, "convergence.json")))
 vals["convergence"] = c
 json.dump(vals, open(os.path.join(HERE, "results.json"), "w"), indent=1)
