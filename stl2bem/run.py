@@ -1,13 +1,4 @@
-"""Command line ``stl2bem``: HDF5 table of the pressure at receivers from a closed STL surface.
-
-    stl2bem --stl body.stl --units mm --mics mics.csv --out out/
-    stl2bem --stl body.stl --units mm --n_receivers 24 --out out/ --dry_run
-    stl2bem --stl body.stl --units mm --mics mics.csv --out out/ --source_distance 0.5
-
-The last line computes point sources at 0.5 m (near field). The table is written to
-``<out>/p_total_<name>_az<A>el<E>[_r<R>m]_<formulation>_<N>receivers.h5``; docs/usage.md describes
-its format.
-"""
+"""Compute microphone transfer functions from an STL mesh on the command line."""
 from __future__ import annotations
 
 import argparse
@@ -143,8 +134,7 @@ def build_parser():
     g.add_argument("--no_chief", action="store_true",
                    help="CBIE only (wrong near the irregular frequencies)")
     g.add_argument("--integration", default="analytic", choices=["analytic", "centroid"],
-                   help="analytic: exact singular part; centroid: one-point rule of the original "
-                        "code")
+                   help="integrate the singular part analytically or use centroid quadrature")
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
                    help="quadrature points for the smooth part of the kernel")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
@@ -214,7 +204,18 @@ def _load_materials(path, freqs, mesh):
 
 
 def main(argv=None):
-    """Command line ``stl2bem``."""
+    """Compute a pressure table from an STL mesh.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Arguments excluding the program name. Defaults to ``sys.argv[1:]``.
+
+    Returns
+    -------
+    int
+        Zero on success.
+    """
     args = build_parser().parse_args(argv)
     try:
         return _run(args)
