@@ -8,7 +8,8 @@ from scipy.special import roots_legendre, spherical_jn, spherical_yn
 from stl2bem import (Backend, build_mesh, mesh_from_arrays, rigid_sphere, solve_table,
                      surface_receivers, write_stl)
 from stl2bem.analytic import impedance_sphere
-from stl2bem.iterative import IterativeSystem, NearFieldILU, mean_edge, nearfield_pairs
+from stl2bem.iterative import (IterativeSystem, NearFieldILU, _SingleLayer, mean_edge,
+                               nearfield_pairs)
 from stl2bem.kernels import Elements, add_single_layer, double_layer
 from stl2bem.run import main
 from stl2bem.shapes import box, icosphere
@@ -143,6 +144,20 @@ def _fan_integral(v, point, k):
             total += scale * quad(lambda t: part(integrand(t)), 0, 1,
                                   epsabs=1e-14, epsrel=1e-13)[0]
     return total / (4 * np.pi)
+
+
+def test_single_layer_cache_at_cutoff():
+    # The cutoff is sqrt(3), whose square rounds below 3.
+    v = np.array([[-1., 0., 0.], [0., -1., -1.], [1., 1., 1.]]) / 8
+    normal = np.cross(v[1] - v[0], v[2] - v[0])
+    length = np.linalg.norm(normal)
+    el = Elements(Backend("numpy"), v, [[0, 1, 2]], v.mean(0)[None], [normal / length],
+                  [length / 2], real_dtype=np.float64)
+    points = np.array([[1., 1., -1.], [1., 1., -np.nextafter(1., 0.)]])
+    expected = np.zeros((len(points), 1), complex)
+    add_single_layer(expected, 2., points, el, 1., 1.)
+    layer = _SingleLayer(2., points, el, 1.)
+    np.testing.assert_allclose(layer.near.toarray(), expected, rtol=1e-12, atol=1e-15)
 
 
 @pytest.mark.parametrize("k,order,limit", [(0, 7, 1e-12), (20, 1, .021), (20, 7, .0016)])
