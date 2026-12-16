@@ -1,17 +1,7 @@
-"""Where the time of one frequency goes: assembly, factorization, the solves for the directions, the
-incident fields and the rest (receiver rows times the solution, copies, writing), on the body of the
-benchmark.
+"""Measure assembly, factorization, linear solves and incident field evaluation.
 
-Body: the 30 x 20 x 15 cm box of run.py with n x n squares per face (12 n^2 triangles),
-8 microphones on the surface, 20 CHIEF points. The functions of each phase are wrapped with timers
-(on the GPU with a device synchronization before and after every call); "rest" is the total minus
-the timed phases. One frequency (1 kHz) after a warm-up.
-"solves" are the solves per direction, or with one solve per receiver (--solve_per receiver, the
-default "auto" here) the transposed solves; the products W b are then in "rest".
-
-    python examples/benchmark/profile_phases.py --backend cupy --n 20,25,30 --directions 6840,65160
-    python examples/benchmark/profile_phases.py --backend numpy --n 20,25 --directions 6840,65160
-        --solve_per direction
+GPU timings include synchronization. The remainder includes receiver evaluation,
+data transfers and file output.
 """
 from __future__ import annotations
 
