@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from zipfile import BadZipFile
 
+import h5py
 import numpy as np
 
 from ._metadata import file_error, file_label
@@ -164,7 +165,7 @@ def build_parser():
                         "matrix-free LSQR or GMRES (--krylov) with a near-field preconditioner "
                         "(memory ~ N, see docs/method.md)")
     g.add_argument("--tol", type=float, default=1e-5,
-                   help="relative residual of --solver iterative")
+                   help="relative residual estimate for --solver iterative")
     g.add_argument("--maxiter", type=_positive_int, default=1000,
                    help="iterations per solve of --solver iterative")
     g.add_argument("--krylov", default="auto", choices=["auto", "lsqr", "gmres"],
@@ -180,7 +181,8 @@ def build_parser():
     g.add_argument("--sofa", action="store_true",
                    help="also write the table(s) as SOFA (GeneralTF; needs sofar)")
     g.add_argument("--resume", action="store_true",
-                   help="continue an interrupted table with the same settings")
+                   help="retry incomplete and unconverged frequencies with the same settings "
+                        "or a higher --maxiter")
     g.add_argument("--dry_run", action="store_true",
                    help="check the mesh, receivers and resources, then stop")
     return p
@@ -419,6 +421,14 @@ def _run(args):
                 adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
                 solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov,
                 **material)
+
+    if args.solver == "iterative":
+        with h5py.File(out_path, "r") as f:
+            failed = np.flatnonzero(f["freq_done"][:] == 0)
+        if failed.size:
+            raise SystemExit(f"Iterative solver did not converge at {freqs[failed[0]]:g} Hz "
+                             f"({failed.size} of {len(freqs)} frequencies incomplete). "
+                             "Retry with --resume and a higher --maxiter.")
 
     written = [out_path]
     if args.free_field:

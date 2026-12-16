@@ -520,7 +520,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Attributes added to the file. Standard file labels omit directories.
         The attributes of the solver are not replaced.
     resume : bool
-        Continue an interrupted file of the same problem.
+        Continue the same problem, retrying unfinished and unconverged frequencies.
+        The iteration limit may be increased.
     verbose : bool
         Print the setup and show the progress.
     sources : array_like, shape (S, 3), optional
@@ -536,7 +537,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         ``"direct"`` assembles and factorizes the matrix. ``"iterative"`` is the matrix-free
         solver of `stl2bem.iterative`, for the CHIEF formulation or the CBIE alone.
     tol : float
-        Tolerance of the relative residual of the iterative solver.
+        Tolerance on the iterative solver's relative residual estimate.
     maxiter : int, optional
         Iteration limit of the iterative solver. Default: 1000.
     krylov : {"auto", "lsqr", "gmres"}
@@ -938,11 +939,16 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     sha.update(repr((float(c), bool(use_chief),
                      int(dyn_quad) if integration == "analytic" else None, integration,
                      formulation, precision, mode, incidence, bool(adjoint))).encode())
-    if iterative:  # the direct solver keeps the fingerprint of version 0.2.2
-        sha.update(repr(("iterative", float(tol), int(maxiter), krylov)).encode())
-    if beta:
-        sha.update(b"normalized_admittance:" + np.asarray(beta, dtype="<c16").tobytes())
-    setup_sha = sha.hexdigest()
+
+    def fingerprint(limit):
+        digest = sha.copy()
+        if iterative:
+            digest.update(repr(("iterative", float(tol), int(limit), krylov)).encode())
+        if beta:
+            digest.update(b"normalized_admittance:" + np.asarray(beta, dtype="<c16").tobytes())
+        return digest.hexdigest()
+
+    setup_sha = fingerprint(maxiter)
 
     fmode = "a" if (resume and os.path.exists(out_h5_path)) else "w"
     t_start = time.time()
@@ -1025,11 +1031,17 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 raise ValueError("cannot resume: the existing table has no setup fingerprint "
                                  "(written by an earlier version), so its mesh, CHIEF points and "
                                  "receivers cannot be checked; start a new file")
-            if old != setup_sha:
+            previous = f.attrs.get("solver_maxiter", maxiter) if iterative else maxiter
+            if iterative and maxiter < previous:
+                raise ValueError(f"cannot resume: maxiter must be at least {previous}")
+            if old != fingerprint(previous):
                 raise ValueError("cannot resume: the mesh, CHIEF points, receivers, frequencies, "
                                  "directions or sources, speed of sound, materials or settings "
                                  "(dyn_quad, solves per receiver or direction, direct or iterative "
                                  "solver and its tolerance) differ from the existing table")
+            if iterative and maxiter > previous:
+                f.attrs["solver_maxiter"] = maxiter
+                f.attrs["setup_sha256"] = setup_sha
             if verbose and any(isinstance(v, (str, bytes)) and table_attribute(k, v) != v
                                for k, v in f.attrs.items()):
                 print("  [WARN] existing table contains directory names. Before sharing, "
@@ -1045,6 +1057,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                     f.attrs["solver_kernels"] = f"{kernels}+{now}"
 
         p_dset, done = f["p"], f["freq_done"][:]
+        if iterative and fmode == "a":
+            # Plane-wave DC has no iterations and no convergence flag.
+            failed = (f["solver_iterations"][:] >= 0) & (f["solver_converged"][:] == 0)
+            if failed.any():
+                done[failed] = 0
+                f["freq_done"][:] = done
+                f.flush()
         if verbose and done.sum():
             print(f"          resume: {int(done.sum())}/{n_freq} frequencies already done")
         it = enumerate(freqs)
@@ -1068,7 +1087,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 for key in ("iterations", "residual", "products", "converged", "krylov",
                             "chief_residual"):
                     f[f"solver_{key}"][i] = stats[key].encode() if key == "krylov" else stats[key]
-                f["freq_done"][i] = 1
+                f["freq_done"][i] = int(stats["converged"])
                 f.flush()
                 bk.free()
                 if verbose:
