@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-16
+
 ### Added
 
 - The [example meshes](examples#arrays-and-cavities) include a ported housing,
