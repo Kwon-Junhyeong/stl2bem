@@ -138,7 +138,8 @@ def locate(mesh):
                 continue
             delta = a.center - b.center
             depth = delta @ a.normal
-            if depth <= 0 or np.linalg.norm(delta - depth * a.normal) > 0.01 * min(a.width, b.width):
+            if (depth <= 0
+                    or np.linalg.norm(delta - depth * a.normal) > 0.01 * min(a.width, b.width)):
                 continue
             # Only wall triangles inside the slab between the two planes can connect the rims.
             height = (mesh.verts - b.center) @ a.normal
