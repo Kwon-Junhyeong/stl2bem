@@ -1,16 +1,7 @@
-"""Reference solutions with bempp-cl (https://github.com/bempp/bempp-cl) on the same triangle mesh
-as stl2bem.
+"""Compute bempp-cl reference fields with continuous linear elements.
 
-bempp-cl is an independent, established BEM library. It is solved here with a different formulation
-from stl2bem: Burton-Miller (OSRC-coupled hypersingular operator) with continuous piecewise-linear
-(P1) elements, instead of CBIE + CHIEF with piecewise-constant elements. Agreement of the two on the
-same CAD mesh is therefore a check of the implementation, not of a shared assumption.
-
-Conventions: bempp uses e^{-i w t}. stl2bem's field for a wave from d (incident exp(+jk d.x),
-e^{+jwt}) is the complex conjugate of bempp's field for the incident wave exp(i k (-d).x).
-
-Needs a Python environment with bempp-cl (pip install bempp-cl); stl2bem itself only needs
-numpy/scipy/h5py.
+For a source in direction d, the bempp-cl incident wave propagates along -d.
+Complex conjugation converts the result to the exp(+jwt) convention.
 """
 from __future__ import annotations
 
