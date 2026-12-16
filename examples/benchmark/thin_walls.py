@@ -1,20 +1,7 @@
-"""Thin walls and the iterative solver: LSQR (CHIEF least squares) against GMRES (square CBIE) over
-a frequency sweep.
+"""Compare LSQR and GMRES over a frequency sweep on a thin-walled body.
 
-For one gallery body: the iterative solver with krylov="lsqr" and krylov="gmres" (the GMRES run also
-records the probe residual rho, how far its solution misses the CHIEF rows), and, unless
---no_direct, the direct solver with CHIEF points and with the CBIE alone. 8 surface receivers
-(auto_panel_targets), 360 plane-wave directions, 20 CHIEF points requested, single precision, tol
-1e-5, solves per receiver. Differences: max |p - p_ref| / max |p_ref| per frequency, p_ref the
-direct CHIEF table (with --no_direct: the LSQR table). Appends to thin_walls.json.
-
-    python examples/benchmark/thin_walls.py star 500:12500:2000
-    python examples/benchmark/thin_walls.py mug 500:9500:500
-    python examples/benchmark/thin_walls.py boat 500:9500:500
-    python examples/benchmark/thin_walls.py bell 500:6500:500
-
-(thin_walls.json: these runs on an idle GPU, with the direct solver as the reference on all four
-bodies.)
+The relative error is max |p - p_ref| / max |p_ref| at each frequency.
+The reference is the direct CHIEF solution or LSQR when direct solves are disabled.
 """
 from __future__ import annotations
 
