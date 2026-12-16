@@ -33,11 +33,13 @@
 - Iterative impedance solves with Numba include triangle pairs that rounding
   could exclude at the near-field cutoff in 0.5.0. To apply both corrections
   at every frequency, write to a new file. `--resume` keeps completed frequencies.
+- The mesh reports use the longest edge for the λ/6 guideline.
 
 ### Fixed
 
 - After repairing triangle winding from the STL normals, the loader rechecks
-  the surface before identifying enclosed shells.
+  the surface before identifying enclosed shells. It rejects closed surfaces
+  with inconsistent winding, non-finite vertices and meshes with no usable triangles.
 - During mesh refinement, `--air_point` rejects points inside sealed cavities
   even when the inner and outer walls have opposite orientations.
 - With `--keep_all`, `stl2bem-prep` omits the warning about discarded bodies
