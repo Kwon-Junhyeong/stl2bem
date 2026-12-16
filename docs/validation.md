@@ -71,11 +71,13 @@ points closer to the surface than their rounding on the wrong side of an element
 
 ![sphere accuracy](img/fig_sphere_accuracy.png)
 
-Left: pressure on the surface around the equator (1,280 elements). Right: mean error on the surface against the
-element size, which falls with its square. "Original" is the unreleased code stl2bem grew from: one-point kernel
-integration, values taken at the nearest element centroid.
+The left panel shows equatorial surface pressure for 1,280 elements. The right
+panel shows how the mean surface error decreases with element size. The curve
+labelled “Original” uses centroid quadrature and the nearest element pressure
+(`--integration centroid --receivers snap`). The other curve uses analytic
+integration and surface receivers.
 
-| elements | edge | original, 500 Hz | stl2bem, 500 Hz | original, 2 kHz | stl2bem, 2 kHz |
+| elements | edge | centroid, 500 Hz | surface, 500 Hz | centroid, 2 kHz | surface, 2 kHz |
 |---|---|---|---|---|---|
 | 320 | 30 mm | 6.19 % | 0.57 % | 17.3 % | 2.93 % |
 | 1,280 | 15 mm | 3.44 % | 0.15 % | 9.46 % | 0.75 % |
