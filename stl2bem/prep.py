@@ -1,23 +1,4 @@
-"""Prepare a BEM surface by refining a closed mesh or merging overlapping CAD parts.
-
-For a closed mesh, `refine_mesh` splits shared edges and preserves the input facets.
-Use a smaller local edge limit near ports and receivers.
-
-CAD exports are usually several overlapping, open or non-manifold meshes, while the BEM needs one
-closed surface that does not overlap itself. With --pitch, the tool rasterizes every triangle
-into an occupancy grid of pitch h, fills the enclosed cavities, keeps the largest connected body and
-extracts its boundary with marching cubes, which is closed and consistently oriented by
-construction. The elements come out at about the voxel size, so h also sets the frequency limit
-c / (6 h).
-
-Effects of the grid, reported by `prep_report`:
-
-- features smaller than h disappear and gaps narrower than about h close;
-- plates thinner than h become one voxel thick;
-- the position of the surface is quantized to h / 2.
-
-    python -m stl2bem.prep part1.stl part2.stl ... --pitch 8 --units mm --out body.stl
-"""
+"""Refine a closed triangle mesh or merge STL parts on a voxel grid."""
 from __future__ import annotations
 
 import argparse
@@ -530,7 +511,18 @@ def prep_report(verts, tris, info, c=343.0, unit_to_m=1.0):
 
 
 def main(argv=None):
-    """Command line ``stl2bem-prep``."""
+    """Inspect, refine or merge STL meshes.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Arguments excluding the program name. Defaults to ``sys.argv[1:]``.
+
+    Returns
+    -------
+    int
+        Zero on success.
+    """
     ap = argparse.ArgumentParser(
         "stl2bem-prep",
         description="Refine a closed surface or merge overlapping STL parts for the BEM.")
