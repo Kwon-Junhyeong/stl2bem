@@ -105,12 +105,14 @@ def _dynamic_factor(xp, k, r, cdtype):
     kr = (k * r).astype(r.dtype)
     z = (-1j * kr).astype(cdtype)
     num_direct = (z - 1) * xp.exp(z) + 1
-    z2 = z * z
-    # sum_{n>=2} z^n (n-1)/n!
-    num_series = z2 * (0.5 + z * (1 / 3 + z * (1 / 8 + z * (1 / 30 + z / 144))))
-    num = xp.where(kr < 0.1, num_series, num_direct)
+    # Cancel z^2 / r^2 = -k^2 before dividing. The reciprocal of r^2 can overflow
+    # when a quadrature point and a centroid differ only by roundoff.
+    small = kr < 0.1
+    poly = 0.5 + z * (1 / 3 + z * (1 / 8 + z * (1 / 30 + z / 144)))
+    num = xp.where(small, -(float(k) ** 2) * poly, num_direct)
+    radius = xp.where(small, 1, r)
     rs = xp.where(r > 0, r, 1)
-    return (num / (4 * math.pi * rs * rs)).astype(cdtype), rs
+    return (num / (4 * math.pi * radius * radius)).astype(cdtype), rs
 
 
 def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "analytic",
