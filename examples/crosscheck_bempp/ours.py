@@ -1,15 +1,4 @@
-"""Cross-check, stl2bem side for the two resonators (wine bottle, elbow pipe).
-
-At a sharp resonance a shift of the resonance frequency by a fraction of its width changes the
-amplitude many times, so two correct codes need not agree at one frequency on the peak. The
-resonators are therefore compared
-  * on the gallery plane at a frequency off resonance (FIELD_HZ), and
-  * by the shape of the resonance itself: pressure at the probe point over a fine sweep around the
-    peak.
-Writes data/ours_<name>.npz. Run with stl2bem's environment (GPU if available).
-
-    python examples/crosscheck_bempp/ours.py [--backend cupy]
-"""
+"""Compute off-resonance fields and pressure sweeps for the bottle and elbow pipe."""
 from __future__ import annotations
 
 import argparse
