@@ -49,8 +49,6 @@ class Mesh:
     source_triangle_indices: np.ndarray | None = None
 
 
-# Files
-
 def _parse_binary(raw: bytes, n_tri: int):
     dt = np.dtype([("n", "<f4", (3,)), ("v", "<f4", (3, 3)), ("attr", "<u2")])
     rec = np.frombuffer(raw, dtype=dt, count=n_tri, offset=84)
@@ -122,8 +120,6 @@ def write_stl(path: str | Path, tri_verts: np.ndarray, header: str = "stl2bem"):
     return Path(path)
 
 
-# Units
-
 def resolve_scale(tri_verts: np.ndarray, units: str = "auto") -> tuple[float, str]:
     """Factor that converts the coordinates of an STL file to metres.
 
@@ -149,8 +145,6 @@ def resolve_scale(tri_verts: np.ndarray, units: str = "auto") -> tuple[float, st
     u = "m" if L < 5.0 else ("cm" if L < 100.0 else "mm")
     return table[u], u + "(auto)"
 
-
-# Welding, orientation
 
 def _weld(tri_verts: np.ndarray, tol: float):
     flat = tri_verts.reshape(-1, 3)
@@ -424,8 +418,6 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
                          "consistently and export the STL again.")
     return m
 
-
-# Report
 
 def element_sizes(mesh: Mesh) -> np.ndarray:
     """Longest edge of every element [m]."""
