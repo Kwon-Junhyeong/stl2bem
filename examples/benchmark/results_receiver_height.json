@@ -154,8 +154,8 @@
   }
  ],
  "machine": {
-  "gpu": "NVIDIA GeForce RTX 4060 Ti",
-  "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+  "gpu": "GPU in docs/validation.md#performance",
+  "cpu": "CPU in docs/validation.md#performance",
   "python": "3.10.12",
   "cupy": "14.1.1"
  },
