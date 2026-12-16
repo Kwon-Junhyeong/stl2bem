@@ -295,6 +295,73 @@ def test_iterative_settings_are_checked_and_fingerprinted(tmp_path):
                     resume=True, solver="iterative", **kw)
 
 
+def test_resume_retries_unconverged_frequencies(tmp_path):
+    m = mesh_from_arrays(*box(.1, .1, .1, 1))
+    path = tmp_path / "response.h5"
+
+    def run(limit, resume=False, tol=1e-11):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas,
+                    [0., 1300., 1800.], np.eye(3), path, panel_indices=np.array([1]),
+                    chief_points=np.zeros((1, 3)), backend="numpy", precision="double",
+                    solver="iterative", krylov="lsqr", adjoint=True, verbose=False,
+                    maxiter=limit, tol=tol, resume=resume)
+
+    run(1)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["solver_iterations"][:], [-1, 1, 1])
+        np.testing.assert_array_equal(f["freq_done"][:], [1, 0, 0])
+        assert not f["solver_converged"][:].any()
+        original = f.attrs["setup_sha256"]
+    with pytest.raises(ValueError, match="did not converge.*1300"):
+        load_table(path)
+    assert np.all(load_table(path, band=(0, 0)).p == 1)
+    with h5py.File(path, "r+") as f:
+        f["freq_done"][1] = 1
+    with pytest.raises(ValueError, match="did not converge"):
+        load_table(path, band=(1300, 1300))
+    with pytest.raises(ValueError, match="cannot resume"):
+        run(100, resume=True, tol=1e-9)
+    with h5py.File(path) as f:
+        assert f.attrs["setup_sha256"] == original and f.attrs["solver_maxiter"] == 1
+    run(100, resume=True)
+    reference = load_table(path).p
+    with h5py.File(path, "r+") as f:
+        assert f["freq_done"][:].all() and f["solver_converged"][1:].all()
+        assert f.attrs["solver_maxiter"] == 100
+        assert f.attrs["setup_sha256"] != original
+        f["solver_products"][1] = 12345
+        f["solver_converged"][2] = 0
+        f["p"][:, :, 2] = 0
+    run(100, resume=True)
+    with h5py.File(path) as f:
+        assert f["solver_products"][1] == 12345
+    np.testing.assert_array_equal(load_table(path).p, reference)
+    with pytest.raises(ValueError, match="cannot resume"):
+        run(10, resume=True)
+
+
+def test_cli_stops_before_export_and_can_resume(tmp_path, capsys):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+
+    v, t = box(.1, .1, .1, 1)
+    path = tmp_path / "box.stl"
+    write_stl(path, v[t])
+    out = tmp_path / "response.h5"
+    args = ["--stl", str(path), "--units", "m", "--out", str(out),
+            "--n_receivers", "1", "--n_az", "4", "--n_el", "3", "--n_chief", "1",
+            "--fs", "2600", "--nfft", "2", "--backend", "numpy", "--precision", "double",
+            "--solver", "iterative", "--krylov", "lsqr", "--tol", "1e-11"]
+    with pytest.raises(SystemExit, match="did not converge.*--resume"):
+        main(args + ["--maxiter", "1", "--free_field"])
+    assert not (tmp_path / "response_free_field.h5").exists()
+    with h5py.File(out) as f:
+        np.testing.assert_array_equal(f["freq_done"][:], [1, 0])
+    assert main(args + ["--resume", "--maxiter", "100"]) == 0
+    assert np.isfinite(load_table(out).p).all()
+    assert "mesh valid up to" not in capsys.readouterr().out
+
+
 def test_resumed_table_records_every_product_implementation(tmp_path, monkeypatch):
     pytest.importorskip("numba")
     m = _box()

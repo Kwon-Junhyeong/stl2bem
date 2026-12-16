@@ -418,6 +418,33 @@ def test_sealed_cavity_exterior(tmp_path, capsys, reverse):
     np.testing.assert_allclose(outer.normals, ref.normals, atol=1e-14)
 
 
+def test_unrepaired_winding_is_reported_and_rejected(tmp_path, capsys):
+    from stl2bem.stl_io import build_mesh, print_report, write_stl
+
+    v, t = box(.1, .1, .1, 1)
+    t[0] = t[0, ::-1]
+    print_report(mesh_from_arrays(v, t))
+    report = capsys.readouterr().out
+    assert "inconsistent winding" in report and "corrected" not in report
+    assert "mesh valid up to" not in report
+    path = tmp_path / "box.stl"
+    write_stl(path, v[t])
+    with pytest.raises(ValueError, match="inconsistent winding"):
+        build_mesh(path, units="m", verbose=False)
+
+
+def test_mesh_requires_finite_vertices_and_usable_triangles():
+    v, t = box(.1, .1, .1, 1)
+    with np.errstate(all="raise"):
+        with pytest.raises(ValueError, match="no nondegenerate triangles"):
+            mesh_from_arrays(v, [[0, 0, 1]], file_normals=np.zeros((1, 3)))
+        with pytest.raises(ValueError, match="no triangles"):
+            mesh_from_arrays([], [])
+        v[0, 1] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            mesh_from_arrays(v, t)
+
+
 def test_exterior_rechecks_winding_after_normal_repair():
     v, t = box(.048, .048, .048, 1)
     verts = np.vstack((v, v * .8))
@@ -1199,6 +1226,46 @@ def test_estimate_and_solve_table_agree_at_the_budget_boundary(tmp_path):
             assert bool(f.attrs["adjoint"]) == expect
         assert estimate_cost(len(m.tris), 0, len(doa), 1, len(rec), 4096, gpu=False,
                              budget_mb=budget)["adjoint"] == expect
+
+
+def test_load_checks_only_selected_frequencies(tmp_path):
+    import h5py
+
+    path = tmp_path / "partial.h5"
+    with h5py.File(path, "w") as f:
+        f["p"] = np.ones((1, 1, 3), np.complex64)
+        f["positions"] = np.zeros((1, 3))
+        f["doa_grid"] = [[1., 0., 0.]]
+        f["freqs"] = [0., 500., 1000.]
+    assert load_table(path).p.shape == (1, 1, 3)
+    with h5py.File(path, "r+") as f:
+        f["freq_done"] = [1, 1, 0]
+    assert load_table(path, band=(0., 500.)).p.shape == (1, 1, 2)
+    with pytest.raises(ValueError, match="incomplete.*1000"):
+        load_table(path)
+    with h5py.File(path, "r+") as f:
+        f["freq_done"][2] = 1
+        f["p"][0, 0, 2] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        load_table(path)
+    assert load_table(path, band=(500., 500.)).p.shape == (1, 1, 1)
+
+
+def test_sofa_rejects_incomplete_table(tmp_path):
+    import h5py
+    pytest.importorskip("sofar")
+    from stl2bem.sofa import main
+
+    path = tmp_path / "incomplete.h5"
+    with h5py.File(path, "w") as f:
+        f["p"] = np.zeros((1, 1, 1), np.complex64)
+        f["positions"] = np.zeros((1, 3))
+        f["doa_grid"] = [[1., 0., 0.]]
+        f["freqs"] = [500.]
+        f["freq_done"] = [0]
+    with pytest.raises(SystemExit, match="incomplete.*500"):
+        main([str(path)])
+    assert not path.with_suffix(".sofa").exists()
 
 
 def test_resume_continues_an_interrupted_table(tmp_path):
