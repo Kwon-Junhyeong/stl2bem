@@ -82,8 +82,9 @@ It leaves the projected positions unchanged. The default uses the zero-height we
 
 To avoid storing the full system matrix, pass `solver="iterative"` to the same CPU calls.
 Use `krylov="lsqr"` for a direct comparison with a CHIEF least-squares solve. Check
-`solver_converged` for frequencies with `solver_iterations >= 0`. A plane wave at DC is
-filled analytically and has iteration count −1. The cost estimate for rigid bodies
+`solver_converged` for frequencies with `solver_iterations >= 0`. The solver tests
+its relative residual estimate against `tol`. A plane wave at DC is filled
+analytically and has iteration count −1. The cost estimate for rigid bodies
 does not include the extra work or near-entry storage for surface impedance.
 
 To use an NVIDIA GPU for either solver, set `backend="cupy"` explicitly. Start with
@@ -165,6 +166,10 @@ exterior scattering. In a cup, bottle or duct, air can enter through the opening
 so the inside walls and the rim belong to the scattering surface. The triangles
 must still form a closed boundary around the wall material.
 
+If adjacent triangles disagree on orientation, `build_mesh` tries to repair
+the winding using the facet normals. If a closed surface still has inconsistent
+winding, fix the orientation in the source model and export the STL again.
+
 If the STL includes a separate inner wall around a sealed pocket, the mesh
 report flags possible enclosed shells. All triangles are retained by default.
 To omit enclosed shells without changing the outer triangles, run
@@ -209,7 +214,8 @@ and `--align_z` to keep a flat microphone board flat.
 
 For an STL exported directly from Fusion, set the maximum edge length to
 about λ/6 at the highest frequency. The mesh report checks the longest edge
-and lists how many elements exceed this limit.
+and lists how many elements exceed this guideline. To check accuracy, compare
+the pressures on successively finer meshes at representative frequencies.
 
 To check a port or a microphone in air, pass a point inside the air space in
 the original STL coordinates and units. This example runs from the repository root.
@@ -391,7 +397,18 @@ One HDF5 file per body:
 | `chief_points` | (N_c, 3) | only when CHIEF is used: the interior points |
 | `solver_krylov`, `solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`, `solver_chief_residual` | (F,) | `--solver iterative` only: method, iterations, final residual estimate, products, convergence and CHIEF probe residual per frequency |
 
-With `--resume`, the solver skips completed frequencies after checking the setup.
+If an iterative solve fails to converge, the file keeps the last pressure
+estimate and diagnostics with `freq_done = 0`. The command finishes the other
+frequencies and exits with an error before SOFA export. To retry, repeat the
+command with `--resume` and a higher `--maxiter`. In Python, pass `resume=True`
+and increase `maxiter`. Keep the tolerance and other problem settings unchanged.
+The solver skips completed frequencies and retries failed ones, including
+those marked complete in older files.
+
+`load_table` checks the requested frequencies for completion and convergence
+and the selected pressures for finite values. Use `load_table(path, band=(0, 1000))`
+to read just the first kilohertz if it is complete. SOFA export checks the full table.
+
 When updating from 0.5.0, write to a new file to apply the [numerical corrections](../CHANGELOG.md)
 to every frequency. These affect the NumPy double-layer kernel at small distances
 and Numba's near-field search for iterative impedance solves.
