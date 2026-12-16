@@ -5,7 +5,7 @@ import pytest
 from stl2bem import mesh_from_arrays, chief_points, solve_table, rigid_sphere, project_to_surface
 from stl2bem.analysis import load_table
 from stl2bem.backend import Backend
-from stl2bem.kernels import Elements, double_layer
+from stl2bem.kernels import Elements, _dynamic_factor, double_layer
 from stl2bem.panels import closest_points_on_triangles
 from stl2bem.shapes import box, cylinder, icosphere
 
@@ -15,6 +15,36 @@ BK = Backend("numpy")
 def _elements(mesh, dyn_quad=1):
     return Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
                     dyn_quad=dyn_quad, real_dtype=np.float64)
+
+
+@pytest.mark.parametrize("dtype, tiny", [(np.float32, 1e-21), (np.float64, 1e-160)])
+@pytest.mark.parametrize("k", [0., 10.])
+def test_dynamic_factor_at_small_radii(dtype, tiny, k):
+    cdtype = np.result_type(dtype, np.complex64)
+    r = np.array([0., tiny, 1e-10, 0.0099, 0.0101, 0.1], dtype=dtype)
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        factor, safe = _dynamic_factor(np, k, r, cdtype)
+    assert factor.dtype == cdtype
+    np.testing.assert_array_equal(safe, np.where(r > 0, r, 1))
+    limit = -(k ** 2) / (8 * np.pi)
+    np.testing.assert_allclose(factor[:3], limit, rtol=2e-7)
+    x = k * r[3:].astype(np.float64)
+    expected = (1 - np.cos(x) - x * np.sin(x) + 1j * (np.sin(x) - x * np.cos(x)))
+    expected /= 4 * np.pi * r[3:].astype(np.float64) ** 2
+    # The first omitted series term relative to the leading term is (kr)^5 / 420.
+    np.testing.assert_allclose(factor[3:], expected, rtol=3e-5 if dtype == np.float32 else 3e-8)
+
+
+def test_nearly_coincident_quadrature_point():
+    mesh = mesh_from_arrays(*icosphere(0.05, 1))
+    el = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas)
+    points = el.qp[0].copy()
+    zeros = points == 0
+    assert zeros.any()
+    points[zeros] = 1e-21
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        matrix = double_layer(10., points, el, np.complex64, threads=1)
+    assert np.isfinite(matrix).all()
 
 
 @pytest.mark.parametrize("shape", ["sphere", "box", "cylinder"])
