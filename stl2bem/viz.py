@@ -1,10 +1,4 @@
-"""Pressure on points around the body (field maps) and on its elements.
-
-    from stl2bem.viz import plane_grid, field_on_points
-    pts, shape = plane_grid(center=(0, 0, 0), u=(1, 0, 0), v=(0, 0, 1), half=(0.3, 0.3),
-                            n=(181, 181))
-    p = field_on_points(mesh, 2000.0, [1, 0, 0], pts).reshape(shape)
-"""
+"""Evaluate acoustic pressure at field points and surface elements."""
 from __future__ import annotations
 
 import os
