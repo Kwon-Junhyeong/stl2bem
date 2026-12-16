@@ -1,11 +1,6 @@
-"""CHIEF interior points for an arbitrary closed surface.
+"""Select interior CHIEF points by ray casting and farthest-point sampling.
 
-The CBIE of the exterior Neumann problem has no unique solution at the interior Dirichlet
-eigenfrequencies of the body (irregular frequencies). CHIEF (Schenck 1968) adds the interior
-condition at points inside the body, and the augmented system is solved by least squares. The points
-are drawn at random in the bounding box, kept if they lie inside the body (ray casting) and far
-enough from the surface, and spread by farthest-point sampling. The rule for their number is
-described in docs/method.md, "Boundary integral equations".
+See the boundary integral equations in docs/method.md for the point count.
 """
 from __future__ import annotations
 
