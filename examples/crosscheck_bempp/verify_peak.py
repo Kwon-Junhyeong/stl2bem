@@ -1,5 +1,4 @@
-"""Check the fitted bempp-cl resonance of the bottle by solving at the fitted peak frequency itself.
-"""
+"""Evaluate the bempp-cl pressure at the fitted resonance frequency of the bottle."""
 import json
 import os
 import sys

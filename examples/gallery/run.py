@@ -1,12 +1,8 @@
-"""Gallery, step 1 (compute): six everyday objects (CAD models exported from Fusion as STL, mm).
+"""Compute field slices, surface pressures and cavity responses for the gallery models.
 
-For each object it stores in data/<name>.npz:
-  field     total pressure on a plane through the object (NaN inside the body), one frequency and
-            direction
-  surface   element values of the surface pressure, same frequency and direction
-  spec_f, spec_p   (hollow objects) pressure at a point in the air inside, over frequency
-
-    python examples/gallery/run.py [--backend cupy] [--only star,boat] [--n 241]
+Each archive contains a planar pressure grid (NaN inside the body) and surface
+values at the same frequency. For cavities, spec_f and spec_p contain the
+frequencies and complex pressures at the interior probe.
 """
 from __future__ import annotations
 
@@ -29,8 +25,7 @@ C = 343.0
 X, Y, Z = np.eye(3)
 _D = np.array([1.0, 0, 0.35]) / np.linalg.norm([1.0, 0, 0.35])
 
-# plane = (center, u, v) in meters; doa = unit vector towards the source; probe = a point in the air
-# inside
+# Plane centre and probe coordinates are in metres. The direction points towards the source.
 MODELS = {
     "star":   dict(freq=4000.0, doa=X, plane=((0, 0, 0.002), X, Y), half=(0.16, 0.16)),
     "boat":   dict(freq=3000.0, doa=_D, plane=((0, 0, 0.03), X, Z), half=(0.2, 0.12)),

@@ -1,13 +1,6 @@
-"""Benchmark: time and peak memory per frequency against the number of elements, CPU and GPU.
+"""Measure CPU and GPU time and peak memory per frequency for a rigid box.
 
-Body: a 30 x 20 x 15 cm box with n x n squares per face (12 n^2 triangles), 8 microphones on the
-surface, 6 840 plane-wave directions (1 degree in azimuth x 10 degrees in elevation), 20 CHIEF
-points. Every case runs in its own process so that peak memory can be read: resident memory on the
-CPU, device memory sampled during the solve on the GPU (above what the process held before).
-Times are per frequency (two frequencies solved after a warm-up on a small mesh), assembly included.
-
-    python examples/benchmark/run.py --backend numpy --n 10,15,20,25,30
-    python examples/benchmark/run.py --backend cupy  --n 10,15,20,25,30,35
+A mesh with n subdivisions per edge has 12 n² triangular elements.
 """
 from __future__ import annotations
 
@@ -43,7 +36,7 @@ def case(n: int, backend: str) -> dict:
         return time.time() - t0, len(pts)
 
     sampler = None
-    if backend == "cupy":  # device memory in use, sampled while solving (the pool is freed after)
+    if backend == "cupy":
         import threading
         import cupy
         state = {"base": None, "peak": 0, "run": True}
@@ -55,7 +48,6 @@ def case(n: int, backend: str) -> dict:
                 time.sleep(0.05)
 
     with tempfile.TemporaryDirectory() as tmp:
-        # warm-up
         solve(mesh_from_arrays(*box(0.3, 0.2, 0.15, 4)), [500.0], os.path.join(tmp, "w.h5"))
         mesh = mesh_from_arrays(*box(0.3, 0.2, 0.15, n))
         if backend == "cupy":

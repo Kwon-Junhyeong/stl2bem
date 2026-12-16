@@ -1,13 +1,7 @@
-"""CPU boundary products compiled with Numba (optional dependency).
+"""Compute boundary matrix products with Numba.
 
-Each thread fills a tile of rows (A X) or of conjugated columns (A^H Y) and multiplies it by BLAS,
-so the outputs of the threads are disjoint. The entries are those of ``kernels._fill_rows`` with
-the analytic integration. To allow vectorization, the geometry is passed as
-arrays of shape (3, N), and atan2, sin and cos are branch-free polynomials (Cephes), whose error
-is a few units in the last place. The functions are generic in the precision; the polynomials and
-constants of float32 or float64 are chosen at compile time. For impedance products the scratch
-vector v shares distances and phases with M. The cached near entries replace its quadrature
-values before multiplication by the source coefficients, including on the diagonal.
+Geometry arrays have shape (3, N). Each thread writes disjoint rows of A X or
+Aᴴ Y. The impedance term uses cached single-layer entries for near interactions.
 """
 from __future__ import annotations
 
@@ -52,14 +46,17 @@ if nb is not None:
     f4, i4 = np.float32, np.int32
     jit = dict(error_model="numpy", cache=True)
 
-    @nb.njit(inline="always", **jit)
+    @nb.njit(**jit)
     def _sincos32(u):  # Cephes sinf, cosf
         n = i4(u * f4(0.63661977236758134) + f4(0.5))
         nf = f4(n)
-        y = ((u - nf * f4(1.5703125)) - nf * f4(4.837512969970703125e-4)) - nf * f4(7.54978995489188216e-8)
+        y = (((u - nf * f4(1.5703125)) - nf * f4(4.837512969970703125e-4))
+             - nf * f4(7.54978995489188216e-8))
         z = y * y
-        s = ((f4(-1.9515295891e-4) * z + f4(8.3321608736e-3)) * z + f4(-1.6666654611e-1)) * z * y + y
-        c = (((f4(2.443315711809948e-5) * z + f4(-1.388731625493765e-3)) * z + f4(4.166664568298827e-2))
+        s = ((f4(-1.9515295891e-4) * z + f4(8.3321608736e-3)) * z
+             + f4(-1.6666654611e-1)) * z * y + y
+        c = (((f4(2.443315711809948e-5) * z + f4(-1.388731625493765e-3)) * z
+              + f4(4.166664568298827e-2))
              * z * z - f4(0.5) * z + f4(1.0))
         q = n & 3
         sv = c if (q & 1) == 1 else s
@@ -84,7 +81,7 @@ if nb is not None:
         r = f4(3.1415926535897931) - r if x < f4(0.0) else r
         return math.copysign(r, y)
 
-    @nb.njit(inline="always", **jit)
+    @nb.njit(**jit)
     def _sincos64(u):  # Cephes sin, cos
         n = i4(u * 0.63661977236758134 + 0.5)
         nf = float(n)
@@ -93,9 +90,12 @@ if nb is not None:
         s = y + y * z * (((((1.58962301576546568060e-10 * z - 2.50507477628578072866e-8) * z
                             + 2.75573136213857245213e-6) * z - 1.98412698295895385996e-4) * z
                           + 8.33333333332211858878e-3) * z - 1.66666666666666307295e-1)
-        c = 1.0 - 0.5 * z + z * z * (((((-1.13585365213876817300e-11 * z + 2.08757008419747316778e-9) * z
-                                        - 2.75573141792967388112e-7) * z + 2.48015872888517045348e-5) * z
-                                      - 1.38888888888730564116e-3) * z + 4.16666666666665929218e-2)
+        c = 1.0 - 0.5 * z + z * z * (((((-1.13585365213876817300e-11 * z
+                                         + 2.08757008419747316778e-9) * z
+                                        - 2.75573141792967388112e-7) * z
+                                       + 2.48015872888517045348e-5) * z
+                                      - 1.38888888888730564116e-3) * z
+                                     + 4.16666666666665929218e-2)
         q = n & 3
         sv = c if (q & 1) == 1 else s
         cv = s if (q & 1) == 1 else c
@@ -112,9 +112,11 @@ if nb is not None:
         big = t > 0.66
         t = (t - 1.0) / (t + 1.0) if big else t
         z = t * t
-        p = (((-8.750608600031904122785e-1 * z - 1.615753718733365076637e1) * z - 7.500855792314704667340e1) * z
+        p = (((-8.750608600031904122785e-1 * z - 1.615753718733365076637e1) * z
+              - 7.500855792314704667340e1) * z
              - 1.228866684490136173410e2) * z - 6.485021904942025371773e1
-        qq = ((((z + 2.485846490142306297962e1) * z + 1.650270098316988542046e2) * z + 4.328810604912902668951e2) * z
+        qq = ((((z + 2.485846490142306297962e1) * z + 1.650270098316988542046e2) * z
+               + 4.328810604912902668951e2) * z
               + 4.853903996359136964868e2) * z + 1.945506571482613964425e2
         r = t + t * z * p / qq
         r = r + (0.78539816339744831 + 3.061616997868382943065e-17) if big else r
@@ -129,7 +131,8 @@ if nb is not None:
 
     @nb.njit(inline="always", **jit)
     def _constants64(x):
-        return (1.0, 0.0, 0.5, 1 / (2 * math.pi), 1 / (4 * math.pi), 0.1, 1 / 8, 1 / 144, 1 / 3, 1 / 30)
+        return (1.0, 0.0, 0.5, 1 / (2 * math.pi), 1 / (4 * math.pi), 0.1,
+                1 / 8, 1 / 144, 1 / 3, 1 / 30)
 
     @overload(_sincos, inline="always")
     def _ov_sincos(u):
@@ -137,7 +140,8 @@ if nb is not None:
 
     @overload(_atan2, inline="always")
     def _ov_atan2(y, x):
-        return (lambda y, x: _atan2_32(y, x)) if y == types.float32 else (lambda y, x: _atan2_64(y, x))
+        return ((lambda y, x: _atan2_32(y, x)) if y == types.float32
+                else (lambda y, x: _atan2_64(y, x)))
 
     @overload(_constants, inline="always")
     def _ov_constants(x):
@@ -297,7 +301,8 @@ def _geometry(el):
         rdt = el.real_dtype
         t = lambda a: np.ascontiguousarray(np.asarray(a).T, dtype=rdt)
         qp = np.ascontiguousarray(np.asarray(el.qp).transpose(0, 2, 1), dtype=rdt)
-        wq = np.ascontiguousarray(np.asarray(el.qw)[:, None] * np.asarray(el.areas)[None], dtype=rdt)
+        wq = np.ascontiguousarray(np.asarray(el.qw)[:, None] * np.asarray(el.areas)[None],
+                                  dtype=rdt)
         g = (t(el.v0), t(el.v1), t(el.v2), t(el.n2), t(el.normals), qp, wq)
         el._cpu_geometry = g
     return g
@@ -314,7 +319,8 @@ def double_layer_apply_cpu(k: float, x, el, X, n_self: int = 0, diag: float = 0.
     T, N = x.shape[0], el.n
     X = np.ascontiguousarray(X)
     long = T if adjoint else N
-    tile = int(max(1, min(MAX_TILE, budget_mb * 2 ** 20 // (nb.get_num_threads() * long * X.itemsize))))
+    tile = int(max(1, min(MAX_TILE, budget_mb * 2 ** 20
+                          // (nb.get_num_threads() * long * X.itemsize))))
     out = np.empty((N if adjoint else T, X.shape[1]), X.dtype)
     args = (rdt.type(k), int(n_self), X.dtype.type(diag), tile, *_geometry(el), X, out, layer)
     if adjoint:

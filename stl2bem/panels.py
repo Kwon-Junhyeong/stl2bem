@@ -1,16 +1,8 @@
-"""Receivers (microphones): reading their positions and placing them on the surface.
+"""Map microphone positions to surface elements or exterior field points.
 
-The solver has three receiver modes:
-
-surface
-    Each microphone is projected onto the closest point of the surface, and the pressure there is
-    the boundary-integral representation corrected by the solid-angle fractions of the elements
-    under the point (`surface_receivers`). It converged at second order on a rigid sphere. Default.
-field
-    The pressure is evaluated at the given points, which must lie outside the body: microphones
-    held away from the surface, or any field point.
-snap
-    The pressure of the element whose centroid is closest, a constant element value.
+Surface receivers use the solid-angle correction at the projected position.
+Field receivers retain their coordinates. Snapped receivers use the pressure
+of the nearest element centroid.
 """
 from __future__ import annotations
 

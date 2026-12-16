@@ -60,6 +60,20 @@ a plane wave, a point source is scattered even at 0 Hz (its field is not uniform
 Sources must lie outside the body; within about two element sizes of the surface the incident field varies across
 elements and the mesh should be refined there.
 
+### Rigid sphere reference solution
+
+For a plane wave travelling along **u**, let γ be the angle between **u** and the
+receiver radius vector. In the exp(−jωt) convention the pressure at radius r ≥ a is
+
+    p(r, γ) = Σₙ (2n + 1) jⁿ [jₙ(kr) − jₙ′(ka) hₙ(kr) / hₙ′(ka)] Pₙ(cos γ).
+
+Here jₙ and hₙ are the spherical Bessel and first-kind Hankel functions.
+At r = a the Wronskian reduces the bracket to j / [(ka)² hₙ′(ka)].
+The solver convention uses the complex conjugate of this series with **u** = −**d**.
+
+At small ka, hₙ′(ka) can overflow at high orders. The implementation checks that
+the last retained terms have converged before discarding any terms affected by overflow.
+
 ## Boundary integral equations
 
 With the double-layer operator
@@ -190,9 +204,9 @@ Flat triangles, constant pressure per element, collocation at the element centro
   r → 0 (a series is used for kr < 0.1). It is integrated with a symmetric 1-, 3- or 7-point triangle rule.
 * The self term (x at the centroid of its own flat element) is zero.
 
-The original, unreleased code evaluated the whole kernel once at the element centroid (one-point rule). That rule
-is exact in the far field but fails when the distance between elements is comparable to their size;
-`--integration centroid` keeps it for comparison.
+With `--integration centroid`, one sample at the triangle centroid represents the
+entire kernel. The approximation loses accuracy when the source and target
+separation is comparable to the element size.
 
 **Receivers.** After solving for the element pressures p_j:
 
@@ -244,8 +258,8 @@ is exact in the far field but fails when the distance between elements is compar
   changed the error by at most 0.52 %, while at 0.1 and 1 mm the corrected value was 5-10 and 15-30 times less accurate
   than at 1 nm; on faces, edges and vertices of the test polyhedra the change grew in proportion to the height from
   10 nm to 0.1 mm, and the 1 nm value equalled the zero-height limit to 1.1 × 10⁻⁶.
-* *Original code*: the value of the element whose centroid is closest (`--receivers snap`), 2-4 mm away on typical
-  meshes; first-order accurate.
+* *Nearest centroid* (`--receivers snap`): each receiver takes the pressure of the
+  element whose centroid is closest. The position error is first order in the element size.
 
 **Linear algebra.** For every frequency: assemble ½I + M (N×N) and the CHIEF rows (N_c×N) into one matrix A (on the
 GPU in one CUDA kernel, a thread per pair of target and element), then
@@ -427,8 +441,41 @@ mode: if CHIEF results look suspicious at some frequencies, solving with both fo
   limit, the 95th percentile and how many elements are larger at the highest frequency: a mean edge below λ/6 can
   hide a few large triangles, which CAD exports often have. The error of constant elements falls with the square of
   the element size (examples/validation_sphere).
-* Closed, consistently oriented surface. Assemblies exported from CAD usually are not: merge them with
-  `stl2bem-prep` (voxel union).
+* Use closed, consistently oriented surfaces. For [hollow bodies](usage.md#hollow-bodies),
+  keep walls facing the exterior air, including those inside open cavities. To merge overlapping
+  CAD parts, use [voxel union](usage.md#preparing-cad). Features near the grid spacing can disappear.
+* Check narrow ports at a finer pitch. For a single connected, closed and consistently wound input
+  without added solid points, the preparation tool compares the number of through holes where both
+  surfaces admit that count. It also samples one voxel in each of the eight largest regions filled
+  by the grid. These checks can miss changes in passage width or connectivity. Use `--air_point`
+  to check specific locations, including in assemblies. A point in air alone cannot establish
+  that both ends of a duct are open.
+* [Straight passage checks](usage.md#checking-straight-passages) use nearly convex inner rims
+  on parallel planar faces. The rims must align and share a connected wall. Curved ducts,
+  branches, sloping entrances and large changes of section can go undetected. An empty report
+  gives no evidence that a cavity is sealed.
+* The reported fraction counts sampled lines through the original opening that remain clear
+  after voxelization. Each line extends one pitch beyond both rims. A shifted or curved path
+  can still carry sound when none of these lines remains clear. Compare sections and microphone
+  responses before choosing a pitch.
+* For a port already present in a closed STL, [refine the walls](usage.md#refining-a-closed-mesh)
+  around the mouth and along the passage. Check the response at each microphone as you reduce
+  the local edge limit, then reduce the global limit separately. Compare complex pressures at
+  the same frequencies and sample the peak more finely to detect a shift in resonance.
+* The [gap and wall search](usage.md#finding-gaps-and-thin-walls) samples each original
+  triangle at its centroid. The outward normal probes air and the inward normal probes
+  solid material. The first surface hit must face the starting triangle to within 30°
+  of opposite normals. Use disjoint, outward-oriented shells without enclosed surfaces.
+  A narrow feature between samples or an oblique wall can be missed. Inspect the mesh
+  and add refinement centres where needed. A detected gap may be a recess or the space
+  between bodies. The sample count does not measure the number of ports.
+* [Frequency and width limits](usage.md#sizing-edges-by-frequency-and-width) are starting
+  points for a convergence check. The global limit is the smaller of the requested edge
+  length and `c / (6 f_max)` when both are given. For a sampled width `w` and a requested
+  ratio `n`, the local limit at distance `d` from an endpoint is
+  `w/n + 0.7 max(d - radius, 0)`. At each edge midpoint the smallest applicable limit
+  wins. A wavelength can be much larger than a resonant cavity. Tighten the global
+  limit independently of the port limit and compare microphone responses.
 * Thin plates: with exact static integration a plate thinner than the elements is no longer singular, but the CBIE
   of a body of vanishing thickness becomes ill-conditioned; check with two meshes.
 * Sharp resonances: single precision (the default) loses accuracy where the response peaks strongly, because small

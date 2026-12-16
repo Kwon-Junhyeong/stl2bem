@@ -1,11 +1,11 @@
-"""Fast CPU tests (NumPy backend). Run: python -m pytest -q"""
+"""CPU regression tests for mesh preparation and acoustic response tables."""
 import numpy as np
 import pytest
 
 from stl2bem import mesh_from_arrays, chief_points, solve_table, rigid_sphere, project_to_surface
 from stl2bem.analysis import load_table
 from stl2bem.backend import Backend
-from stl2bem.kernels import Elements, double_layer
+from stl2bem.kernels import Elements, _dynamic_factor, double_layer
 from stl2bem.panels import closest_points_on_triangles
 from stl2bem.shapes import box, cylinder, icosphere
 
@@ -15,6 +15,36 @@ BK = Backend("numpy")
 def _elements(mesh, dyn_quad=1):
     return Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
                     dyn_quad=dyn_quad, real_dtype=np.float64)
+
+
+@pytest.mark.parametrize("dtype, tiny", [(np.float32, 1e-21), (np.float64, 1e-160)])
+@pytest.mark.parametrize("k", [0., 10.])
+def test_dynamic_factor_at_small_radii(dtype, tiny, k):
+    cdtype = np.result_type(dtype, np.complex64)
+    r = np.array([0., tiny, 1e-10, 0.0099, 0.0101, 0.1], dtype=dtype)
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        factor, safe = _dynamic_factor(np, k, r, cdtype)
+    assert factor.dtype == cdtype
+    np.testing.assert_array_equal(safe, np.where(r > 0, r, 1))
+    limit = -(k ** 2) / (8 * np.pi)
+    np.testing.assert_allclose(factor[:3], limit, rtol=2e-7)
+    x = k * r[3:].astype(np.float64)
+    expected = (1 - np.cos(x) - x * np.sin(x) + 1j * (np.sin(x) - x * np.cos(x)))
+    expected /= 4 * np.pi * r[3:].astype(np.float64) ** 2
+    # The first omitted series term relative to the leading term is (kr)^5 / 420.
+    np.testing.assert_allclose(factor[3:], expected, rtol=3e-5 if dtype == np.float32 else 3e-8)
+
+
+def test_nearly_coincident_quadrature_point():
+    # All three vertices of each bottom triangle have z = 0, regardless of rounding.
+    mesh = mesh_from_arrays(*box(0.1, 0.1, 0.1, 1, center=(0., 0., 0.05)))
+    el = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas)
+    points = el.qp[0, el.qp[0, :, 2] == 0].copy()
+    assert len(points) == 2
+    points[:, 2] = -1e-21
+    with np.errstate(over="raise", divide="raise", invalid="raise"):
+        matrix = double_layer(10., points, el, np.complex64, threads=1)
+    assert np.isfinite(matrix).all()
 
 
 @pytest.mark.parametrize("shape", ["sphere", "box", "cylinder"])
@@ -46,8 +76,7 @@ def test_static_identities(shape):
 
 
 def test_centroid_rule_matches_original_formula():
-    """integration='centroid' is the original one-point kernel G (-jk - 1/r) (R.n) / r A with a zero
-    diagonal.
+    """Centroid quadrature uses G (-jk - 1/r) (R.n) / r A and a zero diagonal.
     """
     v, t = icosphere(0.1, 1)
     m = mesh_from_arrays(v, t)
@@ -110,7 +139,7 @@ def test_receivers_on_vertices_and_edges(tmp_path):
     on_edge = 0.5 * (e[:, 0] + e[:, 1])
     mics = np.concatenate([on_vertex, on_edge])
     rec, elem, _ = surface_receivers(mics, m, verbose=False)
-    assert elem[0].shape[1] >= 5                                    # vertices touch 5-6 elements
+    assert elem[0].shape[1] >= 5  # vertices touch 5-6 elements
     exact_pts = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
     doa = np.array([[1.0, 0, 0], [0, 0, 1.0], [0.6, 0.8, 0]])
     pts = chief_points(m, n=12, seed=0, use_gpu=False, verbose=False)
@@ -169,15 +198,15 @@ def test_rigid_sphere_series_at_low_ka():
     d = rng.normal(size=(40, 3))
     d /= np.linalg.norm(d, axis=1, keepdims=True)
     pts = np.array([[0.0, a, 0.0], [0.0, -a, 0.0], [0.3, 0.0, 0.0]])
-    for ka in (0.005, 0.05, 0.2):  # 18, 175 and 700 Hz for this radius; 0.05 and 0.2 failed before
+    for ka in (0.005, 0.05, 0.2):
         k = ka / a
         pw = rigid_sphere(k, a, pts, d)
         for rs in (100.0, 1e4):
             p = rigid_sphere_point(k, a, pts, rs * d)
             assert np.isfinite(p).all()
-            assert np.abs(p - pw).max() < 2 * 0.3 / rs          # near-field correction ~ r / r_s
+            assert np.abs(p - pw).max() < 2 * 0.3 / rs  # near-field correction ~ r / r_s
         far = np.array([[100.0, 0.0, 0.0], [0.0, -1000.0, 0.0]])
-        q = rigid_sphere(k, a, far, d)                           # failed before (NaN)
+        q = rigid_sphere(k, a, far, d)
         assert np.isfinite(q).all()
         assert np.abs(q - np.exp(1j * k * far @ d.T)).max() < 1e-4
     # low-frequency limit on the surface: p = 1 + (3/2) j ka (d . r_hat) + O(ka^2) (package
@@ -237,7 +266,7 @@ def test_irregular_frequency_chief_and_burton_miller(tmp_path):
     mics = rng.normal(size=(12, 3))
     mics = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
     rec, elem, _ = surface_receivers(mics, m, verbose=False)
-    f = 343 / (2 * a)                                                  # ka = pi
+    f = 343 / (2 * a)  # ka = pi
     k = 2 * np.pi * f / 343
     doa = np.array([[1.0, 0, 0], [0, 0.6, 0.8]])
     ref = rigid_sphere(k, a, mics, doa)
@@ -281,7 +310,7 @@ def test_hypersingular_with_sliver_triangles_single_precision():
     o[ib] = p  # (.., b, a, ..) -> (.., p, a, ..) keeps the orientation
     tri[other] = o
     o2 = list(t[other])
-    o2[ia] = p                                    # and (.., b, p, ..)
+    o2[ia] = p  # (.., b, p, ..)
     tri.append(o2)
     m = mesh_from_arrays(v, np.array(tri))
     assert m.info["open_edges"] == 0 and m.info["winding_consistent"]
@@ -361,10 +390,610 @@ def test_open_mesh_is_refused_unless_allowed(tmp_path):
     from stl2bem import build_mesh, write_stl
     v, t = icosphere(0.05, 2)
     fn = tmp_path / "open.stl"
-    write_stl(fn, 1000 * v[t[1:]])                                    # one triangle missing: a hole
+    write_stl(fn, 1000 * v[t[1:]])  # open edge loop
     with pytest.raises(ValueError, match="not closed"):
         build_mesh(fn, units="mm", verbose=False)
     assert build_mesh(fn, units="mm", verbose=False, allow_open=True).info["open_edges"] > 0
+    with pytest.raises(ValueError, match="closed shells"):
+        build_mesh(fn, units="mm", verbose=False, exterior_only=True)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sealed_cavity_exterior(tmp_path, capsys, reverse):
+    from stl2bem import build_mesh, write_stl
+
+    v, t = icosphere(.1, 1)
+    u, r = icosphere(.03, 1, center=(.01, .02, 0.))
+    path = tmp_path / "sealed.stl"
+    write_stl(path, np.vstack((v[t], u[r[:, ::-1] if reverse else r])))
+    raw = build_mesh(path, units="m")
+    assert raw.info["nested_shells"] == 1 and len(raw.tris) == len(t) + len(r)
+    assert "enclosed shells" in capsys.readouterr().out
+    outer = build_mesh(path, units="m", exterior_only=True, recenter="centroid", verbose=False)
+    assert outer.info["removed_shells"] == 1 and outer.info["removed_triangles"] == len(r)
+    assert len(outer.verts) == len(v)
+    ref = mesh_from_arrays(v.astype(np.float32), t, recenter="centroid")
+    np.testing.assert_allclose(outer.centroids, ref.centroids, atol=1e-15)
+    np.testing.assert_allclose(outer.normals, ref.normals, atol=1e-14)
+
+
+def test_unrepaired_winding_is_reported_and_rejected(tmp_path, capsys):
+    from stl2bem.stl_io import build_mesh, print_report, write_stl
+
+    v, t = box(.1, .1, .1, 1)
+    t[0] = t[0, ::-1]
+    print_report(mesh_from_arrays(v, t))
+    report = capsys.readouterr().out
+    assert "inconsistent winding" in report and "corrected" not in report
+    assert "mesh valid up to" not in report
+    path = tmp_path / "box.stl"
+    write_stl(path, v[t])
+    with pytest.raises(ValueError, match="inconsistent winding"):
+        build_mesh(path, units="m", verbose=False)
+
+
+def test_mesh_requires_finite_vertices_and_usable_triangles():
+    v, t = box(.1, .1, .1, 1)
+    with np.errstate(all="raise"):
+        with pytest.raises(ValueError, match="no nondegenerate triangles"):
+            mesh_from_arrays(v, [[0, 0, 1]], file_normals=np.zeros((1, 3)))
+        with pytest.raises(ValueError, match="no triangles"):
+            mesh_from_arrays([], [])
+        v[0, 1] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            mesh_from_arrays(v, t)
+
+
+def test_exterior_rechecks_winding_after_normal_repair():
+    v, t = box(.048, .048, .048, 1)
+    verts = np.vstack((v, v * .8))
+    faces = np.vstack((t, t[:, ::-1] + len(v)))
+    normals = mesh_from_arrays(verts, faces).normals
+    faces[0] = faces[0, ::-1]
+    with pytest.raises(ValueError, match="consistent winding"):
+        mesh_from_arrays(verts, faces, exterior_only=True)
+    repaired = mesh_from_arrays(verts, faces, file_normals=normals)
+    assert repaired.info["winding_consistent"] and repaired.info["nested_shells"] == 1
+    outer = mesh_from_arrays(verts, faces, file_normals=normals, exterior_only=True)
+    assert outer.info["removed_shells"] == 1
+    np.testing.assert_array_equal(outer.tris, t)
+    np.testing.assert_array_equal(outer.source_triangle_indices, np.arange(len(t)))
+
+
+def test_exterior_keeps_separate_bodies_inside_the_bounding_box():
+    v, t = icosphere(.1, 1)
+    u, r = icosphere(.005, 1, center=(.08, .08, 0.))
+    mesh = mesh_from_arrays(np.vstack((v, u)), np.vstack((t, r[:, ::-1] + len(v))),
+                            exterior_only=True)
+    assert len(mesh.tris) == len(t) + len(r) and mesh.info["removed_shells"] == 0
+    offset = mesh.centroids[len(t):] - [.08, .08, 0.]
+    assert (np.sum(offset * mesh.normals[len(t):], axis=1) > 0).all()
+
+
+def test_exterior_preserves_input_material_indices(tmp_path):
+    from stl2bem import build_mesh, write_stl
+
+    v, t = box(.1, .1, .1, 2)
+    outer = v[t]
+    facets = np.empty((2 * len(t) + 1, 3, 3))
+    facets[0] = 0.
+    facets[1::2] = .8 * outer[:, ::-1]
+    facets[2::2] = outer
+    path = tmp_path / "housing.stl"
+    write_stl(path, facets)
+    raw = build_mesh(path, units="m", verbose=False)
+    mesh = build_mesh(path, units="m", exterior_only=True, verbose=False)
+    np.testing.assert_array_equal(raw.source_triangle_indices, np.arange(1, len(facets)))
+    np.testing.assert_array_equal(mesh.source_triangle_indices, np.arange(2, len(facets), 2))
+    labels = np.arange(len(facets)) % 3
+    np.testing.assert_array_equal(labels[mesh.source_triangle_indices], labels[2::2])
+    np.testing.assert_allclose(mesh.centroids, outer.mean(1), atol=1e-8)
+
+
+def _square_walls(rings, through=False):
+    corners = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
+    v = np.vstack([np.column_stack((r * corners, np.full(4, z))) for r, z in rings])
+    end = len(v) - 4
+    faces = [] if through else [(0, 2, 1), (0, 3, 2), (end, end+1, end+2), (end, end+2, end+3)]
+    for base in range(0, len(v) if through else end, 4):
+        for i in range(4):
+            a, b = base + i, base + (i + 1) % 4
+            c, d = (b + 4) % len(v), (a + 4) % len(v)
+            faces.extend([(a, b, c), (a, c, d)])
+    return v, np.array(faces)
+
+
+@pytest.mark.parametrize("width, thickness", [(4, 2), (8, 4), (12, 8)])
+def test_straight_passage_in_rotated_housing(width, thickness):
+    from scipy.spatial.transform import Rotation
+    from stl2bem._passages import locate
+
+    z = 48 - thickness
+    r = 24 - thickness
+    v, t = _square_walls([(24, 0), (24, 48), (width / 2, 48), (width / 2, z),
+                          (r, z), (r, thickness)])
+    rotation = Rotation.from_rotvec([.7, .4, -.3])
+    offset = [70, 20, -3]
+    xyz = (rotation.apply(v) + offset).astype(np.float32)
+    rims, passages = locate(mesh_from_arrays(xyz.astype(float) * .001, t))
+    assert len(rims) == 2 and len(passages) == 1
+    p = passages[0]
+    assert p.width * 1000 == pytest.approx(width, abs=1e-5)
+    assert p.depth * 1000 == pytest.approx(thickness, abs=1e-5)
+    expected = rotation.apply([0, 0, 48 - thickness / 2]) + offset
+    np.testing.assert_allclose(500 * (p.a.center + p.b.center), expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("case", ["blind", "tilt", "bend", "neck"])
+def test_report_omits_unsupported_passages(case):
+    from stl2bem._passages import locate
+
+    rings = [(24, 0), (24, 48), (4, 48)]
+    if case == "blind":
+        rings.append((4, 45))
+    else:
+        rings += [(3 if case == "neck" else 4, 46), (4, 44), (20, 44), (20, 4)]
+    v, t = _square_walls(rings)
+    if case == "tilt":
+        v[16:24, 2] += .02 * v[16:24, 0]
+    if case == "bend":
+        v[12:16, 0] += 1
+    rims, passages = locate(mesh_from_arrays(v * .001, t))
+    assert len(rims) == (1 if case == "blind" else 2)
+    assert not passages
+
+
+def test_passage_report_preserves_refinement(tmp_path, capsys):
+    from stl2bem import write_stl
+    from stl2bem.prep import main
+
+    v, t = _square_walls([(24, 0), (24, 48), (4, 48), (4, 44), (20, 44), (20, 4)])
+    src, out = tmp_path / "port.stl", tmp_path / "refined.stl"
+    write_stl(src, v[t])
+    args = [str(src), "--units", "mm"]
+    flag = ["--report_passages"]
+    assert main(args + flag) == 0
+    assert "minimum rim width 8, depth 4" in capsys.readouterr().out
+    assert not out.exists()
+    for invalid in [args, args + flag + ["--max_edge", "10"], args + [str(src)] + flag,
+                    args + flag + ["--air_point", "0", "0", "46"]]:
+        with pytest.raises(SystemExit):
+            main(invalid)
+    manual = ["--max_edge", "12", "--refine_at", "24", "0", "24", "--radius", "7",
+              "--local_edge", "2", "--out", str(out)]
+    assert main(args + manual) == 0
+    expected = out.read_bytes()
+    assert main(args + manual + flag) == 0
+    assert out.read_bytes() == expected
+
+
+def test_axial_paths_crossing_or_inside_a_solid():
+    from stl2bem._passages import _clear_paths
+
+    v, t = box(2., 2., 2., 1)
+    xy = np.array([[.1, .2], [1.1, .1]])
+    for low, high in [(-2., 2.), (-.5, .5), (-2., .5), (0., 2.)]:
+        np.testing.assert_array_equal(_clear_paths(v[t], xy, low, high), [False, True])
+    for low, high in [(-3., -2.), (2., 3.)]:
+        assert _clear_paths(v[t], xy, low, high).all()
+
+
+def test_passage_report_in_a_blind_recess(tmp_path, capsys):
+    from stl2bem import write_stl
+    from stl2bem.prep import main
+
+    v, t = _square_walls([(24, 0), (24, 48), (4, 48), (4, 45)])
+    src = tmp_path / "blind.stl"
+    write_stl(src, v[t])
+    assert main([str(src), "--units", "mm", "--report_passages"]) == 0
+    text = capsys.readouterr().out
+    assert "inner rims 1, straight passage candidates 0" in text
+    assert "may still be open" in text
+
+
+def test_passage_report_after_voxelization(tmp_path, capsys):
+    pytest.importorskip("skimage")
+    from stl2bem import write_stl
+    from stl2bem.prep import main
+
+    v, t = _square_walls([(24, 0), (24, 48), (4, 48), (4, 44), (20, 44), (20, 4)])
+    src, out = tmp_path / "port.stl", tmp_path / "merged.stl"
+    write_stl(src, v[t])
+    args = [str(src), "--units", "mm", "--out", str(out)]
+    assert main(args + ["--pitch", "4"]) == 0
+    expected = out.read_bytes()
+    args.append("--report_passages")
+    assert main(args + ["--pitch", "4"]) == 0
+    assert "Some axial paths are blocked" in capsys.readouterr().out
+    assert out.read_bytes() == expected
+    with pytest.raises(SystemExit, match="air point 1"):
+        main(args + ["--pitch", "8", "--air_point", "0", "0", "24"])
+    assert "No sampled axial path remains" in capsys.readouterr().out
+    assert out.read_bytes() == expected
+
+
+def test_exterior_keeps_a_cup_and_an_object_in_its_open_cavity():
+    v, faces = _square_walls([(1., -1.), (1., 1.), (.8, 1.), (.8, -.8)])
+    u, r = icosphere(.2, 1)
+    t = np.vstack((faces, r + len(v)))
+    m = mesh_from_arrays(np.vstack((v, u)), t, exterior_only=True)
+    np.testing.assert_array_equal(m.tris, t)
+    assert m.info["removed_shells"] == 0
+
+
+@pytest.mark.parametrize("width, thickness", [(4, 1), (8, 4), (12, 8)])
+def test_gap_and_wall_samples(width, thickness):
+    from scipy.spatial.transform import Rotation
+    from stl2bem.prep import find_close_surfaces
+
+    r = 24 - thickness
+    v, t = _square_walls([(24, 0), (24, 48), (width/2, 48), (width/2, 48-thickness),
+                          (r, 48-thickness), (r, thickness)])
+    v = Rotation.from_rotvec([.2, -.6, .4]).apply(v) + [73, 87, -42]
+    mesh = mesh_from_arrays(v.astype(np.float32).astype(float) / 1000, t)
+    gaps, walls = find_close_surfaces(mesh, max_gap=.013, max_wall=.009)
+    assert gaps.shape == (8, 2, 3) and len(walls) >= 32
+    for samples, expected in ((gaps, width), (walls, thickness)):
+        spans = np.linalg.norm(samples[:, 0] - samples[:, 1], axis=1)
+        np.testing.assert_allclose(spans, expected / 1000, atol=2e-8)
+    gaps, walls = find_close_surfaces(mesh, max_gap=(width - .1) / 1000)
+    assert gaps.shape == walls.shape == (0, 2, 3)
+
+
+def test_gap_search_stops_at_a_slanted_surface():
+    from scipy.spatial.transform import Rotation
+    from stl2bem.prep import find_close_surfaces
+
+    v, f = box(.002, .002, .002, 1)
+    u, t = box(.010, .010, .001, 1)
+    u = Rotation.from_euler("x", 45, degrees=True).apply(u) + [0, 0, .006]
+    pair = np.vstack((v, v + [0, 0, .012]))
+    faces = np.vstack((f, f + len(v)))
+    clear = mesh_from_arrays(pair, faces)
+    gaps, _ = find_close_surfaces(clear, max_gap=.010)
+    assert len(gaps) == 4
+    blocked = mesh_from_arrays(np.vstack((pair, u)), np.vstack((faces, t + len(pair))))
+    gaps, _ = find_close_surfaces(blocked, max_gap=.010)
+    assert not len(gaps)
+    reversed_body = mesh_from_arrays(pair, np.vstack((f, f[:, ::-1] + len(v))))
+    with pytest.raises(ValueError, match="outward"):
+        find_close_surfaces(reversed_body, max_gap=.010)
+
+
+def test_gap_search_invalid_inputs():
+    from stl2bem.prep import find_close_surfaces
+
+    v, t = box(1., 1., 1., 1)
+    mesh = mesh_from_arrays(v, t)
+    for options in ({}, dict(max_gap=0), dict(max_wall=np.nan), dict(max_gap=np.inf)):
+        with pytest.raises(ValueError, match="positive finite"):
+            find_close_surfaces(mesh, **options)
+    nested = mesh_from_arrays(np.vstack((v, v/2)), np.vstack((t, t + len(v))))
+    for invalid in (nested, mesh_from_arrays(v, t[:-1])):
+        with pytest.raises(ValueError, match="outer shells"):
+            find_close_surfaces(invalid, max_wall=.1)
+
+
+def test_gap_refinement_cli(tmp_path, capsys):
+    from stl2bem import build_mesh, write_stl
+    from stl2bem.prep import main
+
+    v, t = _square_walls([(24, 0), (24, 48), (4, 48), (4, 44), (20, 44), (20, 4)])
+    path, output = tmp_path / "housing.stl", tmp_path / "fine.stl"
+    write_stl(path, v[t])
+    args = [str(path), "--units", "mm", "--out", str(output)]
+    settings = ["--max_edge", "9", "--local_edge", "1.5", "--radius", "2"]
+    assert main(args + settings + ["--max_gap", "8", "--max_wall", "3"]) == 0
+    report = capsys.readouterr().out
+    assert "8 samples, minimum 8" in report and "No wall samples" in report
+    mesh = build_mesh(output, units="mm", recenter="none", verbose=False)
+    assert mesh.info["volume_m3"] == pytest.approx(46336e-9)
+    faces = mesh.verts[mesh.tris]
+    in_port = (np.abs(faces[:, :, :2]) <= .004001).all(axis=(1, 2))
+    assert in_port.sum() > 8
+    assert main(args + settings + ["--max_wall", "4", "--refine_at", "0", "0", "0"]) == 0
+    assert "36 samples, minimum 4" in capsys.readouterr().out
+    previous = output.read_bytes()
+    for options in (settings + ["--max_gap", "7"], ["--max_edge", "9", "--max_gap", "8"],
+                    ["--pitch", "2", "--max_wall", "4"]):
+        with pytest.raises(SystemExit):
+            main(args + options)
+        assert output.read_bytes() == previous
+
+
+def test_local_refinement_preserves_port_and_materials():
+    from stl2bem import points_inside
+    from stl2bem.prep import refine_mesh
+
+    v, f = _square_walls([(24, 0), (24, 48), (4, 48), (4, 44), (20, 44), (20, 4)])
+    raw = mesh_from_arrays(v * .001, np.vstack(([0, 0, 0], f)))
+    coarse = refine_mesh(raw, .018)
+    centers = np.array([[0., 0., .046], [.024, .01, .025]])
+    local = refine_mesh(coarse, .018, centers=centers, local_edge=.002, radius=.006)
+    assert len(raw.tris) < len(coarse.tris) < len(local.tris)
+    assert local.info["open_edges"] == 0 and local.info["winding_consistent"]
+    assert local.info["volume_m3"] == pytest.approx(raw.info["volume_m3"], rel=1e-12)
+    air = np.array([[0., 0., .024], [.003, 0., .046], [.005, 0., .046]])
+    inside = points_inside(air, local.verts, local.tris, use_gpu=False)
+    np.testing.assert_array_equal(inside, [False, False, True])
+    source = local.source_triangle_indices - 1
+    np.testing.assert_allclose(local.normals, raw.normals[source], atol=1e-13)
+    np.testing.assert_allclose(np.bincount(source, weights=local.areas), raw.areas, rtol=1e-12)
+    faces = local.verts[local.tris]
+    other = np.roll(faces, 1, axis=1)
+    lengths = np.linalg.norm(faces - other, axis=2)
+    assert lengths.max() <= .018 + 1e-12
+    for point in centers:
+        dist = np.linalg.norm(.5 * (faces + other) - point, axis=2)
+        assert lengths[dist <= .006].max() <= .002 + 1e-12
+
+
+def test_frequency_and_span_limits():
+    from stl2bem.prep import find_close_surfaces, refine_mesh
+
+    v, t = _square_walls([(24, 0), (24, 48), (4, 48), (4, 44), (20, 44), (20, 4)])
+    mesh = mesh_from_arrays(v * .001, t)
+    gaps, _ = find_close_surfaces(mesh, max_gap=.009)
+    auto = refine_mesh(mesh, f_max=6000., c=324., spans=gaps, edges_per_span=4)
+    manual = refine_mesh(mesh, .009, centers=gaps.reshape(-1, 3), local_edge=.002, radius=.002)
+    capped = refine_mesh(mesh, .009, f_max=650., spans=gaps, edges_per_span=4)
+    for result in (auto, capped):
+        np.testing.assert_array_equal(result.tris, manual.tris)
+        np.testing.assert_array_equal(result.verts, manual.verts)
+        np.testing.assert_array_equal(result.source_triangle_indices,
+                                      manual.source_triangle_indices)
+    wave = refine_mesh(mesh, .02, f_max=8000.)
+    assert wave.info["edge_max_m"] <= 343 / 48000
+    assert wave.info["edge_max_m"] > .004
+
+
+def test_overlapping_span_limits():
+    from stl2bem.prep import _mark_spans
+    from scipy.spatial import cKDTree
+
+    # The nearest centre allows a longer edge than the one farther away.
+    points = np.array([[0., 0., 0.], [.001, 0., 0.]])
+    sizes = np.array([.004, .001])
+    marked = np.array([False])
+    _mark_spans(marked, points[:1], np.array([.002]), cKDTree(points), sizes, sizes)
+    assert marked[0]
+    rng = np.random.default_rng(87)
+    points = rng.random((53, 3))
+    mid = rng.random((1000, 3))
+    length = rng.random(len(mid)) * .25
+    sizes = rng.uniform(.02, .2, len(points))
+    radii = rng.uniform(0., .2, len(points))
+    marked = length > .22
+    _mark_spans(marked, mid, length, cKDTree(points), sizes, radii)
+    d = np.linalg.norm(mid[:, None] - points, axis=2)
+    limit = sizes + .7 * np.maximum(d - radii, 0.)
+    np.testing.assert_array_equal(marked, length > np.minimum(.22, limit.min(1)))
+
+
+def test_span_search_on_offset_plates():
+    from stl2bem.prep import find_close_surfaces, refine_mesh
+
+    v, t = box(.04, .02, .004, 1)
+    pair = mesh_from_arrays(np.vstack((v, v + [.036, 0, .010])), np.vstack((t, t + len(v))))
+    gaps, _ = find_close_surfaces(pair, max_gap=.007)
+    assert not len(gaps)
+    gaps, _ = find_close_surfaces(refine_mesh(pair, .006), max_gap=.007)
+    assert len(gaps)
+    np.testing.assert_allclose(np.linalg.norm(gaps[:, 1] - gaps[:, 0], axis=1), .006)
+
+
+def test_span_sizing_cli(tmp_path):
+    from stl2bem import build_mesh, write_stl
+    from stl2bem.prep import main
+
+    v, t = _square_walls([(24, 0), (24, 48), (4, 48), (4, 44), (20, 44), (20, 4)])
+    path, out = tmp_path / "input.stl", tmp_path / "output.stl"
+    write_stl(path, v[t])
+    args = [str(path), "--units", "mm", "--out", str(out)]
+    settings = ["--f_max", "6000", "--c_sound", "324", "--max_gap", "9", "--edges_per_span", "4"]
+    assert main(args + settings) == 0
+    expected = out.read_bytes()
+    assert build_mesh(out, units="mm", verbose=False).info["edge_max_m"] <= .009001
+    assert main(args + ["--max_edge", "9", "--f_max", "650", "--max_gap", "9",
+                        "--local_edge", "2", "--radius", "2"]) == 0
+    assert out.read_bytes() == expected
+    for invalid in (["--f_max", "0"], ["--f_max", "nan"], ["--max_edge", "8", "--c_sound", "320"],
+                    ["--pitch", "2", "--f_max", "6000"],
+                    ["--f_max", "6000", "--edges_per_span", "5"],
+                    settings + ["--refine_at", "0", "0", "0"], settings + ["--local_edge", "2"],
+                    settings + ["--max_triangles", "200"]):
+        with pytest.raises(SystemExit):
+            main(args + invalid)
+        assert out.read_bytes() == expected
+
+
+def test_refinement_keeps_the_coordinate_frame(tmp_path):
+    from stl2bem import build_mesh, write_stl
+    from stl2bem.prep import refine_mesh
+
+    v, t = box(32, 24, 16, 1, center=(10., 20., 30.))
+    path = tmp_path / "box.stl"
+    write_stl(path, v[t])
+    mesh = build_mesh(path, units="mm", verbose=False)
+    result = refine_mesh(mesh, .01)
+    np.testing.assert_array_equal(result.info["origin_shift"], mesh.info["origin_shift"])
+    assert result.info["scale_to_m"] == .001
+    assert result.info["edge_max_m"] <= .01 + 1e-12
+    unchanged = refine_mesh(result, .01)
+    np.testing.assert_array_equal(unchanged.tris, result.tris)
+    np.testing.assert_array_equal(unchanged.source_triangle_indices, result.source_triangle_indices)
+
+
+def test_refinement_cli(tmp_path, capsys):
+    from stl2bem import build_mesh, write_stl
+    from stl2bem.prep import main
+
+    v, t = box(20, 20, 20, 1, center=(60., 0., 0.))
+    path, output = tmp_path / "box.stl", tmp_path / "refined.stl"
+    write_stl(path, v[t])
+    args = [str(path), "--units", "mm", "--out", str(output)]
+    options = ["--max_edge", "10", "--local_edge", "2", "--radius", "4",
+               "--refine_at", "70", "0", "0", "--refine_at", "90", "0", "0"]
+    assert main(args + options + ["--air_point", "71", "0", "0"]) == 0
+    assert "Region 2 contains no edge midpoint" in capsys.readouterr().out
+    result = build_mesh(output, units="mm", recenter="none", verbose=False)
+    np.testing.assert_allclose(result.info["bbox_min"], [.05, -.01, -.01])
+    assert result.info["edge_max_m"] <= .01 + 1e-12
+    previous = output.read_bytes()
+    for invalid in (options + ["--max_triangles", "24"], options + ["--air_point", "60", "0", "0"],
+                    options + ["--keep_all"], ["--pitch", "1", "--local_edge", "1"],
+                    ["--max_edge", "3", "--refine_at", "0", "0", "0"]):
+        with pytest.raises(SystemExit):
+            main(args + invalid)
+        assert output.read_bytes() == previous
+
+
+def test_refinement_requires_closed_mesh_and_valid_limits():
+    from stl2bem.prep import refine_mesh
+
+    v, t = box(.02, .02, .02, 1)
+    with pytest.raises(ValueError, match="closed"):
+        refine_mesh(mesh_from_arrays(v, t[:-1]), .01)
+    m = mesh_from_arrays(v, t)
+    for h in [0., -1., np.nan, np.inf]:
+        with pytest.raises(ValueError, match="max_edge"):
+            refine_mesh(m, h)
+    for options in (dict(local_edge=.001), dict(radius=-1.), dict(max_triangles=-1),
+                    dict(centers=[[0., 0., np.nan]], local_edge=.001),
+                    dict(spans=[], edges_per_span=6), dict(edges_per_span=4),
+                    dict(f_max=np.inf), dict(f_max=600., c=0.),
+                    dict(spans=[[[0., 0., 0.], [0., 0., 0.]]], edges_per_span=4),
+                    dict(spans=[[[0., 0., 0.], [0., 0., .002]]], edges_per_span=0),
+                    dict(centers=[[0., 0., 0.]], local_edge=.02)):
+        with pytest.raises(ValueError):
+            refine_mesh(m, .01, **options)
+
+
+@pytest.mark.parametrize("blind", [False, True])
+def test_refinement_air_point_requires_exterior_air(tmp_path, blind):
+    from stl2bem import write_stl
+    from stl2bem.prep import main
+
+    # Both openings are 8 mm wide. The blind recess leaves a 1 mm partition.
+    rings = [(24, 0), (24, 48), (4, 48)]
+    if blind:
+        v, f = _square_walls(rings + [(4, 45)])
+        u, t = box(40, 40, 40, 1, center=(0., 0., 24.))
+        facets = np.vstack((v[f], u[t[:, ::-1]]))
+    else:
+        v, f = _square_walls(rings + [(4, 44), (20, 44), (20, 4)])
+        facets = v[f]
+    path, out = tmp_path / "housing.stl", tmp_path / "refined.stl"
+    write_stl(path, facets)
+    args = [str(path), "--units", "mm", "--max_edge", "12", "--out", str(out),
+            "--air_point", "0", "0", "46"]
+    assert main(args) == 0
+    saved = out.read_bytes()
+    args += ["--air_point", "0", "0", "24"]
+    if blind:
+        with pytest.raises(SystemExit, match="air point 2.*enclosed"):
+            main(args)
+        assert out.read_bytes() == saved
+    else:
+        assert main(args) == 0
+
+
+def test_prep_warns_when_a_port_closes(tmp_path, capsys):
+    pytest.importorskip("skimage")
+    from stl2bem import write_stl
+    from stl2bem.prep import main
+
+    v, f = _square_walls([(24, 0), (24, 48), (2, 48), (2, 44), (20, 44), (20, 4)])
+    path = tmp_path / "port.stl"
+    out = tmp_path / "prepared.stl"
+    write_stl(path, v[f])
+    args = [str(path), "--units", "mm", "--out", str(out)]
+    assert main(args + ["--pitch", "4"]) == 0
+    assert "filled air" in capsys.readouterr().out
+    probes = ["--air_point", "0", "0", "60", "--air_point", "0", "0", "24"]
+    assert main(args + ["--pitch", "2"] + probes) == 0
+    assert "2 points outside" in capsys.readouterr().out
+    saved = out.read_bytes()
+    with pytest.raises(SystemExit, match="air point 2"):
+        main(args + ["--pitch", "4"] + probes)
+    assert out.read_bytes() == saved
+
+
+def test_voxel_union_checks_both_chambers():
+    pytest.importorskip("skimage")
+    from pathlib import Path
+    from stl2bem import read_stl
+    from stl2bem.prep import voxel_union
+
+    path = Path(__file__).resolve().parents[1] / "examples" / "devices" / "coupled.stl"
+    if not path.exists():
+        pytest.skip("coupled cavity example not installed")
+    triangles, _ = read_stl(path)
+    # The inlet reaches the upper chamber even when the connecting bore closes.
+    points = [[0., 0., 50.], [0., 0., 17.]]
+    _, _, info = voxel_union([triangles], 2., air_points=points)
+    assert len(info["air_clearance"]) == 2 and min(info["air_clearance"]) > 0
+    with pytest.raises(ValueError, match="air point 2"):
+        voxel_union([triangles], 4., air_points=points)
+
+
+def test_prep_through_hole_and_air_clearance(capsys):
+    pytest.importorskip("skimage")
+    from stl2bem.prep import prep_report, voxel_union
+
+    v, f = _square_walls([(12, 0), (12, 24), (2, 24), (2, 0)], through=True)
+    body = v[f]
+    fine = voxel_union([body], 1., air_points=[[0., 0., 12.]])
+    assert fine[2]["air_clearance"][0] > 0
+    assert fine[2]["input_handles"] == fine[2]["output_handles"] == 1
+    coarse = voxel_union([body], 4.)
+    prep_report(*coarse)
+    assert "Through holes changed from 1 to 0" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="on or inside"):
+        voxel_union([body], 4., air_points=[coarse[0][0]])
+
+
+def test_prep_separate_parts_and_invalid_inputs(capsys):
+    pytest.importorskip("skimage")
+    from stl2bem.prep import prep_report, voxel_union
+
+    v, f = box(6, 6, 6, 1)
+    parts = [v[f], v[f] + [20, 0, 0]]
+    result = voxel_union(parts, 1., keep_largest=False)
+    assert result[2]["n_bodies"] == 2 and result[2]["input_handles"] is None
+    prep_report(*result)
+    assert "only the largest" not in capsys.readouterr().out
+    with pytest.raises(ValueError, match="air point 1"):
+        voxel_union(parts, 1., keep_largest=False, air_points=[[20, 0, 0]])
+    for pitch in [0, -1, np.inf, np.nan]:
+        with pytest.raises(ValueError, match="pitch"):
+            voxel_union(parts, pitch)
+    for points in [[], [1., 2., 3.], [[0, 0, np.nan]]]:
+        with pytest.raises(ValueError, match="air_points"):
+            voxel_union(parts, 1., air_points=points)
+
+
+@pytest.mark.parametrize("offset", [.07, .09])
+def test_exterior_rejects_touching_and_crossing_shells(offset):
+    v, t = icosphere(.1, 1)
+    u, r = icosphere(.03, 1, center=(offset, 0., 0.))
+    with pytest.raises(ValueError, match="touch or cross"):
+        mesh_from_arrays(np.vstack((v, u)), np.vstack((t, r + len(v))), exterior_only=True)
+
+
+def test_exterior_cli(tmp_path, capsys):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+
+    v, t = box(.1, .1, .1, 2)
+    path = tmp_path / "walls.stl"
+    write_stl(path, np.vstack((v[t], .8 * v[t[:, ::-1]])))
+    args = ["--stl", str(path), "--units", "m", "--exterior_only", "--dry_run",
+            "--n_receivers", "2", "--no_chief", "--backend", "numpy", "--out", str(tmp_path)]
+    assert main(args) == 0
+    assert "enclosed shells removed: 1" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main(args + ["--allow_open_mesh"])
 
 
 def test_resume_refuses_other_settings(tmp_path):
@@ -393,7 +1022,7 @@ def test_resume_refuses_other_settings(tmp_path):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
                     resume=True, dyn_quad=3, **kw)
     import h5py
-    with h5py.File(fn, "a") as f:  # a table written before the fingerprint existed
+    with h5py.File(fn, "a") as f:
         del f.attrs["setup_sha256"]
     with pytest.raises(ValueError, match="fingerprint"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
@@ -415,7 +1044,7 @@ def test_chief_point_count_grows_with_ka():
     base = chief_points(m, n=20, seed=0, use_gpu=False, verbose=False)
     assert np.array_equal(base, chief_points(m, n=20, seed=0, use_gpu=False, verbose=False,
                                              k_max=10.0))
-    k = 200.0                                                        # ka = 20
+    k = 200.0  # ka = 20
     pts = chief_points(m, n=20, seed=0, use_gpu=False, verbose=False, k_max=k)
     depth = _nearest_surface_dist(np.zeros((1, 3)), m.centroids)[0]  # about the radius
     # deepest candidate is random
@@ -466,7 +1095,7 @@ def test_chief_parts_rule_counts_every_thick_part(tmp_path):
     """
     import h5py
     from stl2bem.shapes import plate
-    k = 100.0                                                        # ka = 10
+    k = 100.0  # ka = 10
     one, two = mesh_from_arrays(*icosphere(0.1, 3)), _two_spheres(0.1, 0.05, 3)
     d1 = chief_points(one, n=20, seed=0, use_gpu=False, verbose=False, k_max=k)
     assert np.array_equal(d1, chief_points(one, n=20, seed=0, use_gpu=False, verbose=False,
@@ -598,10 +1227,48 @@ def test_estimate_and_solve_table_agree_at_the_budget_boundary(tmp_path):
                              budget_mb=budget)["adjoint"] == expect
 
 
+def test_load_checks_only_selected_frequencies(tmp_path):
+    import h5py
+
+    path = tmp_path / "partial.h5"
+    with h5py.File(path, "w") as f:
+        f["p"] = np.ones((1, 1, 3), np.complex64)
+        f["positions"] = np.zeros((1, 3))
+        f["doa_grid"] = [[1., 0., 0.]]
+        f["freqs"] = [0., 500., 1000.]
+    assert load_table(path).p.shape == (1, 1, 3)
+    with h5py.File(path, "r+") as f:
+        f["freq_done"] = [1, 1, 0]
+    assert load_table(path, band=(0., 500.)).p.shape == (1, 1, 2)
+    with pytest.raises(ValueError, match="incomplete.*1000"):
+        load_table(path)
+    with h5py.File(path, "r+") as f:
+        f["freq_done"][2] = 1
+        f["p"][0, 0, 2] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        load_table(path)
+    assert load_table(path, band=(500., 500.)).p.shape == (1, 1, 1)
+
+
+def test_sofa_rejects_incomplete_table(tmp_path):
+    import h5py
+    pytest.importorskip("sofar")
+    from stl2bem.sofa import main
+
+    path = tmp_path / "incomplete.h5"
+    with h5py.File(path, "w") as f:
+        f["p"] = np.zeros((1, 1, 1), np.complex64)
+        f["positions"] = np.zeros((1, 3))
+        f["doa_grid"] = [[1., 0., 0.]]
+        f["freqs"] = [500.]
+        f["freq_done"] = [0]
+    with pytest.raises(SystemExit, match="incomplete.*500"):
+        main([str(path)])
+    assert not path.with_suffix(".sofa").exists()
+
+
 def test_resume_continues_an_interrupted_table(tmp_path):
-    """A table cut off after its first frequency is completed by resume and equals the uninterrupted
-    one; a change of the frequencies inside the old comparison tolerance is refused; extra_metadata
-    cannot replace the fingerprint.
+    """Resuming preserves completed frequencies and requires the same setup fingerprint.
     """
     import h5py
     m = mesh_from_arrays(*icosphere(0.05, 1))
@@ -612,7 +1279,7 @@ def test_resume_continues_an_interrupted_table(tmp_path):
     full, cut = str(tmp_path / "full.h5"), str(tmp_path / "cut.h5")
     solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, full, **kw)
     solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, cut, **kw)
-    with h5py.File(cut, "a") as f:                      # as if stopped after the first frequency
+    with h5py.File(cut, "a") as f:  # interrupted after one frequency
         assert f.attrs["setup_sha256"] != "not the solver's"
         f["p"][:, :, 1:] = 0
         f["freq_done"][1:] = 0
@@ -848,7 +1515,7 @@ def test_surface_receivers_do_not_depend_on_the_evaluation_height(tmp_path, adjo
     scale = np.abs(ref).max()
     assert np.abs(p["double", 1e-9] - ref).max() < 1e-5 * scale  # linear in the height: 1.6e-6 here
     assert np.abs(p["single", 1e-9] - ref).max() < 3e-5 * scale  # single precision, same height
-    assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale  # the height of 0.2.1: visibly off
+    assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale
 
 
 def test_default_surface_height_is_one_nanometre():
@@ -950,7 +1617,7 @@ def _l_block(n=4):
         T.append(t[:, ::-1] if flip else t)
     for (i, j) in cells:
         X, Y = np.meshgrid(nodes[i], nodes[j], indexing="ij")
-        for z, flip in ((zb[0], True), (zb[1], False)):                         # bottom and top
+        for z, flip in ((zb[0], True), (zb[1], False)):  # bottom and top
             quad_grid(np.stack([X, Y, np.full_like(X, z)], -1), flip)
         for ax, side in ((0, 0), (0, 1), (1, 0), (1, 1)):  # side faces not shared with a cell
             nb = (i + (2 * side - 1), j) if ax == 0 else (i, j + (2 * side - 1))
@@ -973,7 +1640,7 @@ def test_surface_receivers_on_a_concave_edge_and_vertex():
     fraction of the tangent cone: 3/4 on the 90-degree concave edge, 3/8 where it meets the top face
     (two convex edges and the concave one), 1/4 and 1/8 at the convex edge and vertex. The
     evaluation points lie outside the body, the corrected value on the concave edge agrees with the
-    value 1 mm beside it (up to 0.2.2 it was off by more than the value itself).
+    value 1 mm beside it.
     """
     from stl2bem import surface_receivers
     from stl2bem.chief import points_inside

@@ -1,14 +1,4 @@
-"""Analysis of response tables: loading, free-field references and direction-of-arrival error.
-
-A typical question: an array is mounted on a device, and the localization algorithm uses free-field
-steering vectors computed from the microphone positions alone. How far off are its estimates
-because of the body? `doa_error` feeds the table of the body to an estimator steered with another
-model (the free field, or another table) and returns the angular error for every source direction.
-
-    from stl2bem.analysis import load_table, free_field, doa_error
-    body = load_table("p_total_robot_..._4panel.h5")
-    err = doa_error(body, free_field(body), band=(300, 2600), method="srp-phat", search="azimuth")
-"""
+"""Read pressure tables, compute free-field responses and estimate localization errors."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -19,12 +9,12 @@ import numpy as np
 
 @dataclass
 class Table:
-    """Response table of R receivers, D directions and F frequencies.
+    """Pressure responses for R receivers, D directions and F frequencies.
 
     Attributes
     ----------
     p : ndarray of complex, shape (R, D, F)
-        Pressure in the package convention (see ``bem_core.CONVENTION``).
+        Complex pressure relative to the incident pressure at the origin.
     doa : ndarray, shape (D, 3)
         Unit vectors towards the sources.
     freqs : ndarray, shape (F,)
@@ -32,7 +22,7 @@ class Table:
     positions : ndarray, shape (R, 3)
         Receiver positions [m].
     attrs : dict
-        Attributes of the HDF5 file.
+        Table metadata.
     sources : ndarray, shape (D, 3), optional
         Positions of the point sources [m] (near field). None for plane waves.
     """
@@ -52,7 +42,7 @@ class Table:
         return az, el
 
     def select(self, receivers=None, doa=None, freqs=None) -> "Table":
-        """Table of the given receivers, directions and frequencies (indices, slices or masks)."""
+        """Select receivers, directions and frequencies by index array, slice or mask."""
         r = slice(None) if receivers is None else receivers
         d = slice(None) if doa is None else doa
         f = slice(None) if freqs is None else freqs
@@ -78,6 +68,12 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     Returns
     -------
     table : Table
+
+    Raises
+    ------
+    ValueError
+        If the selected frequencies include unfinished or unconverged results,
+        or the selected pressures contain non-finite values.
     """
     with h5py.File(path, "r") as f:
         doa = f["doa_grid"][:].astype(np.float64)
@@ -95,29 +91,44 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
             d_idx = np.arange(len(doa))
         f_idx = (np.arange(len(freqs)) if band is None
                  else np.nonzero((freqs >= band[0]) & (freqs <= band[1]))[0])
+        if "solver_converged" in f:
+            failed = ((f["solver_iterations"][:][f_idx] >= 0)
+                      & (f["solver_converged"][:][f_idx] == 0))
+            if failed.any():
+                hz = freqs[f_idx[failed][0]]
+                raise ValueError(f"iterative solver did not converge at {hz:g} Hz. "
+                                 "Resume with a higher iteration limit or select a converged band.")
+        if "freq_done" in f:
+            pending = f["freq_done"][:][f_idx] == 0
+            if pending.any():
+                hz = freqs[f_idx[pending][0]]
+                raise ValueError(f"incomplete table at {hz:g} Hz. Resume the calculation "
+                                 "or select a completed band.")
         p = f["p"][np.sort(r_idx)][:, np.sort(d_idx)][:, :, np.sort(f_idx)]
+        if not np.isfinite(p).all():
+            raise ValueError("selected pressures contain non-finite values")
         src = f["source_positions"][:][np.sort(d_idx)] if "source_positions" in f else None
     return Table(p, doa[np.sort(d_idx)], freqs[np.sort(f_idx)], pos[np.sort(r_idx)], attrs, src)
 
 
 def free_field(t: Table, positions=None, doa=None, c: float = 343.0) -> Table:
-    """Table of the same sources without the body.
+    """Compute free-field pressures at the receiver positions.
 
     Parameters
     ----------
     t : Table
-        Table that gives the frequencies, the directions and, when it has them, the point sources.
+        Reference frequencies, directions and optional point-source positions.
     positions : array_like, shape (R, 3), optional
-        Receiver positions [m]. Default: those of `t`.
+        Receiver positions [m]. By default, use the positions in `t`.
     doa : array_like, shape (D, 3), optional
-        Plane-wave directions. Default: the sources of `t`.
+        Plane-wave directions. By default, use the sources of `t`.
     c : float
         Speed of sound [m/s].
 
     Returns
     -------
     table : Table
-        Free-field pressure, normalized like the solver: 1 at the origin.
+        Free-field pressure normalized to unity at the origin.
     """
     pos = t.positions if positions is None else np.asarray(positions, np.float64)
     k = 2 * np.pi * t.freqs / c
@@ -185,15 +196,15 @@ def angle_between(u, v) -> np.ndarray:
 
 def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
               search: str = "azimuth", sources=None) -> dict:
-    """Localization error when the observations follow one table and the estimator another.
+    """Estimate the angular error for each source direction using a steering table.
 
     Parameters
     ----------
     truth : Table
-        Table that the observations follow.
+        Observed pressures for each source direction.
     model : Table
-        Table that steers the estimator, with the receivers and frequencies of `truth`. Its
-        directions are the search grid.
+        Steering pressures on the search grid, with the same receivers and frequencies
+        as `truth`.
     band : tuple of float, optional
         ``(lo, hi)``: frequencies used [Hz]. Default: all.
     method : {"srp-phat", "music"}
@@ -230,7 +241,7 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
 
 
 def summarize(err: dict, key: str = None) -> str:
-    """One line with the mean, 95th percentile and maximum of the absolute error of `doa_error`."""
+    """Summarize absolute and signed angular errors in degrees."""
     e = err[key or ("azimuth_error" if "azimuth_error" in err else "angle")]
     a = np.abs(e)
     return (f"mean |err| {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, "
