@@ -20,8 +20,8 @@ to the [quick start](../README.md#quick-start). The microphone numbers follow th
 
 For a 2 kHz plane wave from +x (0°), the pressure magnitudes at microphones 1 and 2
 are **0.904** and **1.034** relative to the incident pressure at the housing centre.
-To read the 12 horizontal directions, select the middle elevation of each group of seven
-and the last frequency bin.
+The seven elevations run from −90° to 90° for each azimuth. The slice `3::7` selects
+the horizontal plane, starting at +x and advancing in 30° steps towards +y.
 
 ```python
 import h5py
@@ -72,6 +72,7 @@ around the openings and reduce the frequency spacing until the peak frequencies 
 
 Both animations show a 2 kHz plane wave. The radial line points towards the source.
 Here azimuth starts at the front of the head (−y) and increases towards +x.
+The +x source in the [housing example](#microphone-array) is at 90° in these plots.
 Levels are in dB relative to the incident wave.
 
 On the [robot head](devices/head.gif), microphone 1 (blue) is **7.86 dB** above
