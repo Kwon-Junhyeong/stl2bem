@@ -45,6 +45,8 @@
 - After repairing triangle winding from the STL normals, the loader rechecks
   the surface before identifying enclosed shells. It rejects closed surfaces
   with inconsistent winding, non-finite vertices and meshes with no usable triangles.
+- The CPU kernels let Numba decide when to inline the sine and cosine helpers
+  to avoid compiler warnings.
 - During mesh refinement, `--air_point` rejects points inside sealed cavities
   even when the inner and outer walls have opposite orientations.
 - With `--keep_all`, `stl2bem-prep` omits the warning about discarded bodies
