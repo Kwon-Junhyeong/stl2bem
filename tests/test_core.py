@@ -1,4 +1,4 @@
-"""Fast CPU tests (NumPy backend). Run: python -m pytest -q"""
+"""CPU regression tests for mesh preparation and acoustic response tables."""
 import numpy as np
 import pytest
 
@@ -76,8 +76,7 @@ def test_static_identities(shape):
 
 
 def test_centroid_rule_matches_original_formula():
-    """integration='centroid' is the original one-point kernel G (-jk - 1/r) (R.n) / r A with a zero
-    diagonal.
+    """Centroid quadrature uses G (-jk - 1/r) (R.n) / r A and a zero diagonal.
     """
     v, t = icosphere(0.1, 1)
     m = mesh_from_arrays(v, t)
@@ -140,7 +139,7 @@ def test_receivers_on_vertices_and_edges(tmp_path):
     on_edge = 0.5 * (e[:, 0] + e[:, 1])
     mics = np.concatenate([on_vertex, on_edge])
     rec, elem, _ = surface_receivers(mics, m, verbose=False)
-    assert elem[0].shape[1] >= 5                                    # vertices touch 5-6 elements
+    assert elem[0].shape[1] >= 5  # vertices touch 5-6 elements
     exact_pts = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
     doa = np.array([[1.0, 0, 0], [0, 0, 1.0], [0.6, 0.8, 0]])
     pts = chief_points(m, n=12, seed=0, use_gpu=False, verbose=False)
@@ -199,15 +198,15 @@ def test_rigid_sphere_series_at_low_ka():
     d = rng.normal(size=(40, 3))
     d /= np.linalg.norm(d, axis=1, keepdims=True)
     pts = np.array([[0.0, a, 0.0], [0.0, -a, 0.0], [0.3, 0.0, 0.0]])
-    for ka in (0.005, 0.05, 0.2):  # 18, 175 and 700 Hz for this radius; 0.05 and 0.2 failed before
+    for ka in (0.005, 0.05, 0.2):
         k = ka / a
         pw = rigid_sphere(k, a, pts, d)
         for rs in (100.0, 1e4):
             p = rigid_sphere_point(k, a, pts, rs * d)
             assert np.isfinite(p).all()
-            assert np.abs(p - pw).max() < 2 * 0.3 / rs          # near-field correction ~ r / r_s
+            assert np.abs(p - pw).max() < 2 * 0.3 / rs  # near-field correction ~ r / r_s
         far = np.array([[100.0, 0.0, 0.0], [0.0, -1000.0, 0.0]])
-        q = rigid_sphere(k, a, far, d)                           # failed before (NaN)
+        q = rigid_sphere(k, a, far, d)
         assert np.isfinite(q).all()
         assert np.abs(q - np.exp(1j * k * far @ d.T)).max() < 1e-4
     # low-frequency limit on the surface: p = 1 + (3/2) j ka (d . r_hat) + O(ka^2) (package
@@ -267,7 +266,7 @@ def test_irregular_frequency_chief_and_burton_miller(tmp_path):
     mics = rng.normal(size=(12, 3))
     mics = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
     rec, elem, _ = surface_receivers(mics, m, verbose=False)
-    f = 343 / (2 * a)                                                  # ka = pi
+    f = 343 / (2 * a)  # ka = pi
     k = 2 * np.pi * f / 343
     doa = np.array([[1.0, 0, 0], [0, 0.6, 0.8]])
     ref = rigid_sphere(k, a, mics, doa)
@@ -311,7 +310,7 @@ def test_hypersingular_with_sliver_triangles_single_precision():
     o[ib] = p  # (.., b, a, ..) -> (.., p, a, ..) keeps the orientation
     tri[other] = o
     o2 = list(t[other])
-    o2[ia] = p                                    # and (.., b, p, ..)
+    o2[ia] = p  # (.., b, p, ..)
     tri.append(o2)
     m = mesh_from_arrays(v, np.array(tri))
     assert m.info["open_edges"] == 0 and m.info["winding_consistent"]
@@ -391,7 +390,7 @@ def test_open_mesh_is_refused_unless_allowed(tmp_path):
     from stl2bem import build_mesh, write_stl
     v, t = icosphere(0.05, 2)
     fn = tmp_path / "open.stl"
-    write_stl(fn, 1000 * v[t[1:]])                                    # one triangle missing: a hole
+    write_stl(fn, 1000 * v[t[1:]])  # open edge loop
     with pytest.raises(ValueError, match="not closed"):
         build_mesh(fn, units="mm", verbose=False)
     assert build_mesh(fn, units="mm", verbose=False, allow_open=True).info["open_edges"] > 0
@@ -1023,7 +1022,7 @@ def test_resume_refuses_other_settings(tmp_path):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
                     resume=True, dyn_quad=3, **kw)
     import h5py
-    with h5py.File(fn, "a") as f:  # a table written before the fingerprint existed
+    with h5py.File(fn, "a") as f:
         del f.attrs["setup_sha256"]
     with pytest.raises(ValueError, match="fingerprint"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
@@ -1045,7 +1044,7 @@ def test_chief_point_count_grows_with_ka():
     base = chief_points(m, n=20, seed=0, use_gpu=False, verbose=False)
     assert np.array_equal(base, chief_points(m, n=20, seed=0, use_gpu=False, verbose=False,
                                              k_max=10.0))
-    k = 200.0                                                        # ka = 20
+    k = 200.0  # ka = 20
     pts = chief_points(m, n=20, seed=0, use_gpu=False, verbose=False, k_max=k)
     depth = _nearest_surface_dist(np.zeros((1, 3)), m.centroids)[0]  # about the radius
     # deepest candidate is random
@@ -1096,7 +1095,7 @@ def test_chief_parts_rule_counts_every_thick_part(tmp_path):
     """
     import h5py
     from stl2bem.shapes import plate
-    k = 100.0                                                        # ka = 10
+    k = 100.0  # ka = 10
     one, two = mesh_from_arrays(*icosphere(0.1, 3)), _two_spheres(0.1, 0.05, 3)
     d1 = chief_points(one, n=20, seed=0, use_gpu=False, verbose=False, k_max=k)
     assert np.array_equal(d1, chief_points(one, n=20, seed=0, use_gpu=False, verbose=False,
@@ -1269,9 +1268,7 @@ def test_sofa_rejects_incomplete_table(tmp_path):
 
 
 def test_resume_continues_an_interrupted_table(tmp_path):
-    """A table cut off after its first frequency is completed by resume and equals the uninterrupted
-    one; a change of the frequencies inside the old comparison tolerance is refused; extra_metadata
-    cannot replace the fingerprint.
+    """Resuming preserves completed frequencies and requires the same setup fingerprint.
     """
     import h5py
     m = mesh_from_arrays(*icosphere(0.05, 1))
@@ -1282,7 +1279,7 @@ def test_resume_continues_an_interrupted_table(tmp_path):
     full, cut = str(tmp_path / "full.h5"), str(tmp_path / "cut.h5")
     solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, full, **kw)
     solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, cut, **kw)
-    with h5py.File(cut, "a") as f:                      # as if stopped after the first frequency
+    with h5py.File(cut, "a") as f:  # interrupted after one frequency
         assert f.attrs["setup_sha256"] != "not the solver's"
         f["p"][:, :, 1:] = 0
         f["freq_done"][1:] = 0
@@ -1518,7 +1515,7 @@ def test_surface_receivers_do_not_depend_on_the_evaluation_height(tmp_path, adjo
     scale = np.abs(ref).max()
     assert np.abs(p["double", 1e-9] - ref).max() < 1e-5 * scale  # linear in the height: 1.6e-6 here
     assert np.abs(p["single", 1e-9] - ref).max() < 3e-5 * scale  # single precision, same height
-    assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale  # the height of 0.2.1: visibly off
+    assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale
 
 
 def test_default_surface_height_is_one_nanometre():
@@ -1620,7 +1617,7 @@ def _l_block(n=4):
         T.append(t[:, ::-1] if flip else t)
     for (i, j) in cells:
         X, Y = np.meshgrid(nodes[i], nodes[j], indexing="ij")
-        for z, flip in ((zb[0], True), (zb[1], False)):                         # bottom and top
+        for z, flip in ((zb[0], True), (zb[1], False)):  # bottom and top
             quad_grid(np.stack([X, Y, np.full_like(X, z)], -1), flip)
         for ax, side in ((0, 0), (0, 1), (1, 0), (1, 1)):  # side faces not shared with a cell
             nb = (i + (2 * side - 1), j) if ax == 0 else (i, j + (2 * side - 1))
@@ -1643,7 +1640,7 @@ def test_surface_receivers_on_a_concave_edge_and_vertex():
     fraction of the tangent cone: 3/4 on the 90-degree concave edge, 3/8 where it meets the top face
     (two convex edges and the concave one), 1/4 and 1/8 at the convex edge and vertex. The
     evaluation points lie outside the body, the corrected value on the concave edge agrees with the
-    value 1 mm beside it (up to 0.2.2 it was off by more than the value itself).
+    value 1 mm beside it.
     """
     from stl2bem import surface_receivers
     from stl2bem.chief import points_inside
