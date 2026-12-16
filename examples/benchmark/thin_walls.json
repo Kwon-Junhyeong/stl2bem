@@ -1,7 +1,7 @@
 {
  "machine": {
-  "gpu": "NVIDIA GeForce RTX 4060 Ti",
-  "cpu": "13th Gen Intel(R) Core(TM) i5-13500"
+  "gpu": "GPU in docs/validation.md#performance",
+  "cpu": "CPU in docs/validation.md#performance"
  },
  "note": "Idle GPU (other processes below 0.25 cores on average), no CuPy pool limit; all four bodies against the direct CHIEF table and the direct CBIE table alone. Surface receivers 1 nm above the surface (version 0.3.0).",
  "settings": "8 surface receivers (auto_panel_targets), 360 directions (36 x 10), 20 CHIEF points requested, single precision, tol 1e-5, solves per receiver",
