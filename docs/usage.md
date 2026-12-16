@@ -399,7 +399,7 @@ For a point source 0.5 m from the origin, add `--source_distance 0.5` to the
 | dataset | shape | meaning |
 |---|---|---|
 | `p` | (R, D, F) complex64 | total pressure at receiver r for source d at frequency f, relative to the incident pressure at the origin |
-| `doa_grid` | (D, 3) | unit vectors towards the sources; az x el grids are stored az-major (`i_az * n_el + i_el`) |
+| `doa_grid` | (D, 3) | unit vectors from the origin towards the sources, in the order used by the direction axis of `p` |
 | `source_positions` | (D, 3) | point sources only: their positions (m) |
 | `freqs` | (F,) | Hz |
 | `freq_done` | (F,) | 1 for each completed frequency, 0 otherwise |
@@ -408,6 +408,11 @@ For a point source 0.5 m from the origin, add `--source_distance 0.5` to the
 | `positions` | (R, 3) | where `p` is evaluated (m, mesh frame); `centroids` is an older name for the same array |
 | `chief_points` | (N_c, 3) | only when CHIEF is used: the interior points |
 | `solver_krylov`, `solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`, `solver_chief_residual` | (F,) | `--solver iterative` only: method, iterations, final residual estimate, products, convergence and CHIEF probe residual per frequency |
+
+For `spherical_doa_grid`, direction `i_az * n_el + i_el` selects azimuth index `i_az`
+and elevation index `i_el`. Azimuth starts at +x and increases towards +y.
+For a custom grid, read the source vector from `doa_grid[d]` for each `p[:, d, :]`.
+The [directivity examples](../examples#directivity) start at −y, the front of the robot head.
 
 If an iterative solve fails to converge, the file keeps the last pressure
 estimate and diagnostics with `freq_done = 0`. The command finishes the other
