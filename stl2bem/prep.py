@@ -510,9 +510,10 @@ def prep_report(verts, tris, info, c=343.0, unit_to_m=1.0):
           f"largest {100 * info['largest_fraction']:.1f}% of the voxels)")
     print(f"  output   : {len(tris)} triangles, mean edge {e.mean():.3g}, max {e.max():.3g} "
           f"(input units)")
-    print(f"  valid up to ~{c / (6 * e.mean() * unit_to_m):.0f} Hz (lambda/6); "
-          f"details below {info['pitch']:g} and gaps narrower than about {info['pitch']:g} are "
-          f"lost; thin plates become >= {info['pitch']:g} thick")
+    print(f"  lambda/6 : ~{c / (6 * e.max() * unit_to_m):.0f} Hz "
+          f"(guideline based on the longest edge)")
+    print(f"  Details and gaps smaller than {info['pitch']:g} may be lost. "
+          f"Thin plates become >= {info['pitch']:g} thick.")
     if info.get("kept_largest_only"):
         print(f"  [WARN] {info['n_bodies']} separate bodies: only the largest was kept "
               f"(use --keep_all to keep all)")

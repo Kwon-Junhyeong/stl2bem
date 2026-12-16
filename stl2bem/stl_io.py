@@ -282,11 +282,17 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
     """
     verts = np.asarray(verts, np.float64)
     tris = np.asarray(tris, np.int64).copy()
+    if not tris.size:
+        raise ValueError("mesh contains no triangles")
+    if not verts.size or not np.isfinite(verts).all():
+        raise ValueError("mesh requires finite vertex coordinates")
     diag = float(np.linalg.norm(verts.max(0) - verts.min(0)))
     _, _, nrm = _geom(verts, tris)
     keep = nrm > 1e-14 * diag ** 2
     n_degen = int((~keep).sum())
     source_indices = np.flatnonzero(keep)
+    if not source_indices.size:
+        raise ValueError("mesh contains no nondegenerate triangles after filtering")
     tris = tris[keep]
     fn = None if file_normals is None else np.asarray(file_normals)[keep]
     open_edges, consistent, labels = _edge_report(tris)
@@ -387,11 +393,14 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
     Raises
     ------
     ValueError
-        If the surface has open or non-manifold edges and `allow_open` is false, or
+        If a closed surface has inconsistent winding after normal repair, if the
+        surface has open or non-manifold edges and `allow_open` is false, or
         `exterior_only` is requested with an open surface, inconsistent winding or
         contact between shells.
     """
     tv, fn = read_stl(path)
+    if not np.isfinite(tv).all():
+        raise ValueError(f"{file_label(path)}: STL vertex coordinates must be finite")
     s, uname = resolve_scale(tv, units)
     if units == "auto" and scale is None:
         print(f"  [WARN] units guessed from the size: {uname}. Pass units= explicitly; a small "
@@ -410,6 +419,9 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
         raise ValueError(f"{file_label(path)}: {m.info['open_edges']} open or non-manifold edges, "
                          "the surface is not closed. Repair it (e.g. stl2bem-prep) or allow it "
                          "explicitly (--allow_open_mesh).")
+    if not m.info["open_edges"] and not m.info["winding_consistent"]:
+        raise ValueError(f"{file_label(path)}: inconsistent winding. Orient the triangles "
+                         "consistently and export the STL again.")
     return m
 
 
@@ -472,15 +484,16 @@ def print_report(m: Mesh, c: float = 343.0, f_max: float = 8000.0):
     n_over = int((element_sizes(m) > lam / 6).sum())
     if n_over == 0:
         print(f"  [OK] lambda/6 at {f_max / 1000:.1f} kHz = {lam / 6 * 1000:.2f} mm "
-              f"-> mesh valid up to ~{valid_up_to_hz(m, c) / 1000:.1f} kHz (every element)")
+              f"-> every element meets the lambda/6 guideline up to "
+              f"~{valid_up_to_hz(m, c) / 1000:.1f} kHz")
     else:
         print(f"  [WARN] lambda/6 at {f_max / 1000:.1f} kHz = {lam / 6 * 1000:.2f} mm: {n_over} of "
               f"{i['n_elements']} elements ({100 * n_over / i['n_elements']:.1f} %) are larger")
-        print(f"         -> mesh valid up to ~{valid_up_to_hz(m, c) / 1000:.1f} kHz for every "
-              f"element, ~{valid_up_to_hz(m, c, stat='p95') / 1000:.1f} kHz for 95 % of them; "
-              f"remesh with a smaller maximum edge length or lower the band")
+        print(f"         -> lambda/6 guideline: ~{valid_up_to_hz(m, c) / 1000:.1f} kHz for every "
+              f"element, ~{valid_up_to_hz(m, c, stat='p95') / 1000:.1f} kHz for 95 % of them")
+        print("         Reduce the maximum edge length or lower the upper frequency.")
     if i["open_edges"]:
         print(f"  [WARN] {i['open_edges']} open or non-manifold edges: the surface is not closed "
               f"(the BEM and the CHIEF points assume a closed surface; see stl2bem-prep)")
     if not i["winding_consistent"]:
-        print("  [WARN] inconsistent winding: corrected from the stored facet normals")
+        print("  [WARN] inconsistent winding. Check the orientation of adjacent triangles.")
