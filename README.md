@@ -1,100 +1,100 @@
 # stl2bem
 
 [![PyPI](https://img.shields.io/pypi/v/stl2bem)](https://pypi.org/project/stl2bem/)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24376763.svg)](https://doi.org/10.5281/zenodo.24376763)
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24376763-blue)](https://doi.org/10.5281/zenodo.24376763)
 [![tests](https://github.com/Kwon-Junhyeong/stl2bem/actions/workflows/tests.yml/badge.svg)](https://github.com/Kwon-Junhyeong/stl2bem/actions/workflows/tests.yml)
 
-stl2bem computes microphone array transfer functions and head-related transfer functions (HRTFs) from a
-closed STL mesh and microphone positions. Use it to compare array layouts, design beamformers and test
-direction finding in free space. The body is rigid by default. You can assign
-[surface impedance](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#surface-materials)
-to the whole body or selected triangles.
+stl2bem computes microphone array transfer functions and head-related transfer functions (HRTFs)
+from a closed STL mesh and microphone positions. It supports rigid and impedance boundaries on
+CPUs and NVIDIA GPUs. At each frequency, one adjoint boundary element solve per microphone
+covers all source directions.
 
-The boundary element method (BEM) accounts for sound scattering by the body. At each frequency, one adjoint
-solve per microphone covers all directions for plane waves or point sources. The solver runs on a CPU or
-NVIDIA GPU and writes HDF5 or SOFA files.
+[![Robot head with four microphones, surface pressure at 2 kHz and the directional responses of the two side microphones](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/fig_pipeline.png)](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples#directivity)
 
-![stl2bem: an STL triangle mesh in, the sound pressure on its surface out](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/fig_pipeline.png)
-
-<table>
-<tr>
-<td width="33%"><img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/gallery_star.gif" alt="star, 4 kHz"></td>
-<td width="33%"><img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/gallery_boat.gif" alt="toy boat, 3 kHz"></td>
-<td width="33%"><img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/gallery_mug.gif" alt="mug, 2.5 kHz"></td>
-</tr>
-<tr>
-<td align="center">star, 4 kHz</td><td align="center">toy boat, 3 kHz</td><td align="center">mug, 2.5 kHz</td>
-</tr>
-<tr>
-<td><img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/gallery_bottle.gif" alt="wine bottle, 144 Hz"></td>
-<td><img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/gallery_bell.gif" alt="bell, 2.5 kHz"></td>
-<td><img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/docs/img/gallery_pipe.gif" alt="elbow pipe, 1.4 kHz"></td>
-</tr>
-<tr>
-<td align="center">wine bottle, 144 Hz</td><td align="center">bell, 2.5 kHz</td><td align="center">elbow pipe, 1.4 kHz</td>
-</tr>
-</table>
-
-The animations show the real part of the total pressure over one period as a plane wave passes each object.
-
-For four microphones on a rigid box, the median absolute level difference from measurements was 0.73 dB after
-fitting channel responses and recording delays. For KEMAR, the median absolute error in interaural time difference was
-4 µs without fitting. The [validation results](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md)
-also cover the exact sphere solution, bempp-cl and a 202,800-element matrix-free solve.
-[Data and scripts](https://doi.org/10.5281/zenodo.25097516) are available on Zenodo.
+At 2 kHz, a wave from 234° produces a level 7.86 dB higher at mic 1 than at mic 2.
+See the [direction sweeps](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples#directivity)
+and [pressure animations](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples#gallery-models).
 
 ## Install
 
+For a CPU run, use Python 3.10 or later.
+
 ```bash
-pip install stl2bem                  # NumPy, SciPy, h5py (CPU)
-pip install "stl2bem[prep,sofa]"     # optional: merging CAD parts, SOFA export
-pip install "stl2bem[numba]"         # optional: compiled CPU products of the iterative solver
-pip install cupy-cuda12x             # optional GPU backend; pick the CuPy package of your CUDA version
+python -m pip install stl2bem
 ```
 
-The examples and figures need the repository: `git clone https://github.com/Kwon-Junhyeong/stl2bem`.
+[Optional packages](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#optional-packages)
+add GPU support, compiled CPU kernels, CAD preparation and SOFA export.
 
 ## Quick start
 
+Save [housing.stl](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/examples/array/housing.stl)
+and [mics.csv](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/main/examples/array/mics.csv)
+in the same folder. Both files use millimetres. Run this command there to compute the response
+of four microphones on the lid of a [ported housing](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples#microphone-array).
+
 ```bash
-stl2bem --stl device.stl --units mm --mics mics.csv --out out/ --dry_run   # check mesh, microphones, resources
-stl2bem --stl device.stl --units mm --mics mics.csv --out out/             # 0-8 kHz, 1-degree direction grid
-stl2bem --stl device.stl --units mm --mics mics.csv --out out/ --source_distance 0.5   # sources 0.5 m away
+stl2bem --stl housing.stl --units mm --mics mics.csv --fs 4000 --nfft 8 --n_az 12 --n_el 7 --out table.h5
 ```
 
-`mics.csv` has one `x, y, z` row per microphone in STL units. Each microphone is projected onto the surface.
-The default source is a plane wave. For nearby sources, set `--source_distance` in metres. The dry run
-estimates memory, run time and the far-field distance (2D²/λ). See `stl2bem --help` for all options.
+The `CBIE only` message is expected for this thin housing. Check the result in Python.
 
-From Python:
+```python
+import h5py
+
+with h5py.File("table.h5") as f:
+    p = f["p"]
+    print(p.shape)                    # (4, 84, 5)
+    print(f"{abs(p[0, 3, -1]):.3f}")  # 0.904
+```
+
+The axes are microphone, direction (12 × 7 grid) and frequency (0 to 2 kHz).
+The second line gives the pressure magnitude at the first microphone for a 2 kHz wave from +x,
+relative to the incident pressure at the centre of the housing.
+
+To compute the same table in Python, apply the same scale and origin shift to the mesh and microphones.
 
 ```python
 import numpy as np
-from stl2bem import build_mesh, surface_receivers, solve_table, spherical_doa_grid
+import stl2bem as bem
 
-mesh = build_mesh("device.stl", units="mm", recenter="none")
-mics, weights, _ = surface_receivers(np.loadtxt("mics.csv", delimiter=",") / 1000, mesh)
-doa, az, el = spherical_doa_grid(360, 19)                 # 1 deg azimuth, 10 deg elevation
-freqs = np.linspace(0, 4000, 129)
-solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs, doa, "table.h5",
-            receivers=mics, receiver_elements=weights)
+mesh = bem.build_mesh("housing.stl", units="mm", f_max=2000)
+xyz = bem.load_mic_positions(
+    "mics.csv", scale=mesh.info["scale_to_m"], shift=mesh.info["origin_shift"]
+)
+mics, weights, _ = bem.surface_receivers(xyz, mesh)
+doa, _, _ = bem.spherical_doa_grid(12, 7)
+freqs = np.linspace(0, 2000, 5)
+bem.solve_table(
+    mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+    freqs, doa, "python.h5", receivers=mics, receiver_elements=weights,
+)
 ```
 
-**Preparing CAD.** The solver needs one closed, consistently oriented surface. `stl2bem-prep` merges the overlapping
-parts of a CAD assembly into one ([usage](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#preparing-cad)).
+For your own array, [prepare a closed surface](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#preparing-cad)
+and list one `x,y,z` row per microphone in STL units, without a header. Add `--dry_run` to check
+the inputs and estimate memory and time. The defaults are plane waves and a rigid surface.
+For point sources, set `--source_distance` in metres. You can assign
+[surface impedance](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#surface-materials)
+to the whole body or selected triangles.
 
-**Output.** One HDF5 file per body holds the total pressure `p[microphone, direction, frequency]` relative to the
-incident wave at the origin, in the phase convention of an STFT. `--sofa` also writes a SOFA file
-([usage](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#output)).
+## Validation
+
+On a rigid box with four microphones, the median absolute level error was **0.73 dB** after
+fitting channel responses and recording delays. On KEMAR, the median absolute error in
+interaural time difference was **4 µs** without fitting, compared with 43 µs for a rigid sphere.
+The [validation results](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md)
+also cover the exact sphere solution, bempp-cl and a 202,800-element matrix-free solve.
+[Data and scripts](https://doi.org/10.5281/zenodo.25097516) are on Zenodo.
 
 ## Documentation
 
 | Resource | Contents |
 |---|---|
-| [Usage](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md) | CAD preparation, output format, phase convention and [localization error](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#localization-error-of-a-table) |
+| [Usage](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md) | CAD preparation, [HDF5 and SOFA output](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#output), phase convention and [localization error](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#localization-error-of-a-table) |
 | [Method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md) | boundary conditions, surface microphones, adjoint solves and [accuracy guidelines](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md#accuracy-guidelines) |
 | [Validation](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md) | measurements, numerical checks, convergence, time and memory |
-| [Examples](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples) | gallery, absorptive pad, rigid sphere, bempp-cl cross-check and benchmarks |
+| [Examples](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples) | [arrays and cavities](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples#arrays-and-cavities), gallery, absorptive pad, rigid sphere, bempp-cl cross-check and benchmarks |
 | [Tests](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/tests) | CPU and GPU regression tests |
 | [Changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/CHANGELOG.md) | changes by version |
 
