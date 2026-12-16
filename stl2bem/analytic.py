@@ -1,21 +1,7 @@
-"""Reference solutions for spherical scatterers.
+"""Evaluate spherical scattering solutions in the exp(+jωt) convention.
 
-Rigid sphere (e^{-iwt}, incident wave exp(i k u.r), u the direction of propagation):
-
-    p = sum_n (2n + 1) i^n [j_n(kr) - j_n'(ka) / h_n'(ka) h_n(kr)] P_n(cos gamma),
-
-with cos gamma = u . r_hat, and on the surface r = a, by the Wronskian,
-
-    p = sum_n (2n + 1) i^n (i / (ka)^2) / h_n'(ka) P_n(cos gamma).
-
-The package convention (e^{+jwt}, incident wave exp(+jk d.r), d towards the source) is the complex
-conjugate with u = -d.
-
-At small ka the scattered part of every term carries 1 / h_n'(ka), and |h_n'(ka)| grows like
-(n + 1) (2n - 1)!! / (ka)^(n + 2): at ka = 0.1 it exceeds the range of double precision from n = 106
-on, while the number of terms follows the largest kr or the distance of the sources. Those terms are
-far below the rounding of the sum. They are set to zero, and the series is checked to have converged
-before that point.
+The source direction is opposite to the propagation direction. The series
+uses the complex conjugate of the exp(-jωt) solution.
 """
 from __future__ import annotations
 
