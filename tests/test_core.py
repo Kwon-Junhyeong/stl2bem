@@ -1315,6 +1315,19 @@ def test_command_line_needs_units(tmp_path):
         main(["--stl", str(tmp_path / "x.stl"), "--out", str(tmp_path)])
 
 
+def test_spherical_grid_direction_order():
+    from stl2bem import spherical_doa_grid
+
+    grid, azimuth, elevation = spherical_doa_grid(12, 7)
+    np.testing.assert_allclose(azimuth, np.arange(0, 360, 30))
+    np.testing.assert_allclose(elevation, np.arange(-90, 91, 30))
+    axes = [[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]]
+    by_angle = grid.reshape(len(azimuth), len(elevation), 3)
+    np.testing.assert_allclose(by_angle[::3, 3], axes, atol=1e-7)
+    np.testing.assert_allclose(by_angle[:, 0, 2], -1)
+    np.testing.assert_allclose(by_angle[:, -1, 2], 1)
+
+
 def test_frequency_chunks_resume(tmp_path):
     """A large direction grid can be read by receiver and resumed by frequency."""
     import h5py
