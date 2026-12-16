@@ -165,7 +165,7 @@ def test_in_place_qr_applies_q_in_blocks():
     assert np.allclose(np.abs(np.diag(cp.asnumpy(a)[:n])), np.abs(np.diag(r)))
     c0 = rng.standard_normal((m, 3)) + 1j * rng.standard_normal((m, 3))
     c = cp.asarray(c0, order="F")
-    B._apply_q(a, tau, c, adjoint=True)                                        # Q^H c, then Q back
+    B._apply_q(a, tau, c, adjoint=True)  # Q^H c, then Q back
     qhc = cp.asnumpy(c)
     assert (np.allclose(np.abs(qhc[:n]), np.abs(q.conj().T @ c0))
             and np.allclose(np.linalg.norm(qhc), np.linalg.norm(c0)))
