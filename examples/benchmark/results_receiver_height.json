@@ -159,5 +159,5 @@
   "python": "3.10.12",
   "cupy": "14.1.1"
  },
- "note": "Surface microphones 1 nm above the surface, receiver rows from double-precision coordinates (after the receiver change); otherwise as results_iterative.json. cs20/cs29 with budget_mb 256, cs70/cs130 with budget_mb 64. GPU shared with long-running jobs of other users, CuPy pool limited to 1.1 GB."
+ "note": "Microphones 1 nm above the surface. Receiver rows use double-precision coordinates. The budget_mb setting was 256 for cs20 and cs29 and 64 for cs70 and cs130. The GPU was shared during the run, with a CuPy pool limit of 1.1 GB. Other settings match results_iterative.json."
 }
