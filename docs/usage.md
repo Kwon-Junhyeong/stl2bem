@@ -150,13 +150,21 @@ The CLI grid includes elevations −90°, 0° and 90° per azimuth. Compare
 
 ## Localization error of a table
 
-The localization error that the body causes for a free-field SRP-PHAT, for the table of the README example:
+Use the [quick start](../README.md#quick-start) table to estimate the azimuth of
+each horizontal source with SRP-PHAT. The simulated pressures include scattering
+by the housing. The steering vectors use the same microphones in free space.
 
 ```python
-from stl2bem.analysis import load_table, free_field, doa_error, summarize
-body = load_table("table.h5", elevations=[0])
-print(summarize(doa_error(body, free_field(body), band=(300, 3000), method="srp-phat", search="azimuth")))
+from stl2bem.analysis import azimuth_ring, doa_error, free_field, load_table, summarize
+
+body = load_table("table.h5", elevations=[0], band=(500, 2000))
+model = free_field(body, doa=azimuth_ring(360))
+errors = doa_error(body, model, method="srp-phat", search="azimuth")
+print(summarize(errors))
 ```
+
+The input contains 12 horizontal sources spaced 30° apart. The estimator searches
+360 azimuths at 1° intervals. Using the same 30° grid for both can hide small errors.
 
 ## Hollow bodies
 
@@ -382,7 +390,11 @@ file space. Review custom metadata, filenames and any SOFA contact details separ
 
 ## Output
 
-One HDF5 file per body:
+The command writes one HDF5 file per body. Pass `--out table.h5` to set the name.
+If `--out` is a directory, the filename includes the body, direction grid,
+point-source distance when applicable, formulation and receiver count.
+For a point source 0.5 m from the origin, add `--source_distance 0.5` to the
+[quick start](../README.md#quick-start) command.
 
 | dataset | shape | meaning |
 |---|---|---|
@@ -413,8 +425,21 @@ When updating from 0.5.0, write to a new file to apply the [numerical correction
 to every frequency. These affect the NumPy double-layer kernel at small distances
 and Numba's near-field search for iterative impedance solves.
 
-Attributes hold the mesh report, the solver options and the convention. `--sofa` (or
-`python -m stl2bem.sofa table.h5`) also writes the table as a SOFA file (AES69, GeneralTF).
+Attributes hold the mesh report, solver options and phase convention.
+With the [SOFA extra](#optional-packages), add `--sofa` to the solver command or
+convert a completed table with `python -m stl2bem.sofa table.h5`. The equivalent
+Python call writes the same GeneralTF 2.0 data.
+
+```python
+from stl2bem.sofa import write_sofa
+
+write_sofa("table.h5", "table.sofa")
+```
+
+In SOFA, `Data.Real` and `Data.Imag` use the order (source, receiver, frequency).
+`SourcePosition` stores azimuth and elevation in degrees and distance in metres.
+The distance is 1 m by convention for plane waves. For point sources it is the
+distance from the origin.
 
 **Convention.** e^{+jωt}, incident wave exp(+jk d⋅r). For a source signal s(t) from direction d, the FFT/STFT bin
 (usual e^{-jωt} kernel) at microphone m is S(ω)⋅p[m, d, ω], so tables and FFT-domain signals combine directly
