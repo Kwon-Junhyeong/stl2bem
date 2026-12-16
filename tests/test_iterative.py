@@ -43,7 +43,7 @@ def test_products_and_near_field_entries_match_the_matrix():
     X = rng.standard_normal((N, 3)) + 1j * rng.standard_normal((N, 3))
     Y = rng.standard_normal((len(A), 2)) + 1j * rng.standard_normal((len(A), 2))
     tg = np.vstack([m.centroids, pts])
-    for budget in (0.05, 256.0):                                       # several row tiles, one tile
+    for budget in (0.05, 256.0):  # several row tiles, one tile
         ax = double_layer_apply(k, tg, el, X, np.complex128, n_self=N, diag=0.5, budget_mb=budget)
         ahy = double_layer_apply(k, tg, el, Y, np.complex128, n_self=N, diag=0.5, adjoint=True,
                                  budget_mb=budget)
@@ -69,7 +69,7 @@ def test_compiled_cpu_products_match_the_tiles(dyn_quad):
     for rdt, cdt, tol in ((np.float64, np.complex128, 1e-12), (np.float32, np.complex64, 2e-6)):
         el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas, dyn_quad=dyn_quad,
                       real_dtype=rdt)
-        for budget in (0.01, 256.0):                                   # tiles of 1 row, of 64 rows
+        for budget in (0.01, 256.0):  # tiles of 1 row, of 64 rows
             for adj, V in ((False, X), (True, Y)):
                 kw = dict(n_self=N, diag=0.5, adjoint=adj, budget_mb=budget)
                 ref = double_layer_apply(k, tg, el, V, cdt, fused=False, **kw)
@@ -148,11 +148,12 @@ def test_iterative_matches_direct(tmp_path, case, krylov):
             with h5py.File(fn) as f:
                 assert f.attrs["solver"] == "iterative" and f.attrs["solver_tol"] == tol
                 assert f.attrs["solver_method"] == krylov.upper()
-                assert f.attrs["solver_kernels"] == ("numba" if cpu_kernels.available() else "numpy")
+                assert f.attrs["solver_kernels"] == (
+                    "numba" if cpu_kernels.available() else "numpy")
                 assert f["solver_converged"][1:].all() and (f["solver_residual"][1:] <= tol).all()
                 assert ((f["solver_iterations"][1:] > 0).all()
                         and (f["solver_products"][1:] > 0).all())
-                if case != "point sources":                    # 0 Hz plane waves are not solved
+                if case != "point sources":  # 0 Hz plane waves are not solved
                     assert f["solver_iterations"][0] == -1
                 assert (f["solver_krylov"][1:] == krylov.encode()).all()
                 assert np.isnan(f["solver_chief_residual"][1:]).all() == (krylov == "lsqr"
@@ -164,7 +165,7 @@ def test_gmres_solves_square_systems():
     A = rng.standard_normal((80, 80)) + 1j * rng.standard_normal((80, 80)) + 20 * np.eye(80)
     b = rng.standard_normal((80, 3)) + 1j * rng.standard_normal((80, 3))
     b[:, 1] = 0
-    for restart in (5, 100):                                            # restarted and not
+    for restart in (5, 100):  # with and without restarts
         x, its, res, prods = gmres(lambda V: A @ V, b, 1e-12, 500, restart, np)
         assert np.allclose(x, np.linalg.solve(A, b), rtol=1e-10, atol=1e-12)
         assert its[1] == 0 and (res <= 1e-12).all()
@@ -232,7 +233,6 @@ def test_surface_receivers_do_not_depend_on_the_evaluation_height(tmp_path):
     # the error grows linearly with the height
     assert np.abs(p["double", 1e-9] - ref).max() < 1e-5 * scale
     assert np.abs(p["single", 1e-9] - ref).max() < 3e-5 * scale
-    # the old default height: visibly off
     assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale
 
 
@@ -427,11 +427,11 @@ def test_estimate_cost_of_the_iterative_solver():
     it = [estimate_cost(n, solver="iterative", ka_max=10.0, **kw) for n in (20000, 40000, 80000)]
     assert it[0]["iterations_estimated"] and it[0]["adjoint"] and it[0]["columns"] == 8
     grow = [b["memory_gb"] - a["memory_gb"] for a, b in zip(it, it[1:])]
-    assert grow[1] == pytest.approx(2 * grow[0], rel=0.05)              # linear in N
+    assert grow[1] == pytest.approx(2 * grow[0], rel=0.05)  # linear in N
     # the block of directions (budget_mb of W b inputs, about three times that with the plane-wave
     # temporaries) and the Krylov vectors stay well below the dense matrix
     assert it[2]["memory_gb"] < 1.5 < estimate_cost(20000, **kw)["memory_gb"]
-    assert it[1]["seconds"] > 3 * it[0]["seconds"]                     # products cost N^2
+    assert it[1]["seconds"] > 3 * it[0]["seconds"]  # products cost N^2
     assert (estimate_cost(20000, solver="iterative", ka_max=20.0, **kw)["iterations"]
             > it[0]["iterations"])
     per_dir = estimate_cost(20000, solver="iterative", ka_max=10.0, adjoint=False, **kw)
@@ -444,10 +444,7 @@ def test_estimate_cost_of_the_iterative_solver():
 
 
 def test_estimate_cost_iterative_blocks_and_known_iterations():
-    """Per direction a block never has more columns than there are directions (the estimate used to
-    count a full block of hundreds of columns for 10 directions); a measured iteration count
-    replaces the estimated one.
-    """
+    """Cap the block size at the direction count and use the supplied iteration count."""
     kw = dict(n_chief=20, n_freq=1, n_panel=2, doa_chunk=4096, gpu=True, solver="iterative",
               ka_max=6.0)
     few = estimate_cost(5120, n_doa=10, adjoint=False, **kw)
