@@ -22,6 +22,22 @@ For the KEMAR mannequin, the median absolute error in interaural time difference
 without fitting, compared with **43 µs** for a rigid sphere model.
 See the [validation results][validation] and [data and scripts on Zenodo](https://doi.org/10.5281/zenodo.25097516).
 
+## Directivity
+
+The arrow points towards the source of a 2 kHz plane wave. Azimuth runs from the front (−y) towards +x.
+Levels are in dB relative to the incident wave.
+
+**Robot head.** At 234°, the level at microphone 1 (blue) is **7.86 dB** higher than at microphone 2 (orange).
+
+![Surface pressure and directional responses of the two side microphones on the robot head](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/40678c197e6c739fbc906fa9f91eb2f854e32e83/examples/devices/head.gif)
+
+**Smart speaker.** Microphones 1 (orange) and 4 (blue) sit on opposite sides of the ring.
+The level is higher at microphone 1 at 90° and at microphone 4 at 270°.
+
+![Surface pressure and directional responses of opposite microphones on the smart speaker](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/40678c197e6c739fbc906fa9f91eb2f854e32e83/examples/devices/speaker.gif)
+
+[Run the directivity calculations](https://github.com/Kwon-Junhyeong/stl2bem/tree/40678c197e6c739fbc906fa9f91eb2f854e32e83/examples#directivity)
+
 ## Install
 
 The CPU solver requires Python 3.10 or later.
