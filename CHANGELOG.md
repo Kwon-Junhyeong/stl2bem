@@ -34,6 +34,11 @@
   could exclude at the near-field cutoff in 0.5.0. To apply both corrections
   at every frequency, write to a new file. `--resume` keeps completed frequencies.
 - The mesh reports use the longest edge for the λ/6 guideline.
+- The command exits with an error if any iterative solve fails to converge.
+  The HDF5 file retains the last estimates for diagnosis. Use `--resume` with
+  a higher `--maxiter` to retry only unfinished or unconverged frequencies.
+- `load_table` and SOFA export reject incomplete or unconverged results and
+  non-finite pressures. A completed band can still be read with `load_table`.
 
 ### Fixed
 
