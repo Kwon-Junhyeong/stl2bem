@@ -43,7 +43,17 @@ def copy_table(source, destination):
 
 
 def main(argv=None):
-    """Command line for copying a table with filename-only labels."""
+    """Copy an HDF5 table with directory names removed from standard labels.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Arguments excluding the program name. Defaults to ``sys.argv[1:]``.
+
+    Returns
+    -------
+    None
+    """
     parser = argparse.ArgumentParser(prog="python -m stl2bem.clean_paths", description=__doc__)
     parser.add_argument("source", help="input HDF5 table")
     parser.add_argument("destination", help="new HDF5 table (must not already exist)")
