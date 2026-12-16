@@ -1,10 +1,6 @@
-"""Cross-check of the resonances with bempp-cl: pressure at the probe point at a few frequencies
-around the peak, then the resonance a + b / (f - z) fitted to them (Re z = resonance frequency,
-Im z = half width).
-Reads data/ours_<name>.npz (ours.py) for the probe, direction and sweep window; writes
-data/res_<name>.npz.
+"""Fit the bempp-cl pressure samples to a + b / (f - z).
 
-    python examples/crosscheck_bempp/resonance.py          # in an environment with bempp-cl
+The real part of z gives the resonance frequency and its imaginary part the half-width.
 """
 from __future__ import annotations
 
@@ -44,7 +40,6 @@ def main():
         f_ours, p_ours = o["sweep_f"], o["sweep_p"].astype(complex)
         k = int(np.argmax(np.abs(p_ours)))
         z_o, _, b_o = fit_resonance(f_ours[max(0, k - 6):k + 7], p_ours[max(0, k - 6):k + 7])
-        # a few half widths around our peak
         span = 6 * abs(z_o.imag) + 1.5 * (f_ours[1] - f_ours[0])
         freqs = np.linspace(z_o.real - span, z_o.real + span, N_POINTS)
         p = []
