@@ -330,10 +330,24 @@ rows (10⁻⁵ to 10⁻³ of ‖b‖), so LSQR per direction stops on the normal
 
     ‖Bᴴ r‖ / ‖Bᴴ b‖ ≤ tol,        r = b − B y,  B = A P⁻¹ (preconditioned, below);
 
-SciPy's `lsqr(atol=...)` compares ‖Bᴴ r‖ with atol ‖B‖ ‖r‖ instead, a looser test on these systems. The square CBIE
+The least-squares test in SciPy's `lsqr` compares ‖Bᴴ r‖ with atol ‖B‖ ‖r‖.
+The two tests can stop at different iterations. The square CBIE
 (no CHIEF points) and the solve per receiver are consistent and stop on ‖b − B y‖ / ‖b‖ ≤ tol. Both are LSQR's
 recurrence estimates (no extra product). Single-precision products level the true residual off near 10⁻⁶: smaller
 tolerances need `--precision double`.
+
+**Pressure check.** A small normal-equation residual can hide error in a solution
+component associated with a small singular value. With `check_pressure=True`,
+the forward and adjoint solves use tolerances min(tol, 10⁻¹⁰) and min(tol, 10⁻⁸).
+The file records both tolerances as `forward_tol` and `adjoint_tol`.
+For each frequency the solver compares the complex pressures at storage precision
+and takes the maximum over all microphones and directions,
+
+    |p_forward − p_adjoint| / (10⁻⁵ + 10⁻³ |p_adjoint|).
+
+Both solves must converge and the maximum must be at most one. The absolute
+term limits the effect of a near-zero pressure. The table keeps the result
+selected by `adjoint`. Both solves can share an error in the operator or mesh.
 
 **Preconditioner.** Right preconditioning by an incomplete LU of the near-field matrix S, S_ij = A_ij for elements
 whose centroids are closer than 2 mean edges (about 35 per row) and S_ii = ½ + V_ii d_i
@@ -350,7 +364,12 @@ changes nothing on a rigid sphere. Jacobi scaling would do nothing on a rigid bo
 |---|---|
 | time | setup O(N) + n_it × 2 × (m N entry evaluations + m N k multiply-adds + a preconditioner solve O(35 N k)) |
 | GPU memory | 16 (3m + 5N) k + 16 s (m + N + R) k bytes (Krylov vectors in double precision, product buffers) + 8 s R (N + m) (receiver rows and W) + the directions evaluated at once (their W b inputs limited by `budget_mb`; with the temporaries of the incident fields about three times that for plane waves); no N² term |
-| RAM | near-field matrix and factors, about 2 kB per element |
+| RAM | near-field matrix and factors, about 2 kB per 38 entries before factorization |
+
+For a locally refined mesh, the number of neighbours can vary widely. The command
+line counts the diagonal and both orientations of each near pair. The estimate
+uses that count for setup, triangular solves and storage. The size of the factors
+also depends on fill during factorization.
 
 **Iterations.** They grow with ka (a = half the largest dimension) and near interior resonances; `estimate_cost` and
 the dry run assume 12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), which fits the gallery star and
