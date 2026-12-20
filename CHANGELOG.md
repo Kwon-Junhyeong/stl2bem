@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- The Numba adjoint kernel skips the single-layer term on rigid elements
+  of a partially coated surface.
+
 ## 0.6.0 - 2026-12-16
 
 ### Added

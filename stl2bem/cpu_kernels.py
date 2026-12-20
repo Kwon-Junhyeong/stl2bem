@@ -278,7 +278,10 @@ if nb is not None:
             v = None if layer is None else np.empty(T, np.complex128)
             blk = np.empty((j1 - j0, T), Y.dtype)
             for j in range(j0, j1):
-                _col(j, XT, k, V0, V1, V2, N2, NR, QP, wq, er, ei, v)
+                if layer is None or layer[0][j] == 0:
+                    _col(j, XT, k, V0, V1, V2, N2, NR, QP, wq, er, ei, None)
+                else:
+                    _col(j, XT, k, V0, V1, V2, N2, NR, QP, wq, er, ei, v)
                 for t in range(T):
                     blk[j - j0, t] = complex(er[t], -ei[t])
                 if j < n_self:
