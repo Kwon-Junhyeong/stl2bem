@@ -4,6 +4,9 @@
 
 ### Added
 
+- `solve_table(check_pressure=True)` and `--check_pressure` compare forward
+  and adjoint pressures in double precision. The file records the largest
+  ratio of the pressure difference to its tolerance at each frequency.
 - `NearField(mesh)` in `stl2bem.iterative` stores near-field pairs for reuse.
   `estimate_cost` accepts their matrix entry count as `nearfield_nnz`.
 

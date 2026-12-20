@@ -59,6 +59,7 @@ _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", 
                    "solver_method", "solver_tol", "solver_maxiter", "preconditioner",
                    "nearfield_radius_m", "nearfield_nnz", "krylov", "thin_fraction",
                    "solver_kernels",
+                   "check_pressure", "forward_tol", "adjoint_tol",
                    "normalized_admittance", "rho", "impedance", "material_ids"}
 
 
@@ -73,7 +74,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
                   gpu=True, adjoint=None, formulation="chief", budget_mb=256.0, n_free=0,
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
                   krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1, *,
-                  nearfield_nnz=None):
+                  nearfield_nnz=None, check_pressure=False):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -125,6 +126,8 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         Quadrature points for the dynamic term. Determines the GPU product pass count.
     nearfield_nnz : int, optional
         Entries including the diagonal before ILU. Defaults to 38 per element.
+    check_pressure : bool
+        Include both solves for the iterative pressure check in double precision.
 
     Returns
     -------
@@ -170,13 +173,27 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     scale = itemsize / 8  # double precision: twice the single-precision arrays
     if adjoint is None:
         adjoint = R < D and R * N * itemsize <= budget_mb * 2 ** 20
+    if check_pressure and (solver != "iterative" or itemsize != 16):
+        raise ValueError("check_pressure requires the double-precision iterative solver")
     if solver == "iterative":
         if nearfield_nnz is not None and (not isinstance(nearfield_nnz, (int, np.integer))
                                           or not N <= nearfield_nnz <= N * N):
             raise ValueError("nearfield_nnz must include the diagonal and fit the matrix")
-        return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint,
-                                   budget_mb, n_free, incidence, ka_max, tol, maxiter, krylov,
-                                   iterations, integration, dyn_quad, nearfield_nnz)
+
+        def estimate(dual, target):
+            return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu,
+                                       dual, budget_mb, n_free, incidence, ka_max, target,
+                                       maxiter, krylov, iterations, integration, dyn_quad,
+                                       nearfield_nnz, shared=check_pressure and dual)
+
+        if not check_pressure:
+            return estimate(adjoint, tol)
+        costs = [estimate(False, min(tol, 1e-10)), estimate(True, min(tol, 1e-8))]
+        cost = costs[bool(adjoint)].copy()
+        for key in ("memory_gb", "gpu_gb", "iterations", "columns"):
+            cost[key] = max(row[key] for row in costs)
+        cost["seconds"] = sum(row["seconds"] for row in costs)
+        return cost
     if solver != "direct":
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     bm = formulation == "burton-miller"
@@ -256,7 +273,7 @@ def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
 
 def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb,
                         n_free, incidence, ka_max, tol, maxiter, krylov="lsqr", iterations=None,
-                        integration="analytic", dyn_quad=1, nearfield_nnz=None):
+                        integration="analytic", dyn_quad=1, nearfield_nnz=None, shared=False):
     """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
 
     Memory in bytes, with M = N + n_chief rows, K columns per solve (R per receiver; per direction
@@ -333,15 +350,15 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
         return M * N * sum(2.4e-11 + 3.6e-12 * kc for kc in passes) * (4.0 if s > 1 else 1.0)
 
     precond = lambda k: 1.1e-9 * nnz * k + 4e-4  # ILU solve, transfers
-    setup = 2.5e-7 * nnz
+    setup = 0.0 if shared else 2.5e-7 * nnz
     if krylov == "gmres":  # one product per iteration, a probe solve of one column
         per_freq = (setup + sum(its * (product(k) + precond(k)) for k in blocks)
-                    + its * (product(1) + precond(1)))
+                    + (0.0 if shared or not n_chief else its * (product(1) + precond(1))))
     else:  # LSQR: two products per iteration
         per_freq = setup + sum(2 * its * (product(k) + precond(k)) for k in blocks)
     per_freq += (2e-10 if gpu else 9e-9) * N * D if adjoint else solves * R * N * 1e-10
     per_freq += _point_field_seconds(N, D, gpu) if incidence == "point" else 0.0
-    once = _inside_check_seconds(N, D, gpu) if incidence == "point" else 0.0
+    once = _inside_check_seconds(N, D, gpu) if incidence == "point" and not shared else 0.0
     return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9 if gpu else 0.0,
             "seconds": per_freq * max(n_freq - n_free, 0) + once,
             "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint),
@@ -453,6 +470,19 @@ def _material_table(impedance, material_ids, rho, c, freqs, n):
     return z, ids, coeff
 
 
+def _pressure_ratio(forward, adjoint):
+    """Largest complex pressure difference relative to the allowed difference."""
+    worst = 0.
+    for start in range(0, forward.shape[1], 1024):
+        x = forward[:, start:start + 1024].astype(np.complex128)
+        y = adjoint[:, start:start + 1024].astype(np.complex128)
+        if not np.isfinite(x).all() or not np.isfinite(y).all():
+            return np.inf
+        ratio = np.abs(x - y) / (1e-5 + 1e-3 * np.abs(y))
+        worst = max(worst, float(ratio.max(initial=0.)))
+    return worst
+
+
 def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_path,
                 receivers=None, panel_indices=None, receiver_elements=None,
                 chief_points=None, use_chief=True,
@@ -461,7 +491,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 extra_metadata=None, resume=False, verbose=True, sources=None, formulation="chief",
                 adjoint="auto", solver="direct", tol=1e-5, maxiter=None, krylov="auto",
                 chief_rule="depth", normalized_admittance=0.0, *, impedance=None,
-                material_ids=None, rho=None, nearfield=None):
+                material_ids=None, rho=None, nearfield=None, check_pressure=False):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -558,6 +588,12 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Positive fluid density [kg/m^3] for `impedance`.
     nearfield : stl2bem.iterative.NearField, optional
         Reuse the near-field pairs computed for this mesh.
+    check_pressure : bool
+        Compare forward and adjoint pressures for every receiver and direction.
+        Requires the iterative solver in double precision. The residual tolerances
+        are at most 1e-10 for the forward solve and 1e-8 for the adjoint solve.
+        A frequency stays incomplete if either solve fails or any pressure differs
+        by more than 1e-5 plus 0.001 times the adjoint pressure magnitude.
 
     Returns
     -------
@@ -566,7 +602,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         and ``positions``, and ``source_positions`` for point sources. The settings are stored
         as attributes. The iterative solver adds, for every frequency, ``solver_krylov``,
         ``solver_iterations``, ``solver_residual``, ``solver_products``, ``solver_converged``
-        and ``solver_chief_residual``.
+        and ``solver_chief_residual``. With `check_pressure`, ``solver_pressure_ratio``
+        gives the largest difference divided by its allowed value at each frequency.
 
     Raises
     ------
@@ -633,6 +670,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if solver not in ("direct", "iterative"):
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     iterative = solver == "iterative"
+    if check_pressure and (not iterative or precision != "double"):
+        raise ValueError("check_pressure requires solver='iterative' and precision='double'")
     if nearfield is not None and not iterative:
         raise ValueError("nearfield requires solver='iterative'")
     if iterative:
@@ -733,7 +772,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
               f"solves per {'receiver' if adjoint else 'direction'}, "
               f"file ~ {R * n_doa * n_freq * 8 / 1024 ** 2:.0f} MB")
         if iterative:
-            print(f"          solver=iterative (matrix-free LSQR, near-field ILU), tol={tol:g}, "
+            print(f"          solver=iterative (near-field ILU), tol={tol:g}, "
                   f"maxiter={maxiter}")
             if precision == "single" and tol < 1e-6:
                 print("          warning: single-precision products level off near a residual of "
@@ -751,6 +790,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         else:
             nf_pairs = nearfield._for_mesh(centroids, normals, nf_radius)
             thin = nearfield.thin_fraction
+        forward_tol = min(tol, 1e-10) if check_pressure else tol
+        adjoint_tol = min(tol, 1e-8) if check_pressure else tol
         if krylov == "auto":  # GMRES on the square CBIE where LSQR is slow (stl2bem.iterative)
             krylov_used = "gmres" if (not use_chief or thin >= THIN_FRACTION) else "lsqr"
         else:
@@ -870,7 +911,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             if krylov == "auto" and (chief_res > CHIEF_RESIDUAL_MAX or not probe_ok):
                 method = system.krylov = "lsqr"
         system.stats.update(krylov=method, chief_residual=chief_res)
-        if adjoint:
+        if adjoint or check_pressure:
+            system.tol = adjoint_tol
             W = system.adjoint(receiver_rows(k, coefficient)).astype(cdt, copy=False)
             # directions at a time: their incident fields (N + N_c + R values each, and 88 bytes per
             # element for the double-precision differences of point sources) fit budget_mb, so that
@@ -880,7 +922,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             directions_from_rows(
                 k, W, None, int(max(1, min(doa_chunk, budget_mb * 2 ** 20 // per_direction))))
             del W
-            return system.stats
+            if not check_pressure:
+                return system.stats
+            witness = buf.copy()
+        system.tol = forward_tol
         # per direction: blocks of directions whose Krylov vectors (complex128) and products fit
         # budget_mb
         per_column = 16 * (3 * system.M + 5 * N) + 2 * np.dtype(cdt).itemsize * (system.M + N + R)
@@ -912,6 +957,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                         out -= rw_g[:, kk, None] * sol[ridx_g[:, kk], :]
             buf[:, d0:d1] = bk.asnumpy(out).astype(np.complex64)
             del sol, out
+        if check_pressure:
+            ratio = _pressure_ratio(buf, witness)
+            system.stats["pressure_ratio"] = ratio
+            if adjoint:
+                buf[:] = witness
         return system.stats
 
     # fingerprint of everything that decides the table, each array in the precision in which the
@@ -940,6 +990,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     sha.update(repr((float(c), bool(use_chief),
                      int(dyn_quad) if integration == "analytic" else None, integration,
                      formulation, precision, mode, incidence, bool(adjoint))).encode())
+
+    if check_pressure:
+        sha.update(b"check_pressure:1")
 
     def fingerprint(limit):
         digest = sha.copy()
@@ -1004,6 +1057,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                                 "krylov": krylov, "thin_fraction": thin,
                                 "solver_kernels": product_kernels(el, integration)})
                 f.attrs["nearfield_nnz"] = N + len(nf_pairs[0])
+                if check_pressure:
+                    f.attrs.update(check_pressure=True, forward_tol=forward_tol,
+                                   adjoint_tol=adjoint_tol)
+                    f.create_dataset("solver_pressure_ratio", data=np.full(n_freq, np.nan))
                 f.create_dataset("solver_iterations", data=np.full(n_freq, -1, dtype=np.int32))
                 f.create_dataset("solver_residual", data=np.full(n_freq, np.nan))
                 f.create_dataset("solver_products", data=np.zeros(n_freq, dtype=np.int64))
@@ -1033,6 +1090,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 raise ValueError("cannot resume: the existing table has no setup fingerprint "
                                  "(written by an earlier version), so its mesh, CHIEF points and "
                                  "receivers cannot be checked; start a new file")
+            if check_pressure and "solver_pressure_ratio" not in f:
+                raise ValueError("cannot resume: missing pressure check results")
             previous = f.attrs.get("solver_maxiter", maxiter) if iterative else maxiter
             if iterative and maxiter < previous:
                 raise ValueError(f"cannot resume: maxiter must be at least {previous}")
@@ -1062,6 +1121,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if iterative and fmode == "a":
             # Plane-wave DC has no iterations and no convergence flag.
             failed = (f["solver_iterations"][:] >= 0) & (f["solver_converged"][:] == 0)
+            if check_pressure:
+                ratio = f["solver_pressure_ratio"][:]
+                failed |= ~np.isfinite(ratio) | (ratio < 0) | (ratio > 1)
             if failed.any():
                 done[failed] = 0
                 f["freq_done"][:] = done
@@ -1077,6 +1139,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 continue
             if freq < 1e-10 and incidence == "plane":  # DC plane wave: uniform field, p = 1
                 p_dset[:, :, i] = 1.0 + 0j
+                if check_pressure:
+                    f["solver_pressure_ratio"][i] = 0.
                 f["freq_done"][i] = 1
                 continue
             k = 2.0 * np.pi * freq / c
@@ -1089,7 +1153,15 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 for key in ("iterations", "residual", "products", "converged", "krylov",
                             "chief_residual"):
                     f[f"solver_{key}"][i] = stats[key].encode() if key == "krylov" else stats[key]
-                f["freq_done"][i] = int(stats["converged"])
+                complete = stats["converged"] and np.isfinite(buf).all()
+                if check_pressure:
+                    ratio = stats["pressure_ratio"]
+                    f["solver_pressure_ratio"][i] = ratio
+                    complete = complete and 0 <= ratio <= 1
+                    if verbose and ratio > 1:
+                        tqdm.write(f"          {freq:.1f} Hz failed the pressure check "
+                                   f"(maximum ratio {ratio:.3g})")
+                f["freq_done"][i] = int(complete)
                 f.flush()
                 bk.free()
                 if verbose:

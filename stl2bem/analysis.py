@@ -98,6 +98,14 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
                 hz = freqs[f_idx[failed][0]]
                 raise ValueError(f"iterative solver did not converge at {hz:g} Hz. "
                                  "Resume with a higher iteration limit or select a converged band.")
+        if f.attrs.get("check_pressure", False):
+            if "solver_pressure_ratio" not in f:
+                raise ValueError("missing pressure check results")
+            ratio = f["solver_pressure_ratio"][:][f_idx]
+            failed = ~np.isfinite(ratio) | (ratio < 0) | (ratio > 1)
+            if failed.any():
+                hz = freqs[f_idx[failed][0]]
+                raise ValueError(f"pressure check incomplete or failed at {hz:g} Hz")
         if "freq_done" in f:
             pending = f["freq_done"][:][f_idx] == 0
             if pending.any():
