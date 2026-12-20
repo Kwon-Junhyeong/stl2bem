@@ -342,12 +342,12 @@ def _run(args):
 
     n_chief = len(pts) if use_chief else 0
     krylov = args.krylov
-    if args.solver == "iterative" and krylov == "auto":  # as solve_table chooses it
-        from .iterative import (NEARFIELD_RADIUS, THIN_FRACTION, mean_edge, nearfield_pairs,
-                                thin_fraction)
-        pairs = nearfield_pairs(mesh.centroids,
-                                NEARFIELD_RADIUS * mean_edge(mesh.verts, mesh.tris))
-        thin = thin_fraction(mesh.normals, mesh.centroids, pairs)
+    nearfield = None
+    if args.solver == "iterative":
+        from .iterative import NearField, THIN_FRACTION
+        nearfield = NearField(mesh)
+    if nearfield is not None and krylov == "auto":
+        thin = nearfield.thin_fraction
         krylov = "gmres" if (n_chief == 0 or thin >= THIN_FRACTION) else "lsqr"
         print(f"  krylov   : {krylov} ({100 * thin:.0f} % of the elements in thin walls"
               f"{', no CHIEF points' if n_chief == 0 else ''})")
@@ -360,7 +360,8 @@ def _run(args):
         n_free=int(sources is None and float(freqs[0]) == 0.0),
         incidence="plane" if sources is None else "point", solver=args.solver,
         ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter,
-        krylov=krylov, integration=args.integration, dyn_quad=args.dyn_quad)
+        krylov=krylov, integration=args.integration, dyn_quad=args.dyn_quad,
+        nearfield_nnz=nearfield.nnz if nearfield is not None else None)
     t = est["seconds"]
     when = f"{t:.0f} s" if t < 120 else (f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
     print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, "
@@ -369,10 +370,13 @@ def _run(args):
           f"({'GPU' if bk.gpu else 'CPU'} of the reference machine in docs/validation.md; "
           f"fewer --n_az/--n_el or --nfft is faster)")
     if args.solver == "iterative":
+        size_gb = est["nearfield_gb"]
+        size_text = f"{size_gb * 1000:.3g} MB" if size_gb < 1 else f"{size_gb:.2f} GB"
         print(f"             iterative solver: ~{est['iterations']:.0f} {krylov.upper()} "
               f"iterations per solve on average (an estimate: the real count depends on the body "
               f"and on interior resonances), {est['columns']} column(s) per solve; "
-              f"near-field preconditioner ~ {est['nearfield_gb']:.2f} GB of RAM")
+              f"near-field matrix: {est['nearfield_nnz']} entries, "
+              f"preconditioner ~ {size_text} of RAM")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
         grows = ("linearly with the element count" if args.solver == "iterative"
@@ -421,7 +425,7 @@ def _run(args):
                 extra_metadata=meta, resume=args.resume,
                 adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
                 solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov,
-                **material)
+                nearfield=nearfield, **material)
 
     if args.solver == "iterative":
         with h5py.File(out_path, "r") as f:

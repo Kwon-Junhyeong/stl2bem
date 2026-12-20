@@ -57,7 +57,8 @@ _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", 
                    "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention",
                    "incidence", "formulation", "adjoint", "setup_sha256", "solve_seconds", "solver",
                    "solver_method", "solver_tol", "solver_maxiter", "preconditioner",
-                   "nearfield_radius_m", "krylov", "thin_fraction", "solver_kernels",
+                   "nearfield_radius_m", "nearfield_nnz", "krylov", "thin_fraction",
+                   "solver_kernels",
                    "normalized_admittance", "rho", "impedance", "material_ids"}
 
 
@@ -71,7 +72,8 @@ POINT_FIELD_BYTES = 104
 def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024,
                   gpu=True, adjoint=None, formulation="chief", budget_mb=256.0, n_free=0,
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
-                  krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1):
+                  krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1, *,
+                  nearfield_nnz=None):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -121,6 +123,8 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         only with the analytic integration.
     dyn_quad : {1, 3, 7}
         Quadrature points for the dynamic term. Determines the GPU product pass count.
+    nearfield_nnz : int, optional
+        Entries including the diagonal before ILU. Defaults to 38 per element.
 
     Returns
     -------
@@ -128,7 +132,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         ``"memory_gb"`` (peak memory, GB = 10^9 bytes), ``"gpu_gb"``, ``"seconds"``, ``"file_mb"``
         and ``"adjoint"`` (whether the solve is per receiver). The iterative solver adds
         ``"solver"``, ``"iterations"``, ``"iterations_estimated"``, ``"nearfield_gb"``,
-        ``"columns"`` and ``"krylov"``.
+        ``"nearfield_nnz"``, ``"columns"`` and ``"krylov"``.
 
     Notes
     -----
@@ -167,9 +171,12 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if adjoint is None:
         adjoint = R < D and R * N * itemsize <= budget_mb * 2 ** 20
     if solver == "iterative":
+        if nearfield_nnz is not None and (not isinstance(nearfield_nnz, (int, np.integer))
+                                          or not N <= nearfield_nnz <= N * N):
+            raise ValueError("nearfield_nnz must include the diagonal and fit the matrix")
         return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint,
                                    budget_mb, n_free, incidence, ka_max, tol, maxiter, krylov,
-                                   iterations, integration, dyn_quad)
+                                   iterations, integration, dyn_quad, nearfield_nnz)
     if solver != "direct":
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     bm = formulation == "burton-miller"
@@ -249,7 +256,7 @@ def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
 
 def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb,
                         n_free, incidence, ka_max, tol, maxiter, krylov="lsqr", iterations=None,
-                        integration="analytic", dyn_quad=1):
+                        integration="analytic", dyn_quad=1, nearfield_nnz=None):
     """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
 
     Memory in bytes, with M = N + n_chief rows, K columns per solve (R per receiver; per direction
@@ -265,7 +272,7 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
       `solve_table` sizes it and field = ``PLANE_FIELD_BYTES`` s N or ``POINT_FIELD_BYTES`` N;
     - 0.3 GB (GPU) or 0.5 GB (CPU) for the libraries.
 
-    The near-field preconditioner is held in RAM on the CPU, about 2 kB per element
+    The near-field preconditioner is held in RAM on the CPU, about 2 kB per 38 entries
     (``"nearfield_gb"``). No N x N array is formed.
 
     The time per frequency is that of the setup (the near-field entries and their ILU), of the
@@ -303,7 +310,7 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     B = max(1, min(doa_chunk, D, budget_mb * 2 ** 20 // per_direction))
     held = ((POINT_FIELD_BYTES * N if incidence == "point" else PLANE_FIELD_BYTES * s * N)
             + 8 * s * (M - N + 2 * R))
-    nnz = 38 * N  # near-field entries, radius 2 mean edges, with the diagonal
+    nnz = 38 * N if nearfield_nnz is None else int(nearfield_nnz)
     mem = per_column * K
     if adjoint:
         mem += 8 * s * R * (N + M) + held * B
@@ -339,7 +346,8 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
             "seconds": per_freq * max(n_freq - n_free, 0) + once,
             "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint),
             "solver": "iterative", "iterations": its, "iterations_estimated": estimated,
-            "nearfield_gb": 2e3 * N / 1e9, "columns": K, "krylov": krylov}
+            "nearfield_gb": 2e3 * nnz / 38 / 1e9, "nearfield_nnz": nnz,
+            "columns": K, "krylov": krylov}
 
 
 def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
@@ -453,7 +461,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 extra_metadata=None, resume=False, verbose=True, sources=None, formulation="chief",
                 adjoint="auto", solver="direct", tol=1e-5, maxiter=None, krylov="auto",
                 chief_rule="depth", normalized_admittance=0.0, *, impedance=None,
-                material_ids=None, rho=None):
+                material_ids=None, rho=None, nearfield=None):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -548,6 +556,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         of `impedance` in order. All rows must be used. Defaults to 1 for a single material.
     rho : float, optional
         Positive fluid density [kg/m^3] for `impedance`.
+    nearfield : stl2bem.iterative.NearField, optional
+        Reuse the near-field pairs computed for this mesh.
 
     Returns
     -------
@@ -623,6 +633,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if solver not in ("direct", "iterative"):
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     iterative = solver == "iterative"
+    if nearfield is not None and not iterative:
+        raise ValueError("nearfield requires solver='iterative'")
     if iterative:
         if formulation != "chief":
             raise ValueError("solver='iterative' solves the CHIEF formulation (or the CBIE alone), "
@@ -733,8 +745,12 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                                 IterativeSystem, double_layer_apply, mean_edge, nearfield_pairs,
                                 probe_field, product_kernels, thin_fraction)
         nf_radius = NEARFIELD_RADIUS * mean_edge(verts, tris)
-        nf_pairs = nearfield_pairs(centroids, nf_radius)
-        thin = thin_fraction(normals, centroids, nf_pairs)
+        if nearfield is None:
+            nf_pairs = nearfield_pairs(centroids, nf_radius)
+            thin = thin_fraction(normals, centroids, nf_pairs)
+        else:
+            nf_pairs = nearfield._for_mesh(centroids, normals, nf_radius)
+            thin = nearfield.thin_fraction
         if krylov == "auto":  # GMRES on the square CBIE where LSQR is slow (stl2bem.iterative)
             krylov_used = "gmres" if (not use_chief or thin >= THIN_FRACTION) else "lsqr"
         else:
@@ -987,6 +1003,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                                 "preconditioner": "near-field ILU", "nearfield_radius_m": nf_radius,
                                 "krylov": krylov, "thin_fraction": thin,
                                 "solver_kernels": product_kernels(el, integration)})
+                f.attrs["nearfield_nnz"] = N + len(nf_pairs[0])
                 f.create_dataset("solver_iterations", data=np.full(n_freq, -1, dtype=np.int32))
                 f.create_dataset("solver_residual", data=np.full(n_freq, np.nan))
                 f.create_dataset("solver_products", data=np.zeros(n_freq, dtype=np.int64))

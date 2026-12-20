@@ -52,10 +52,15 @@ def thin_fraction(normals, centroids, pairs) -> float:
     if len(rows) == 0:
         return 0.0
     nrm, cen = np.asarray(normals, np.float64), np.asarray(centroids, np.float64)
-    opposite = (nrm[rows] * nrm[cols]).sum(1) < -0.5
-    behind = ((cen[cols] - cen[rows]) * nrm[rows]).sum(1) < 0
     thin = np.zeros(len(nrm), bool)
-    thin[rows[opposite & behind]] = True
+    for start in range(0, len(rows), 65536):
+        r = rows[start:start + 65536]
+        c = cols[start:start + 65536]
+        opposite = (nrm[r] * nrm[c]).sum(1) < -0.5
+        if opposite.any():
+            i, j = r[opposite], c[opposite]
+            behind = ((cen[j] - cen[i]) * nrm[i]).sum(1) < 0
+            thin[i[behind]] = True
     return float(thin.mean())
 
 
@@ -228,9 +233,40 @@ def nearfield_pairs(centroids, radius: float):
     """
     from scipy.spatial import cKDTree
     pairs = cKDTree(np.asarray(centroids, np.float64)).query_pairs(radius, output_type="ndarray")
-    rows = np.concatenate([pairs[:, 0], pairs[:, 1]]).astype(np.int64)
-    cols = np.concatenate([pairs[:, 1], pairs[:, 0]]).astype(np.int64)
+    rows = np.concatenate([pairs[:, 0], pairs[:, 1]], dtype=np.int64)
+    cols = np.concatenate([pairs[:, 1], pairs[:, 0]], dtype=np.int64)
     return rows, cols
+
+
+class NearField:
+    """Near-field pairs and sparse matrix size for a mesh.
+
+    Parameters
+    ----------
+    mesh : Mesh
+        Surface mesh used by the iterative solver.
+
+    Attributes
+    ----------
+    nnz : int
+        Number of matrix entries including the diagonal, before factorization.
+    thin_fraction : float
+        Fraction of elements in thin walls.
+    """
+
+    def __init__(self, mesh):
+        self._centroids = np.array(mesh.centroids, dtype=np.float64, copy=True)
+        self._normals = np.array(mesh.normals, dtype=np.float64, copy=True)
+        self._radius = NEARFIELD_RADIUS * mean_edge(mesh.verts, mesh.tris)
+        self._pairs = nearfield_pairs(self._centroids, self._radius)
+        self.nnz = len(self._centroids) + len(self._pairs[0])
+        self.thin_fraction = thin_fraction(self._normals, self._centroids, self._pairs)
+
+    def _for_mesh(self, centroids, normals, radius):
+        if (radius != self._radius or not np.array_equal(centroids, self._centroids)
+                or not np.array_equal(normals, self._normals)):
+            raise ValueError("nearfield does not match the mesh")
+        return self._pairs
 
 
 def pair_entries(k: float, el, rows, cols, cdtype, integration: str = "analytic",
