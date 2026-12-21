@@ -154,6 +154,9 @@ def build_parser():
                    help="direct: assemble and factorize the matrix (memory ~ N^2); iterative: "
                         "matrix-free LSQR or GMRES (--krylov) with a near-field preconditioner "
                         "(memory ~ N, see docs/method.md)")
+    g.add_argument("--check_pressure", action="store_true",
+                   help="compare forward and adjoint pressures at every frequency "
+                        "(iterative solver, double precision)")
     g.add_argument("--tol", type=float, default=1e-5,
                    help="relative residual estimate for --solver iterative")
     g.add_argument("--maxiter", type=_positive_int, default=1000,
@@ -243,7 +246,9 @@ def _run(args):
     if args.resolve_seams and args.receivers != "surface":
         raise SystemExit("--resolve_seams requires --receivers surface")
     precision = args.precision or {"c64": "single", "c128": "double"}.get(args.dtype)
-    precision = precision or ("double" if coated else "single")
+    precision = precision or ("double" if coated or args.check_pressure else "single")
+    if args.check_pressure and (args.solver != "iterative" or precision != "double"):
+        raise SystemExit("--check_pressure requires --solver iterative and --precision double")
     if coated:
         if args.formulation != "chief" or args.integration != "analytic":
             raise SystemExit("impedance requires --formulation chief and --integration analytic")
@@ -342,12 +347,12 @@ def _run(args):
 
     n_chief = len(pts) if use_chief else 0
     krylov = args.krylov
-    if args.solver == "iterative" and krylov == "auto":  # as solve_table chooses it
-        from .iterative import (NEARFIELD_RADIUS, THIN_FRACTION, mean_edge, nearfield_pairs,
-                                thin_fraction)
-        pairs = nearfield_pairs(mesh.centroids,
-                                NEARFIELD_RADIUS * mean_edge(mesh.verts, mesh.tris))
-        thin = thin_fraction(mesh.normals, mesh.centroids, pairs)
+    nearfield = None
+    if args.solver == "iterative":
+        from .iterative import NearField, THIN_FRACTION
+        nearfield = NearField(mesh)
+    if nearfield is not None and krylov == "auto":
+        thin = nearfield.thin_fraction
         krylov = "gmres" if (n_chief == 0 or thin >= THIN_FRACTION) else "lsqr"
         print(f"  krylov   : {krylov} ({100 * thin:.0f} % of the elements in thin walls"
               f"{', no CHIEF points' if n_chief == 0 else ''})")
@@ -360,19 +365,28 @@ def _run(args):
         n_free=int(sources is None and float(freqs[0]) == 0.0),
         incidence="plane" if sources is None else "point", solver=args.solver,
         ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter,
-        krylov=krylov, integration=args.integration, dyn_quad=args.dyn_quad)
+        krylov=krylov, integration=args.integration, dyn_quad=args.dyn_quad,
+        nearfield_nnz=nearfield.nnz if nearfield is not None else None,
+        check_pressure=args.check_pressure)
     t = est["seconds"]
     when = f"{t:.0f} s" if t < 120 else (f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
+    solves = ("forward and adjoint" if args.check_pressure else
+              "per receiver" if est["adjoint"] else "per direction")
     print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, "
           f"file ~ {est['file_mb']:.0f} MB, "
-          f"solves per {'receiver' if est['adjoint'] else 'direction'}, time ~ {when} "
+          f"solves {solves}, time ~ {when} "
           f"({'GPU' if bk.gpu else 'CPU'} of the reference machine in docs/validation.md; "
           f"fewer --n_az/--n_el or --nfft is faster)")
     if args.solver == "iterative":
+        size_gb = est["nearfield_gb"]
+        size_text = f"{size_gb * 1000:.3g} MB" if size_gb < 1 else f"{size_gb:.2f} GB"
+        if args.check_pressure:
+            print("             pressure check: forward and adjoint solves in double precision")
         print(f"             iterative solver: ~{est['iterations']:.0f} {krylov.upper()} "
               f"iterations per solve on average (an estimate: the real count depends on the body "
               f"and on interior resonances), {est['columns']} column(s) per solve; "
-              f"near-field preconditioner ~ {est['nearfield_gb']:.2f} GB of RAM")
+              f"near-field matrix: {est['nearfield_nnz']} entries, "
+              f"preconditioner ~ {size_text} of RAM")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
         grows = ("linearly with the element count" if args.solver == "iterative"
@@ -421,11 +435,17 @@ def _run(args):
                 extra_metadata=meta, resume=args.resume,
                 adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
                 solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov,
-                **material)
+                nearfield=nearfield, check_pressure=args.check_pressure, **material)
 
     if args.solver == "iterative":
         with h5py.File(out_path, "r") as f:
             failed = np.flatnonzero(f["freq_done"][:] == 0)
+            if args.check_pressure and failed.size:
+                ratios = f["solver_pressure_ratio"][:]
+                mismatch = failed[(ratios[failed] > 1) & (f["solver_converged"][:][failed] == 1)]
+                if mismatch.size:
+                    raise SystemExit(f"Pressure check failed at {freqs[mismatch[0]]:g} Hz. "
+                                     "Check the result with the direct solver in a new file.")
         if failed.size:
             raise SystemExit(f"Iterative solver did not converge at {freqs[failed[0]]:g} Hz "
                              f"({failed.size} of {len(freqs)} frequencies incomplete). "

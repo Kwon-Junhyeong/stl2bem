@@ -87,6 +87,18 @@ its relative residual estimate against `tol`. A plane wave at DC is filled
 analytically and has iteration count −1. The cost estimate for rigid bodies
 does not include the extra work or near-entry storage for surface impedance.
 
+A small residual can still give a large pressure error near a cavity resonance.
+To compare both iterative solutions, use `--solver iterative --check_pressure`.
+The command selects double precision. In Python, pass `solver="iterative"`,
+`precision="double"` and `check_pressure=True` to `solve_table`. Both solves
+use the same mesh, boundary conditions and preconditioner. For many directions
+the extra forward solves can dominate the cost.
+
+For repeated solves on one mesh, construct `field = NearField(mesh)` with
+`from stl2bem.iterative import NearField`. Pass `nearfield=field` to
+`solve_table` and `nearfield_nnz=field.nnz` to `estimate_cost`. The command
+line computes the pairs once and uses the count in its estimate.
+
 To use an NVIDIA GPU for either solver, set `backend="cupy"` explicitly. Start with
 `precision="double"` for reference tables. For larger problems, try the following
 settings in the same `solve_table` call and check representative frequencies against
@@ -403,6 +415,7 @@ For a point source 0.5 m from the origin, add `--source_distance 0.5` to the
 | `source_positions` | (D, 3) | point sources only: their positions (m) |
 | `freqs` | (F,) | Hz |
 | `freq_done` | (F,) | 1 for each completed frequency, 0 otherwise |
+| `solver_pressure_ratio` | (F,) | With `--check_pressure`, largest pressure difference divided by its tolerance |
 | `impedance` | (M, F) complex128 | for impedance input, Pa·s/m in frequency order, with density in the `rho` attribute (kg/m³) |
 | `material_ids` | (N,) | for impedance input, one ID per triangle of the full mesh |
 | `positions` | (R, 3) | where `p` is evaluated (m, mesh frame); `centroids` is an older name for the same array |
@@ -413,6 +426,11 @@ For `spherical_doa_grid`, direction `i_az * n_el + i_el` selects azimuth index `
 and elevation index `i_el`. Azimuth starts at +x and increases towards +y.
 For a custom grid, read the source vector from `doa_grid[d]` for each `p[:, d, :]`.
 The [directivity examples](../examples#directivity) start at −y, the front of the robot head.
+
+With `--check_pressure`, a frequency requires both convergence and a pressure
+ratio at most one. A larger ratio leaves `freq_done = 0` even when
+`solver_converged = 1`. Compare that frequency with a double-precision direct
+solve in a separate file. Use a new file when changing the check or tolerance.
 
 If an iterative solve fails to converge, the file keeps the last pressure
 estimate and diagnostics with `freq_done = 0`. The command finishes the other

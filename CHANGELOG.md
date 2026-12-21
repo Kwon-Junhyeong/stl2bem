@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-21
+
+### Added
+
+- `solve_table(check_pressure=True)` and `--check_pressure` compare forward
+  and adjoint pressures in double precision. The file records the largest
+  ratio of the pressure difference to its tolerance at each frequency.
+- `NearField(mesh)` in `stl2bem.iterative` stores near-field pairs for reuse.
+  `estimate_cost` accepts their matrix entry count as `nearfield_nnz`.
+
+### Changed
+
+- The iterative command uses the mesh's near-field matrix size for its
+  resource estimate and reuses the pairs during the solve.
+- The Numba adjoint kernel skips the single-layer term on rigid elements
+  of a partially coated surface.
+
 ## 0.6.0 - 2026-12-16
 
 ### Added
