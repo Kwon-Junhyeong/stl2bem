@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-21
+
 ### Added
 
 - `solve_table(check_pressure=True)` and `--check_pressure` compare forward
