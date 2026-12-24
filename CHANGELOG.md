@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- `load_table` reads only the selected pressure blocks and preserves the
+  requested receiver order, including repeated channels.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added
