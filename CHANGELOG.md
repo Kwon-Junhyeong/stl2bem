@@ -8,6 +8,8 @@
   requested receiver order, including repeated channels.
 - `load_table` and `doa_error` reject bands that contain no frequencies.
   `doa_error` also checks that the frequency arrays have the same length.
+- `load_mic_positions` rejects malformed rows and non-finite coordinates.
+  For text files, the error identifies the row.
 
 ## 0.7.0 - 2026-12-21
 

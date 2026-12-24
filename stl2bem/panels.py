@@ -19,8 +19,9 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
                        shift: np.ndarray | None = None) -> np.ndarray:
     """Read microphone positions from a text or JSON file.
 
-    A csv or txt file has one ``x, y, z`` row per microphone; lines that start with ``#`` and a
-    header row are skipped. A json file holds ``[[x, y, z], ...]`` or
+    Text files contain one row per microphone. Separate coordinates with commas or whitespace.
+    Blank lines, comments starting with ``#`` and an initial ``x,y,z`` header are optional.
+    A JSON file holds ``[[x, y, z], ...]`` or
     ``{"mics": [[x, y, z], ...]}``.
 
     Parameters
@@ -37,6 +38,11 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
     -------
     positions : ndarray, shape (N, 3)
         Positions in the frame of the mesh [m].
+
+    Raises
+    ------
+    ValueError
+        If a microphone row does not contain three finite coordinates.
     """
     path = Path(path)
     if path.suffix.lower() == ".json":
@@ -44,21 +50,32 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
         pts = np.asarray(obj["mics"] if isinstance(obj, dict) else obj, dtype=np.float64)
     else:
         rows = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip().replace(",", " ")
+        header = True
+        for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+            line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            try:
-                vals = [float(x) for x in line.split()]
-            except ValueError:  # header row
+            fields = line.split(",") if "," in line else line.split()
+            if header and [v.strip().lower() for v in fields] == ["x", "y", "z"]:
+                header = False
                 continue
-            if len(vals) >= 3:
-                rows.append(vals[:3])
+            header = False
+            try:
+                x, y, z = map(float, fields)
+            except ValueError:
+                raise ValueError(f"{file_label(path)} line {number}: expected x, y, z") from None
+            if not np.isfinite([x, y, z]).all():
+                raise ValueError(f"{file_label(path)} line {number}: coordinates must be finite")
+            rows.append((x, y, z))
         pts = np.asarray(rows, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) == 0:
         raise ValueError(f"could not read microphone positions from {file_label(path)}")
     pts = pts * scale
-    return pts - shift if shift is not None else pts
+    if shift is not None:
+        pts = pts - shift
+    if not np.isfinite(pts).all():
+        raise ValueError(f"{file_label(path)}: microphone coordinates must be finite")
+    return pts
 
 
 def auto_panel_targets(mesh, n: int = 24) -> np.ndarray:
