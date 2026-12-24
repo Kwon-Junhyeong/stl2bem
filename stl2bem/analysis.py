@@ -50,6 +50,41 @@ class Table:
                      dict(self.attrs), None if self.sources is None else self.sources[d])
 
 
+def _slices(indices):
+    """Pair positive-stride HDF5 slices with consecutive output slices."""
+    steps = np.diff(indices)
+    if not len(steps) or (steps[0] > 0 and np.all(steps == steps[0])):
+        step = int(steps[0]) if len(steps) else 1
+        return [(slice(indices[0], indices[-1] + 1, step), slice(None))]
+    runs = []
+    start = 0
+    while start < len(indices):
+        stop = start + 1
+        step = max(1, steps[start]) if start < len(steps) else 1
+        while stop < len(indices) and steps[stop - 1] == step:
+            stop += 1
+        runs.append((slice(indices[start], indices[stop - 1] + 1, step), slice(start, stop)))
+        start = stop
+    return runs
+
+
+def _read_pressure(dataset, receivers, directions, frequencies):
+    """Read only the requested (receiver, direction, frequency) blocks."""
+    axes = receivers, directions, frequencies
+    shape = tuple(map(len, axes))
+    if not all(shape):
+        return np.empty(shape, dtype=dataset.dtype)
+    rows, cols, bands = map(_slices, axes)
+    if len(rows) == len(cols) == len(bands) == 1:
+        return dataset[rows[0][0], cols[0][0], bands[0][0]]
+    p = np.empty(shape, dtype=dataset.dtype)
+    for r, i in rows:
+        for d, j in cols:
+            for f, k in bands:
+                p[i, j, k] = dataset[r, d, f]
+    return p
+
+
 def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     """Read a response table written by `solve_table`.
 
@@ -58,7 +93,7 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     path : str or Path
         HDF5 file.
     receivers : array_like of int, optional
-        Indices of the receivers to read. Default: all.
+        Receiver indices in output order. Repeated indices repeat the channel. Default: all.
     elevations : float or array_like, optional
         Elevations [deg]. Only the directions of the nearest elevation rows of an azimuth by
         elevation grid are read. Default: all directions.
@@ -72,7 +107,7 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     Raises
     ------
     ValueError
-        If the selected frequencies include unfinished or unconverged results,
+        If the band is empty, the selected frequencies include unfinished or unconverged results,
         or the selected pressures contain non-finite values.
     """
     with h5py.File(path, "r") as f:
@@ -80,17 +115,25 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
         freqs = f["freqs"][:].astype(np.float64)
         pos = (f["positions"] if "positions" in f else f["centroids"])[:].astype(np.float64)
         attrs = {k: (v.decode() if isinstance(v, bytes) else v) for k, v in f.attrs.items()}
-        r_idx = np.arange(len(pos)) if receivers is None else np.asarray(receivers)
+        r_idx = np.arange(len(pos))
+        if receivers is not None:
+            index = np.atleast_1d(receivers)
+            if index.ndim != 1 or (index.size and index.dtype.kind not in "iub"):
+                raise ValueError("receivers must be a one-dimensional array of indices")
+            r_idx = r_idx[index] if index.size else r_idx[:0]
         if elevations is not None:
             el = np.degrees(np.arcsin(np.clip(doa[:, 2], -1, 1)))
             levels = np.unique(np.round(el, 6))
             d_idx = np.concatenate(
                 [np.nonzero(np.isclose(el, levels[np.argmin(np.abs(levels - e))]))[0]
                  for e in np.atleast_1d(elevations)])
+            d_idx.sort()
         else:
             d_idx = np.arange(len(doa))
         f_idx = (np.arange(len(freqs)) if band is None
                  else np.nonzero((freqs >= band[0]) & (freqs <= band[1]))[0])
+        if not f_idx.size:
+            raise ValueError("no frequencies in the selected band")
         if "solver_converged" in f:
             failed = ((f["solver_iterations"][:][f_idx] >= 0)
                       & (f["solver_converged"][:][f_idx] == 0))
@@ -112,11 +155,11 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
                 hz = freqs[f_idx[pending][0]]
                 raise ValueError(f"incomplete table at {hz:g} Hz. Resume the calculation "
                                  "or select a completed band.")
-        p = f["p"][np.sort(r_idx)][:, np.sort(d_idx)][:, :, np.sort(f_idx)]
+        p = _read_pressure(f["p"], r_idx, d_idx, f_idx)
         if not np.isfinite(p).all():
             raise ValueError("selected pressures contain non-finite values")
-        src = f["source_positions"][:][np.sort(d_idx)] if "source_positions" in f else None
-    return Table(p, doa[np.sort(d_idx)], freqs[np.sort(f_idx)], pos[np.sort(r_idx)], attrs, src)
+        src = f["source_positions"][:][d_idx] if "source_positions" in f else None
+    return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src)
 
 
 def free_field(t: Table, positions=None, doa=None, c: float = 343.0) -> Table:
@@ -143,7 +186,11 @@ def free_field(t: Table, positions=None, doa=None, c: float = 343.0) -> Table:
     if t.sources is not None and doa is None:
         s = t.sources
         r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
+        if (r == 0).any():
+            raise ValueError("point sources must not coincide with receivers")
         r0 = np.linalg.norm(s, axis=1)[None]
+        if (r0 == 0).any():
+            raise ValueError("a point source at the origin cannot be normalized")
         dr = ((pos * pos).sum(1)[:, None] - 2 * pos @ s.T) / (r + r0)
         p = (r0 / r)[:, :, None] * np.exp(-1j * dr[:, :, None] * k[None, None, :])
         return Table(p, t.doa.copy(), t.freqs.copy(), pos, {"mesh_type": "free_field"}, s.copy())
@@ -228,11 +275,19 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     result : dict
         ``"true"`` and ``"estimate"`` (unit vectors, shape (S, 3)), ``"angle"`` (great-circle
         error [deg], shape (S,)) and, with ``search="azimuth"``, ``"azimuth_error"`` [deg].
+
+    Raises
+    ------
+    ValueError
+        If the receiver counts or frequencies differ, or the band contains no samples.
     """
-    if truth.p.shape[0] != model.p.shape[0] or not np.allclose(truth.freqs, model.freqs):
+    if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
+            or not np.allclose(truth.freqs, model.freqs)):
         raise ValueError("truth and model need the same receivers and frequencies")
     f_sel = (np.ones(len(truth.freqs), bool) if band is None
              else (truth.freqs >= band[0]) & (truth.freqs <= band[1]))
+    if not f_sel.any():
+        raise ValueError("no frequencies in the selected band")
     S = model.p[:, :, f_sel]
     est_fn = {"srp-phat": _srp_phat, "music": _music}[method]
     src = np.arange(len(truth.doa)) if sources is None else np.asarray(sources)

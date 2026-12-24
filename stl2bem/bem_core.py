@@ -367,6 +367,27 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
             "columns": K, "krylov": krylov}
 
 
+def _source_positions(sources):
+    """Return point-source positions and unit directions, both of shape (S, 3)."""
+    sources = np.atleast_2d(np.asarray(sources, np.float64))
+    if sources.ndim != 2 or sources.shape[1] != 3 or not np.isfinite(sources).all():
+        raise ValueError("point sources must have three finite coordinates")
+    r0 = np.linalg.norm(sources, axis=1)
+    if (r0 <= 0).any():
+        raise ValueError("a point source at the origin cannot be normalized (move the origin "
+                         "or the source)")
+    return sources, sources / r0[:, None]
+
+
+def _check_source_distance(sources, positions):
+    """Reject singular receiver pressures without forming the full distance matrix."""
+    from scipy.spatial import cKDTree
+
+    distances, _ = cKDTree(positions).query(sources)
+    if (distances == 0).any():
+        raise ValueError("point sources must not coincide with receivers")
+
+
 def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
                      extra_metadata=None, freq_chunk=16, verbose=True, sources=None):
     """Write the table of the incident field alone, without the body.
@@ -397,9 +418,11 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
     None
     """
     panel_pos = np.asarray(panel_pos, dtype=np.float64)
+    if not np.isfinite(panel_pos).all():
+        raise ValueError("receiver coordinates must be finite")
     if sources is not None:
-        sources = np.atleast_2d(np.asarray(sources, np.float64))
-        doa_grid = sources / np.linalg.norm(sources, axis=1, keepdims=True)
+        sources, doa_grid = _source_positions(sources)
+        _check_source_distance(sources, panel_pos)
     doa_grid = np.asarray(doa_grid, np.float64)
     N, G, F = len(panel_pos), len(doa_grid), len(freqs)
     kk = 2.0 * np.pi * np.asarray(freqs, np.float64) / c
@@ -543,8 +566,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Attributes added to the file. Standard file labels omit directories.
         The attributes of the solver are not replaced.
     resume : bool
-        Continue the same problem, retrying unfinished and unconverged frequencies.
-        The iteration limit may be increased.
+        Retry unfinished frequencies, including those with unconverged or non-finite
+        pressures. Keep the same problem settings. The iteration limit may be increased.
     verbose : bool
         Print the setup and show the progress.
     sources : array_like, shape (S, 3), optional
@@ -608,8 +631,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     Raises
     ------
     ValueError
-        If the arguments are inconsistent, a point source lies inside the body or at the origin,
-        or `resume` is given a file of another problem.
+        If the inputs are inconsistent or the settings differ from the file to resume.
+        A point source cannot lie inside the body, at the origin or at a receiver.
+    FloatingPointError
+        If a direct solve produces a non-finite pressure.
 
     Notes
     -----
@@ -702,18 +727,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     xp = bk.xp
     rdt, cdt = (np.float32, np.complex64) if precision == "single" else (np.float64, np.complex128)
     if sources is not None:
-        sources = np.atleast_2d(np.asarray(sources, np.float64))
-        r0 = np.linalg.norm(sources, axis=1)
-        if (r0 <= 0).any():
-            raise ValueError("a point source at the origin cannot be normalized (move the origin "
-                             "or the source)")
+        sources, doa_grid = _source_positions(sources)
         from .chief import points_inside
         inside = points_inside(sources, np.asarray(verts, np.float64), np.asarray(tris),
                                use_gpu=bk.gpu)
         if inside.any():
             raise ValueError("point sources inside the body: indices "
                              f"{np.nonzero(inside)[0][:10].tolist()}")
-        doa_grid = sources / r0[:, None]
         incidence = "point"
     elif doa_grid is None:
         raise ValueError("give doa_grid (plane waves) or sources (point sources)")
@@ -723,6 +743,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     N, n_doa, n_freq = len(tris), len(doa_grid), len(freqs)
     if receivers is not None:
         positions = np.asarray(receivers, np.float64)
+        if not np.isfinite(positions).all():
+            raise ValueError("receiver coordinates must be finite")
         if receiver_elements is not None:
             mode = "surface"  # corrected representation, see the Notes of the docstring
             if isinstance(receiver_elements, tuple):
@@ -753,6 +775,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         positions = np.asarray(centroids, np.float64)[panel_indices]
         mode = "element"
     R = len(positions)
+    if incidence == "point":
+        _check_source_distance(sources, positions)
+        if rdt == np.float32:
+            _check_source_distance(sources, positions.astype(rdt))
     if adjoint == "auto":
         adjoint = R < n_doa and R * N * np.dtype(cdt).itemsize <= budget_mb * 2 ** 20
     elif not isinstance(adjoint, bool):
@@ -851,6 +877,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         return rows.astype(cdt, copy=False)
 
     buf = np.empty((R, n_doa), dtype=np.complex64)
+
+    def save_direct(index):
+        """Mark a frequency complete only after writing finite pressures."""
+        if not np.isfinite(buf).all():
+            raise FloatingPointError(f"non-finite pressure at {freqs[index]:g} Hz")
+        p_dset[:, :, index] = buf
+        f["freq_done"][index] = 1
+        f.flush()
 
     def receiver_rows(k, coefficient=None):
         """Rows t (R, N): the receiver values are c_inc * p_inc(receivers) + t @ solution."""
@@ -969,15 +1003,16 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     # problem
     import hashlib
     sha = hashlib.sha256()
-    arrays = [("verts", verts, np.float64), ("tris", tris, np.int64), ("centroids", centroids, rdt),
-              ("normals", normals, rdt), ("areas", areas, rdt), ("freqs", freqs, np.float64),
-              ("positions", positions, rdt)]
+    geom = rdt if mode == "element" else np.float64
+    arrays = [("verts", verts, np.float64), ("tris", tris, np.int64),
+              ("centroids", centroids, geom), ("normals", normals, geom), ("areas", areas, geom),
+              ("freqs", freqs, np.float64), ("positions", positions, geom)]
     arrays.append(("sources", sources, np.float64) if incidence == "point"
                   else ("doa_grid", doa_grid, rdt))
     if use_chief:
         arrays.append(("chief_points", chief_points, rdt))
     if mode == "surface":
-        arrays += [("receiver_index", r_idx, np.int64), ("receiver_weight", r_w, rdt)]
+        arrays += [("receiver_index", r_idx, np.int64), ("receiver_weight", r_w, np.float64)]
     if mode == "element":
         arrays.append(("panel_indices", panel_indices, np.int64))
     if impedance is not None:
@@ -1128,6 +1163,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 done[failed] = 0
                 f["freq_done"][:] = done
                 f.flush()
+        if fmode == "a":
+            for i in np.flatnonzero(done):
+                p_dset.read_direct(buf, source_sel=np.s_[:, :, i])
+                if not np.isfinite(buf).all():
+                    done[i] = 0
+                    f["freq_done"][i] = 0
+            f.flush()
         if verbose and done.sum():
             print(f"          resume: {int(done.sum())}/{n_freq} frequencies already done")
         it = enumerate(freqs)
@@ -1213,9 +1255,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 bk.free()
                 directions_from_rows(k, W, alpha)
                 del W
-                p_dset[:, :, i] = buf
-                f["freq_done"][i] = 1
-                f.flush()
+                save_direct(i)
                 bk.free()
                 continue
             # receiver rows of M: all at once if they fit the budget, else in chunks (field maps
@@ -1252,9 +1292,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                         del Mc
                 del sol
 
-            p_dset[:, :, i] = buf
-            f["freq_done"][i] = 1
-            f.flush()
+            save_direct(i)
             if use_chief:
                 del fac
             else:

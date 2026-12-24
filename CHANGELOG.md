@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-25
+
+### Fixed
+
+- `load_table` reads only the selected pressure blocks and preserves the
+  requested receiver order, including repeated channels.
+- `load_table` and `doa_error` reject bands that contain no frequencies.
+  `doa_error` also checks that the frequency arrays have the same length.
+- `load_mic_positions` rejects malformed rows and non-finite coordinates.
+  For text files, the error identifies the row.
+- `solve_table` and `write_free_field` reject non-finite coordinates.
+  Point sources cannot coincide with a receiver or the origin.
+- `solve_table` stops a direct solve if a pressure is NaN or infinite.
+  On resume, it recomputes frequencies with non-finite pressures.
+- `solve_table` checks receiver positions and surface weights at full precision
+  on resume. Single-precision surface and field tables from 0.7.0 remain
+  readable but cannot be resumed.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added
