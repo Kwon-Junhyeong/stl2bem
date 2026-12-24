@@ -6,6 +6,8 @@
 
 - `load_table` reads only the selected pressure blocks and preserves the
   requested receiver order, including repeated channels.
+- `load_table` and `doa_error` reject bands that contain no frequencies.
+  `doa_error` also checks that the frequency arrays have the same length.
 
 ## 0.7.0 - 2026-12-21
 

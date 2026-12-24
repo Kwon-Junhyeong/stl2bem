@@ -107,7 +107,7 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     Raises
     ------
     ValueError
-        If the selected frequencies include unfinished or unconverged results,
+        If the band is empty, the selected frequencies include unfinished or unconverged results,
         or the selected pressures contain non-finite values.
     """
     with h5py.File(path, "r") as f:
@@ -132,6 +132,8 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
             d_idx = np.arange(len(doa))
         f_idx = (np.arange(len(freqs)) if band is None
                  else np.nonzero((freqs >= band[0]) & (freqs <= band[1]))[0])
+        if not f_idx.size:
+            raise ValueError("no frequencies in the selected band")
         if "solver_converged" in f:
             failed = ((f["solver_iterations"][:][f_idx] >= 0)
                       & (f["solver_converged"][:][f_idx] == 0))
@@ -269,11 +271,19 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     result : dict
         ``"true"`` and ``"estimate"`` (unit vectors, shape (S, 3)), ``"angle"`` (great-circle
         error [deg], shape (S,)) and, with ``search="azimuth"``, ``"azimuth_error"`` [deg].
+
+    Raises
+    ------
+    ValueError
+        If the receiver counts or frequencies differ, or the band contains no samples.
     """
-    if truth.p.shape[0] != model.p.shape[0] or not np.allclose(truth.freqs, model.freqs):
+    if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
+            or not np.allclose(truth.freqs, model.freqs)):
         raise ValueError("truth and model need the same receivers and frequencies")
     f_sel = (np.ones(len(truth.freqs), bool) if band is None
              else (truth.freqs >= band[0]) & (truth.freqs <= band[1]))
+    if not f_sel.any():
+        raise ValueError("no frequencies in the selected band")
     S = model.p[:, :, f_sel]
     est_fn = {"srp-phat": _srp_phat, "music": _music}[method]
     src = np.arange(len(truth.doa)) if sources is None else np.asarray(sources)
