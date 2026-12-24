@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-25
+
 ### Fixed
 
 - `load_table` reads only the selected pressure blocks and preserves the
