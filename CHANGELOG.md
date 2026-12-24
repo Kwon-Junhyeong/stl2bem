@@ -10,6 +10,8 @@
   `doa_error` also checks that the frequency arrays have the same length.
 - `load_mic_positions` rejects malformed rows and non-finite coordinates.
   For text files, the error identifies the row.
+- `solve_table` and `write_free_field` reject non-finite coordinates.
+  Point sources cannot coincide with a receiver or the origin.
 
 ## 0.7.0 - 2026-12-21
 

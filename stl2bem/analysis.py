@@ -186,7 +186,11 @@ def free_field(t: Table, positions=None, doa=None, c: float = 343.0) -> Table:
     if t.sources is not None and doa is None:
         s = t.sources
         r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
+        if (r == 0).any():
+            raise ValueError("point sources must not coincide with receivers")
         r0 = np.linalg.norm(s, axis=1)[None]
+        if (r0 == 0).any():
+            raise ValueError("a point source at the origin cannot be normalized")
         dr = ((pos * pos).sum(1)[:, None] - 2 * pos @ s.T) / (r + r0)
         p = (r0 / r)[:, :, None] * np.exp(-1j * dr[:, :, None] * k[None, None, :])
         return Table(p, t.doa.copy(), t.freqs.copy(), pos, {"mesh_type": "free_field"}, s.copy())

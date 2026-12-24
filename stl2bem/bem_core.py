@@ -367,6 +367,27 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
             "columns": K, "krylov": krylov}
 
 
+def _source_positions(sources):
+    """Return point-source positions and unit directions, both of shape (S, 3)."""
+    sources = np.atleast_2d(np.asarray(sources, np.float64))
+    if sources.ndim != 2 or sources.shape[1] != 3 or not np.isfinite(sources).all():
+        raise ValueError("point sources must have three finite coordinates")
+    r0 = np.linalg.norm(sources, axis=1)
+    if (r0 <= 0).any():
+        raise ValueError("a point source at the origin cannot be normalized (move the origin "
+                         "or the source)")
+    return sources, sources / r0[:, None]
+
+
+def _check_source_distance(sources, positions):
+    """Reject singular receiver pressures without forming the full distance matrix."""
+    from scipy.spatial import cKDTree
+
+    distances, _ = cKDTree(positions).query(sources)
+    if (distances == 0).any():
+        raise ValueError("point sources must not coincide with receivers")
+
+
 def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
                      extra_metadata=None, freq_chunk=16, verbose=True, sources=None):
     """Write the table of the incident field alone, without the body.
@@ -397,9 +418,11 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
     None
     """
     panel_pos = np.asarray(panel_pos, dtype=np.float64)
+    if not np.isfinite(panel_pos).all():
+        raise ValueError("receiver coordinates must be finite")
     if sources is not None:
-        sources = np.atleast_2d(np.asarray(sources, np.float64))
-        doa_grid = sources / np.linalg.norm(sources, axis=1, keepdims=True)
+        sources, doa_grid = _source_positions(sources)
+        _check_source_distance(sources, panel_pos)
     doa_grid = np.asarray(doa_grid, np.float64)
     N, G, F = len(panel_pos), len(doa_grid), len(freqs)
     kk = 2.0 * np.pi * np.asarray(freqs, np.float64) / c
@@ -702,18 +725,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     xp = bk.xp
     rdt, cdt = (np.float32, np.complex64) if precision == "single" else (np.float64, np.complex128)
     if sources is not None:
-        sources = np.atleast_2d(np.asarray(sources, np.float64))
-        r0 = np.linalg.norm(sources, axis=1)
-        if (r0 <= 0).any():
-            raise ValueError("a point source at the origin cannot be normalized (move the origin "
-                             "or the source)")
+        sources, doa_grid = _source_positions(sources)
         from .chief import points_inside
         inside = points_inside(sources, np.asarray(verts, np.float64), np.asarray(tris),
                                use_gpu=bk.gpu)
         if inside.any():
             raise ValueError("point sources inside the body: indices "
                              f"{np.nonzero(inside)[0][:10].tolist()}")
-        doa_grid = sources / r0[:, None]
         incidence = "point"
     elif doa_grid is None:
         raise ValueError("give doa_grid (plane waves) or sources (point sources)")
@@ -723,6 +741,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     N, n_doa, n_freq = len(tris), len(doa_grid), len(freqs)
     if receivers is not None:
         positions = np.asarray(receivers, np.float64)
+        if not np.isfinite(positions).all():
+            raise ValueError("receiver coordinates must be finite")
         if receiver_elements is not None:
             mode = "surface"  # corrected representation, see the Notes of the docstring
             if isinstance(receiver_elements, tuple):
@@ -753,6 +773,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         positions = np.asarray(centroids, np.float64)[panel_indices]
         mode = "element"
     R = len(positions)
+    if incidence == "point":
+        _check_source_distance(sources, positions)
+        if rdt == np.float32:
+            _check_source_distance(sources, positions.astype(rdt))
     if adjoint == "auto":
         adjoint = R < n_doa and R * N * np.dtype(cdt).itemsize <= budget_mb * 2 ** 20
     elif not isinstance(adjoint, bool):
