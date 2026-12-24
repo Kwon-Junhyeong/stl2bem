@@ -17,6 +17,17 @@ The default installation runs on the CPU. Install only the extras you need.
 For other CUDA versions, install the matching CuPy package. Use `--backend cupy` to require the GPU
 or `--backend numpy` to select the CPU.
 
+## Microphone coordinates
+
+Use one row per microphone in the STL coordinate frame. A text file may start
+with `x,y,z`. Separate the three coordinates with commas or whitespace.
+Blank lines and lines starting with `#` are ignored. Row order sets channel order.
+
+By default, `--mics` uses the STL units. For coordinates in metres and a mesh in
+millimetres, pass `--mic_units m --units mm`. Check the saved `positions` in metres
+after surface projection. A unit mismatch can place several microphones at the
+same point.
+
 ## Pressure around the body
 
 Use `mesh` from the [Python example](../README.md#quick-start) to compute pressure on a slice
@@ -437,12 +448,19 @@ estimate and diagnostics with `freq_done = 0`. The command finishes the other
 frequencies and exits with an error before SOFA export. To retry, repeat the
 command with `--resume` and a higher `--maxiter`. In Python, pass `resume=True`
 and increase `maxiter`. Keep the tolerance and other problem settings unchanged.
-The solver skips completed frequencies and retries failed ones, including
-those marked complete in older files.
+On resume, the solver checks completed frequencies for non-finite pressures
+and recomputes any affected frequencies.
+
+For single-precision surface and field calculations, 0.7.0 recorded receiver
+positions at lower precision than the solver used. You can read completed
+tables. To restart an interrupted calculation, use a new file.
 
 `load_table` checks the requested frequencies for completion and convergence
 and the selected pressures for finite values. Use `load_table(path, band=(0, 1000))`
-to read just the first kilohertz if it is complete. SOFA export checks the full table.
+to read just the first kilohertz if it is complete. For example,
+`load_table(path, receivers=[2, 0], band=(500, 1000))` reads channels 2 and 0
+in that order, including both band limits. An empty frequency band raises
+`ValueError`. SOFA export checks the full table.
 
 When updating from 0.5.0, write to a new file to apply the [numerical corrections](../CHANGELOG.md)
 to every frequency. These affect the NumPy double-layer kernel at small distances
