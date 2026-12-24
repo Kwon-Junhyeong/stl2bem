@@ -458,8 +458,8 @@ mode: if CHIEF results look suspicious at some frequencies, solving with both fo
 
 * Element size ≤ λ/6 for every element, measured by its longest edge. The report prints the resulting frequency
   limit, the 95th percentile and how many elements are larger at the highest frequency: a mean edge below λ/6 can
-  hide a few large triangles, which CAD exports often have. The error of constant elements falls with the square of
-  the element size (examples/validation_sphere).
+  hide a few large triangles, which CAD exports often have. The [validation cases](validation.md) show nearly
+  second-order convergence on the sphere and order 1.3 on the box at ka = 2 under uniform refinement.
 * Use closed, consistently oriented surfaces. For [hollow bodies](usage.md#hollow-bodies),
   keep walls facing the exterior air, including those inside open cavities. To merge overlapping
   CAD parts, use [voxel union](usage.md#preparing-cad). Features near the grid spacing can disappear.

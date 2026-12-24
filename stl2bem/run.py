@@ -91,8 +91,8 @@ def build_parser():
     g.add_argument("--n_receivers", "--n_panels", dest="n_receivers", type=int, default=24,
                    help="receivers spread over the surface when --mics is not given")
     g.add_argument("--receivers", default="surface", choices=["surface", "field", "snap"],
-                   help="surface: on the closest surface point (second-order accurate); field: at "
-                        "the given points in the air; snap: value of the nearest element")
+                   help="surface: closest surface point, field: given points in the air, "
+                        "snap: value of the nearest element")
     g.add_argument("--max_receiver_dist", "--max_panel_dist", dest="max_receiver_dist", type=float,
                    default=0.05,
                    help="largest allowed distance between a given receiver and the surface [m]")
