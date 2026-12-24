@@ -14,6 +14,9 @@
   Point sources cannot coincide with a receiver or the origin.
 - `solve_table` stops a direct solve if a pressure is NaN or infinite.
   On resume, it recomputes frequencies with non-finite pressures.
+- `solve_table` checks receiver positions and surface weights at full precision
+  on resume. Single-precision surface and field tables from 0.7.0 remain
+  readable but cannot be resumed.
 
 ## 0.7.0 - 2026-12-21
 

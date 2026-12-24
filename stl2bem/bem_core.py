@@ -1003,15 +1003,16 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     # problem
     import hashlib
     sha = hashlib.sha256()
-    arrays = [("verts", verts, np.float64), ("tris", tris, np.int64), ("centroids", centroids, rdt),
-              ("normals", normals, rdt), ("areas", areas, rdt), ("freqs", freqs, np.float64),
-              ("positions", positions, rdt)]
+    geom = rdt if mode == "element" else np.float64
+    arrays = [("verts", verts, np.float64), ("tris", tris, np.int64),
+              ("centroids", centroids, geom), ("normals", normals, geom), ("areas", areas, geom),
+              ("freqs", freqs, np.float64), ("positions", positions, geom)]
     arrays.append(("sources", sources, np.float64) if incidence == "point"
                   else ("doa_grid", doa_grid, rdt))
     if use_chief:
         arrays.append(("chief_points", chief_points, rdt))
     if mode == "surface":
-        arrays += [("receiver_index", r_idx, np.int64), ("receiver_weight", r_w, rdt)]
+        arrays += [("receiver_index", r_idx, np.int64), ("receiver_weight", r_w, np.float64)]
     if mode == "element":
         arrays.append(("panel_indices", panel_indices, np.int64))
     if impedance is not None:
