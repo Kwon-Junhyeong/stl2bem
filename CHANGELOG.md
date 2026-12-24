@@ -12,6 +12,8 @@
   For text files, the error identifies the row.
 - `solve_table` and `write_free_field` reject non-finite coordinates.
   Point sources cannot coincide with a receiver or the origin.
+- `solve_table` stops a direct solve if a pressure is NaN or infinite.
+  On resume, it recomputes frequencies with non-finite pressures.
 
 ## 0.7.0 - 2026-12-21
 

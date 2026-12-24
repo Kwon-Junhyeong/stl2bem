@@ -566,8 +566,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Attributes added to the file. Standard file labels omit directories.
         The attributes of the solver are not replaced.
     resume : bool
-        Continue the same problem, retrying unfinished and unconverged frequencies.
-        The iteration limit may be increased.
+        Retry unfinished frequencies, including those with unconverged or non-finite
+        pressures. Keep the same problem settings. The iteration limit may be increased.
     verbose : bool
         Print the setup and show the progress.
     sources : array_like, shape (S, 3), optional
@@ -631,8 +631,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     Raises
     ------
     ValueError
-        If the arguments are inconsistent, a point source lies inside the body or at the origin,
-        or `resume` is given a file of another problem.
+        If the inputs are inconsistent or the settings differ from the file to resume.
+        A point source cannot lie inside the body, at the origin or at a receiver.
+    FloatingPointError
+        If a direct solve produces a non-finite pressure.
 
     Notes
     -----
@@ -875,6 +877,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         return rows.astype(cdt, copy=False)
 
     buf = np.empty((R, n_doa), dtype=np.complex64)
+
+    def save_direct(index):
+        """Mark a frequency complete only after writing finite pressures."""
+        if not np.isfinite(buf).all():
+            raise FloatingPointError(f"non-finite pressure at {freqs[index]:g} Hz")
+        p_dset[:, :, index] = buf
+        f["freq_done"][index] = 1
+        f.flush()
 
     def receiver_rows(k, coefficient=None):
         """Rows t (R, N): the receiver values are c_inc * p_inc(receivers) + t @ solution."""
@@ -1152,6 +1162,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 done[failed] = 0
                 f["freq_done"][:] = done
                 f.flush()
+        if fmode == "a":
+            for i in np.flatnonzero(done):
+                p_dset.read_direct(buf, source_sel=np.s_[:, :, i])
+                if not np.isfinite(buf).all():
+                    done[i] = 0
+                    f["freq_done"][i] = 0
+            f.flush()
         if verbose and done.sum():
             print(f"          resume: {int(done.sum())}/{n_freq} frequencies already done")
         it = enumerate(freqs)
@@ -1237,9 +1254,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 bk.free()
                 directions_from_rows(k, W, alpha)
                 del W
-                p_dset[:, :, i] = buf
-                f["freq_done"][i] = 1
-                f.flush()
+                save_direct(i)
                 bk.free()
                 continue
             # receiver rows of M: all at once if they fit the budget, else in chunks (field maps
@@ -1276,9 +1291,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                         del Mc
                 del sol
 
-            p_dset[:, :, i] = buf
-            f["freq_done"][i] = 1
-            f.flush()
+            save_direct(i)
             if use_chief:
                 del fac
             else:
