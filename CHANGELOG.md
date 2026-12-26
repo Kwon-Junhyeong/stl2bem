@@ -31,11 +31,17 @@
   `stl2bem-prep --target_edge` saves the surface as STL.
 - `receiver_projections` reports the nearest surface position and distance for each
   microphone and flags ties between distinct positions.
+- `stl2bem inspect` lists saved frequencies and microphone responses.
+  Use `--csv` or `write_csv` to export them.
+- `inspect --spectrum` and `Table.azimuth_rms` give the RMS pressure over azimuth
+  at each frequency for a selected elevation.
 - `--precision mixed` refines rigid adjoint solves with single precision LU factors
   or GPU QR factors when CHIEF equations are active. `inspect --progress` reports
   the method at each frequency and any double precision retries.
 - `--chief_band` reduces the weight of interior equations at low frequencies
   on closed rigid meshes. Use `chief_band=True` in Python.
+- For rigid bodies without CHIEF points, the solver and `inspect` flag sweeps
+  that reach the lower bound for the first interior resonance.
 - `--time_limit` pauses a sweep between frequencies. `--resume` reuses completed results.
   `inspect --progress` reports the status and duration of each frequency, including failed solves.
   For paused direct solves, `inspect` estimates the remaining time from consistent timings.
