@@ -11,6 +11,7 @@
 - `Table.interpolate_frequencies` estimates complex pressures using cubic splines
   or a rational fit with a shared denominator.
 - `Table.suggest_frequency_checks` selects frequencies for additional solves.
+- `doa_error` reports signed elevation errors and the range of errors for tied directions.
 - GMRES supports single precision products with double precision residual checks
   for rigid bodies (`--solver iterative --precision mixed`).
 - STL errors identify the input triangles at a defective edge or surface intersection.
@@ -43,6 +44,8 @@
 
 - Iterative solve times in `estimate_cost` and `--dry_run` account for GPU
   precision, quadrature and the residual check in each GMRES cycle.
+- `doa_error` reuses steering phases across source directions in SRP-PHAT.
+  Invalid methods, search modes and noninteger source indices raise `ValueError`.
 - `--n_el 1` and `spherical_doa_grid(n_el=1)` select the horizontal plane.
   Use `--elevations -90` for the previous direction.
 - `mesh_from_arrays` orients closed components separately. Pressures can change
@@ -62,6 +65,8 @@
   `--receivers field` requires microphone coordinates outside the body.
 - `solve_table` and `write_free_field` reject negative or non-finite frequencies
   and store frequencies and microphone coordinates in double precision.
+- `load_table` and `doa_error` include band endpoints at the precision of the
+  stored frequencies. `doa_error` rejects a flat direction score.
 - `solve_table` rejects field receivers and point sources on the mesh or inside sealed cavities.
 - `estimate_cost` accounts for the GMRES basis and its conjugate during the restart cycle.
 - `double_layer_apply` handles empty products and avoids overflow near quadrature nodes.

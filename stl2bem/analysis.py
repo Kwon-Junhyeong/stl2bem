@@ -886,46 +886,139 @@ def azimuth_ring(n: int = 360, elevation_deg: float = 0.0) -> np.ndarray:
 
 
 def _srp_phat(X, S):
-    """SRP-PHAT map (G,) of one source X (R, F) for the steering vectors S (R, G, F).
+    """SRP-PHAT scores for observations (R, F) or (R, B, F) and steering vectors (R, G, F).
 
-    The PHAT-weighted cross-spectra are projected on the steering phases and summed over the
-    microphone pairs and the frequency bins (DiBiase 2000).
+    Sum phase correlations over microphone pairs and frequencies (DiBiase 2000).
+    Return one score per steering direction, shape (G,) or (B, G).
     """
     R = X.shape[0]
-    out = np.zeros(S.shape[1])
+    out = np.zeros((*X.shape[1:-1], S.shape[1]))
     for i in range(R):
         for j in range(i + 1, R):
             g = X[i] * np.conj(X[j])
             g = g / (np.abs(g) + 1e-30)
             s = S[i] * np.conj(S[j])
             s = s / (np.abs(s) + 1e-30)
-            out += np.real(np.conj(s) @ g)
+            out += (np.conj(s) @ g.T).real.T
     return out
 
 
-def _music(X, S, n_src: int = 1):
+def _music(X, S):
     """MUSIC map (G,) of one source X (R, F) for the steering vectors S (R, G, F).
 
-    Narrowband MUSIC is applied in every bin to the rank-one covariance of X, and the normalized
-    pseudo-spectra are summed over the bins.
+    For one source the noise projector is I - x x^H, with x the normalized observation.
+    Sum the normalized pseudo-spectra over nonzero frequency bins.
     """
-    R, F = X.shape
     out = np.zeros(S.shape[1])
-    for fi in range(F):
-        x = X[:, fi:fi + 1]
-        C = x @ x.conj().T + 1e-9 * np.real(np.vdot(x, x)) * np.eye(R)
-        w, V = np.linalg.eigh(C)
-        En = V[:, : R - n_src]
-        a = S[:, :, fi]
-        a = a / (np.linalg.norm(a, axis=0, keepdims=True) + 1e-30)
-        ps = 1.0 / (np.sum(np.abs(En.conj().T @ a) ** 2, axis=0) + 1e-12)
+    for fi in range(X.shape[1]):
+        x = X[:, fi:fi + 1].astype(np.complex128, copy=False)
+        norm = np.linalg.norm(x)
+        if norm == 0:
+            continue
+        x = x / norm
+        a = S[:, :, fi].astype(np.complex128, copy=False)
+        norms = np.linalg.norm(a, axis=0)
+        if not norms.any():
+            continue
+        a = a / np.where(norms == 0, 1., norms)
+        noise = a - x * (x.conj().T @ a)
+        ps = 1.0 / (np.sum(np.abs(noise) ** 2, axis=0) + 1e-12)
+        ps[norms == 0] = 0.
         out += ps / ps.max()
     return out
 
 
+_SRP_BLOCK_BYTES = 16 * 1024**2
+
+
+def _phase_pairs(p):
+    """Normalized cross-spectra (directions, 2 * microphone pairs * frequencies)."""
+    r, d, f = p.shape
+    pairs = np.empty((d, r * (r - 1) // 2, f, 2), np.float64)
+    k = 0
+    for i in range(r):
+        for j in range(i + 1, r):
+            cross = p[i] * np.conj(p[j])
+            cross = cross / (np.abs(cross) + 1e-30)
+            pairs[:, k, :, 0] = cross.real
+            pairs[:, k, :, 1] = cross.imag
+            k += 1
+    return pairs.reshape(d, -1)
+
+
+def _direction_scores(p, sources, band, steering, method):
+    """Yield the source index and one score per steering direction."""
+    if method == "music":
+        for i in sources:
+            yield i, _music(p[:, i, band], steering)
+        return
+    r, g, f = steering.shape
+    # The last row held by the caller can keep the previous score matrix alive.
+    scratch = 16 * (2 * r + 4) * f + 64
+    column_bytes = 64 * f + 16
+    columns = min(g, max(1, _SRP_BLOCK_BYTES // (2 * column_bytes)))
+    available = _SRP_BLOCK_BYTES - column_bytes * columns
+    step = max(1, available // (16 * g + 24 * columns + scratch))
+    bins = np.flatnonzero(band)
+    obs = np.result_type(p.real.dtype, np.float32)
+    model = np.result_type(steering.real.dtype, np.float32)
+    pair_eps = max(np.finfo(obs).eps, np.finfo(model).eps)
+    dot_eps = np.finfo(np.result_type(obs, model)).eps
+    # Each normalized cross-spectrum has unit magnitude at most.
+    scale = r * (r - 1) // 2 * f
+    tolerance = 8 * (pair_eps + f * dot_eps) * scale
+    pairs = None
+    width = 2 * scale
+    # The real dot product sums the real parts of all complex pair correlations.
+    per_source = 8 * (width + 2 * g) + scratch
+    batch = (_SRP_BLOCK_BYTES - (column_bytes + 8 * width) * g) // per_source
+    if (min(len(sources), batch) >= 64 and g > 1 and r > 1
+            and max(obs.itemsize, model.itemsize) <= 8):
+        step = batch
+        pairs = _phase_pairs(steering)
+        tolerance += (2e-12 + 8 * width * np.finfo(np.float64).eps) * scale
+    for start in range(0, len(sources), step):
+        block = sources[start:start + step]
+        if len(block) == 1:
+            i = block[0]
+            yield i, _srp_phat(p[:, i, band], steering)
+            continue
+        x = p[:, block[:, None], bins]
+        if pairs is not None:
+            scores = _phase_pairs(x) @ pairs.T
+        elif columns == g:
+            scores = _srp_phat(x, steering)
+        else:
+            scores = np.empty((len(block), g))
+            for j in range(0, g, columns):
+                sel = slice(j, j + columns)
+                scores[:, sel] = _srp_phat(x, steering[:, sel])
+        for i, row in zip(block, scores):
+            if g > 1:
+                second, first = np.partition(row, -2)[-2:]
+                # A matrix product can round differently from a single dot product.
+                if first - second <= tolerance:
+                    row = _srp_phat(p[:, i, band], steering)
+            yield i, row
+
+
 def angle_between(u, v) -> np.ndarray:
-    """Angle between unit vectors along the last axis, in degrees."""
-    return np.degrees(np.arccos(np.clip(np.sum(u * v, -1), -1, 1)))
+    """Angle between direction vectors along the last axis, in degrees."""
+    def unit(a):
+        a = np.asarray(a, dtype=np.float64)
+        norm = np.linalg.norm(a, axis=-1, keepdims=True)
+        if (norm == 0).any() or not np.isfinite(norm).all():
+            raise ValueError("direction vectors must be finite and nonzero")
+        return a / norm
+
+    a, b = unit(u), unit(v)
+    return np.degrees(2 * np.arctan2(np.linalg.norm(a - b, axis=-1),
+                                    np.linalg.norm(a + b, axis=-1)))
+
+
+def _elevation_degrees(directions):
+    x, y, z = np.asarray(directions, dtype=np.float64).T
+    return np.degrees(np.arctan2(z, np.hypot(x, y)))
 
 
 def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
@@ -945,36 +1038,72 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         Estimator.
     search : {"azimuth", "full"}
         ``"azimuth"`` adds the signed azimuth error, for planar arrays and sources near the
-        horizon. ``"full"`` reports the great-circle angle only.
+        horizon. Both settings report great-circle and elevation errors.
     sources : array_like of int, optional
-        Indices of the directions of `truth` to test. Default: all.
+        Indices of the directions of `truth` to test, in output order.
+        Each source is compared with all directions in `model`. Default: all sources.
 
     Returns
     -------
     result : dict
         ``"true"`` and ``"estimate"`` (unit vectors, shape (S, 3)), ``"angle"`` (great-circle
         error [deg], shape (S,)) and, with ``search="azimuth"``, ``"azimuth_error"`` [deg].
+        ``"elevation_error"`` is the estimated elevation minus the true elevation [deg].
+        ``"ambiguous"`` marks sources with distinct directions tied for the highest score.
+        ``"angle_bounds"`` gives the minimum and maximum great-circle errors [deg] among
+        the tied directions, shape (S, 2). ``"elevation_bounds"`` gives the corresponding
+        range of signed elevation errors. The estimate uses the first maximum.
 
     Raises
     ------
     ValueError
-        If the receiver counts or frequencies differ, or the band contains no samples.
+        If receiver counts or frequencies differ, the band is empty, the method,
+        search or source selection is invalid, or scores are constant or non-finite.
     """
     if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
             or not np.allclose(truth.freqs, model.freqs)):
         raise ValueError("truth and model need the same receivers and frequencies")
-    f_sel = (np.ones(len(truth.freqs), bool) if band is None
-             else (truth.freqs >= band[0]) & (truth.freqs <= band[1]))
+    f_sel = _band_mask(truth.freqs, band)
     if not f_sel.any():
         raise ValueError("no frequencies in the selected band")
-    S = model.p[:, :, f_sel]
-    est_fn = {"srp-phat": _srp_phat, "music": _music}[method]
+    if method not in ("srp-phat", "music"):
+        raise ValueError("method must be 'srp-phat' or 'music'")
+    if search not in ("azimuth", "full"):
+        raise ValueError("search must be 'azimuth' or 'full'")
     src = np.arange(len(truth.doa)) if sources is None else np.asarray(sources)
+    if src.ndim != 1 or (src.size and src.dtype.kind not in "iu"):
+        raise ValueError("sources must be a one-dimensional array of integer indices")
+    if not src.size:
+        src = src.astype(np.intp)
+    S = model.p[:, :, f_sel]
     est = np.empty((len(src), 3))
-    for n, s in enumerate(src):
-        est[n] = model.doa[int(np.argmax(est_fn(truth.p[:, s, f_sel], S)))]
+    bounds = np.empty((len(src), 2))
+    elevation_bounds = np.empty_like(bounds)
     true = truth.doa[src]
-    out = {"true": true, "estimate": est, "angle": angle_between(true, est)}
+    elevation = _elevation_degrees(true)
+    ambiguous = np.zeros(len(src), dtype=bool)
+    for n, (s, scores) in enumerate(_direction_scores(truth.p, src, f_sel, S, method)):
+        if (not np.isfinite(scores).all() or not scores.any()
+                or (scores.size > 1 and np.allclose(scores, scores[0], rtol=1e-12, atol=1e-14))):
+            raise ValueError(f"no direction can be resolved for source {s} in the selected band")
+        best = int(np.argmax(scores))
+        est[n] = model.doa[best]
+        tied = np.flatnonzero(scores[best] - scores <= 1e-14 + 1e-12 * abs(scores[best]))
+        if tied.size > 1:
+            candidates = model.doa[tied]
+            if np.any(angle_between(est[n], candidates) > 1e-9):
+                ambiguous[n] = True
+                errors = angle_between(truth.doa[s], candidates)
+                bounds[n] = errors.min(), errors.max()
+                dz = _elevation_degrees(candidates) - elevation[n]
+                elevation_bounds[n] = dz.min(), dz.max()
+    elevation_error = _elevation_degrees(est) - elevation
+    elevation_bounds[~ambiguous] = elevation_error[~ambiguous, None]
+    angle = angle_between(true, est)
+    bounds[~ambiguous] = angle[~ambiguous, None]
+    out = {"true": true, "estimate": est, "angle": angle, "ambiguous": ambiguous,
+           "angle_bounds": bounds, "elevation_error": elevation_error,
+           "elevation_bounds": elevation_bounds}
     if search == "azimuth":
         az_t = np.degrees(np.arctan2(true[:, 1], true[:, 0]))
         az_e = np.degrees(np.arctan2(est[:, 1], est[:, 0]))
@@ -986,5 +1115,9 @@ def summarize(err: dict, key: str = None) -> str:
     """Summarize absolute and signed angular errors in degrees."""
     e = err[key or ("azimuth_error" if "azimuth_error" in err else "angle")]
     a = np.abs(e)
-    return (f"mean |err| {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, "
-            f"max {a.max():.2f}, mean signed {e.mean():+.2f}")
+    summary = (f"mean |err| {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, "
+               f"max {a.max():.2f}, mean signed {e.mean():+.2f}")
+    count = np.count_nonzero(err.get("ambiguous", False))
+    if count:
+        summary += f", {count} of {len(a)} with tied directions"
+    return summary
