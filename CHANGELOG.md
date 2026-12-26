@@ -7,9 +7,17 @@
 - `--save_adjoint` stores receiver rows for new plane-wave directions with
   `stl2bem evaluate` or `evaluate_directions`. Both can evaluate saved rows in
   double precision without another solve.
+- `Table.interpolate_directions` interpolates pressures in azimuth and elevation.
+- `Table.interpolate_frequencies` estimates complex pressures using cubic splines
+  or a rational fit with a shared denominator.
+- `Table.suggest_frequency_checks` selects frequencies for additional solves.
 - GMRES supports single precision products with double precision residual checks
   for rigid bodies (`--solver iterative --precision mixed`).
 - STL errors identify the input triangles at a defective edge or surface intersection.
+- `Table.impulse_response` returns the time axis and real impulse responses
+  for a uniformly spaced frequency grid starting at 0 Hz.
+- `Table.interpolate_azimuths` estimates complex pressures between equally spaced
+  directions at one elevation and source distance.
 - `--max_frequencies` limits new solves in a sweep. Continue from the saved
   table with `--resume`.
 - `--integration near` corrects the leading dynamic term of the double layer
@@ -43,6 +51,7 @@
   On thin walls, this can change the point count and the microphone responses near resonance.
 - Surface pressures can change when a microphone lies at or near a quadrature
   node. Start a new file for surface calculations. Completed tables remain readable.
+- `free_field` retains the phase origin and uses the table's sound speed unless you specify `c`.
 
 ### Fixed
 
