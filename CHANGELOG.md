@@ -5,6 +5,9 @@
 ### Added
 
 - STL errors identify the input triangles at a defective edge or surface intersection.
+- `stl2bem-prep --solid` merges closed STL parts by testing voxel centres.
+  For a single shell, it checks for splits and changes in the number of through holes.
+- `stl2bem-prep --air_path` checks that a straight line through a passage stays in air.
 - `mesh_from_step` and `--step` mesh a solid or separate bodies in one STEP file.
   `--min_circle_segments` sets a lower bound on the number of segments per circular edge.
   `stl2bem-prep --target_edge` saves the surface as STL.

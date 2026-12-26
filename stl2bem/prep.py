@@ -1,15 +1,17 @@
-"""Refine a closed triangle mesh or merge STL parts on a voxel grid."""
+"""Mesh STEP solids, refine a closed STL surface or merge STL parts on a voxel grid."""
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 import numpy as np
 from scipy import ndimage
 
+from ._inputs import TriangleLimitError
 from ._metadata import file_error, file_label
 from .panels import closest_points_on_triangles, solid_angle
-from .stl_io import (_edge_report, _weld, build_mesh, mesh_from_arrays, read_stl, resolve_scale,
-                     write_stl)
+from .stl_io import (_edge_hits_face, _edge_report, _weld, build_mesh, mesh_from_arrays,
+                     read_stl, resolve_scale, write_stl)
 
 
 def _normal_hits(mesh, triangles, i, j, reach, tol):
@@ -261,7 +263,7 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
     if parents is None:
         parents = np.arange(len(faces))
     if max_triangles is not None and len(faces) > max_triangles:
-        raise ValueError("input exceeds max_triangles")
+        raise TriangleLimitError("input exceeds max_triangles")
 
     while True:
         pairs = faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
@@ -287,7 +289,7 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
                 break
             marked[longest[need]] = True
         if max_triangles is not None and len(faces) + 2 * marked.sum() > max_triangles:
-            raise ValueError("refinement would exceed max_triangles")
+            raise TriangleLimitError("refinement would exceed max_triangles")
         if np.any(marked & ((mid == a).all(1) | (mid == b).all(1))):
             raise ValueError("requested edge length is below coordinate precision")
         nodes = np.full(len(edges), -1, dtype=np.intp)
@@ -393,9 +395,125 @@ def _air_clearance(triangles, points, pitch=None, *, shells=None):
     return distances
 
 
+def _check_air_paths(triangles, paths, pitch=None, *, shells=None):
+    """Require each segment (P, 2, 3) to lie entirely in exterior air."""
+    paths = np.asarray(paths, np.float64)
+    if (paths.ndim != 3 or paths.shape[1:] != (2, 3) or not len(paths)
+            or not np.isfinite(paths).all()):
+        raise ValueError("air_paths must contain pairs of finite (x, y, z) coordinates")
+    tol = 1e-7 * pitch if pitch is not None else 64 * np.finfo(float).eps * np.abs(triangles).max()
+    low, high = triangles.min(1), triangles.max(1)
+    for i, path in enumerate(paths, 1):
+        if np.array_equal(path[0], path[1]):
+            raise ValueError(f"air path {i} needs two distinct endpoints")
+        near = ((low <= path.max(0) + tol) & (high >= path.min(0) - tol)).all(1)
+        candidates = np.flatnonzero(near)
+        for j in range(0, len(candidates), 4096):
+            faces = triangles[candidates[j:j + 4096]]
+            if _edge_hits_face(np.broadcast_to(path, (len(faces), 2, 3)), faces, tol):
+                raise ValueError(f"air path {i} touches or crosses the prepared surface")
+        # With no crossing, one endpoint determines which side contains the whole path.
+        try:
+            _air_clearance(triangles, path[:1], pitch, shells=shells)
+        except ValueError as exc:
+            raise ValueError(f"air path {i} is not in exterior air") from exc
+    return len(paths)
+
+
+def _scan_lines(start, stop):
+    """Indices and integer coordinates in each half-open interval [start, stop)."""
+    first = np.ceil(start).astype(np.intp)
+    count = np.ceil(stop).astype(np.intp) - first
+    row = np.repeat(np.arange(len(first)), count)
+    offset = first + count - np.cumsum(count)
+    return row, np.arange(len(row)) + offset[row]
+
+
+def _solid_cells(part, origin, pitch, shape, number):
+    """Intersect each vertical grid line with one closed triangle surface."""
+    vertices, faces = np.unique(part.reshape(-1, 3), axis=0, return_inverse=True)
+    faces = faces.reshape(-1, 3)
+    if _handles(vertices, faces) is None:
+        raise ValueError(f"part {number} must be one closed, consistently wound shell")
+    try:
+        mesh = mesh_from_arrays(vertices, faces, exterior_only=True)
+    except ValueError as exc:
+        raise ValueError(f"part {number}: {exc}") from exc
+    if mesh.info["n_degenerate_removed"]:
+        raise ValueError(f"part {number} contains degenerate triangles")
+    points = (vertices - origin) / pitch
+    order = np.argsort(points[faces, 1], axis=1)
+    a, b, c = points[np.take_along_axis(faces, order, axis=1)].transpose(1, 0, 2)
+
+    # A shared edge has the same interpolation direction in both triangles.
+    i, y = _scan_lines(a[:, 1], c[:, 1])
+    lower = y < b[i, 1]
+    p = np.where(lower[:, None], a[i], b[i])
+    q = np.where(lower[:, None], b[i], c[i])
+    left = a[i] + (c[i] - a[i]) * ((y - a[i, 1]) / (c[i, 1] - a[i, 1]))[:, None]
+    right = p + (q - p) * ((y - p[:, 1]) / (q[:, 1] - p[:, 1]))[:, None]
+    swap = left[:, 0] > right[:, 0]
+    left[swap], right[swap] = right[swap], left[swap]
+    j, x = _scan_lines(left[:, 0], right[:, 0])
+    u = (x - left[j, 0]) / (right[j, 0] - left[j, 0])
+    z = left[j, 2] + u * (right[j, 2] - left[j, 2])
+
+    # Each crossing toggles the interior state starting at the next cell centre.
+    cells = np.zeros(shape, np.uint8)
+    np.bitwise_xor.at(cells, (x, y[j], np.ceil(z).astype(np.intp)), 1)
+    np.bitwise_xor.accumulate(cells, axis=2, out=cells)
+    if cells[:, :, -1].any():
+        raise ValueError(f"unpaired surface crossings in part {number}")
+    if not cells.any():
+        raise ValueError(f"no voxel centres inside part {number}. Try a finer pitch.")
+    return cells.view(bool)
+
+
+def _solid_grid(parts, tris, pitch, align_z, extra_points):
+    """Centre the grid on the bounding box and merge parts by their interiors."""
+    points = tris.reshape(-1, 3)
+    if extra_points is not None:
+        points = np.concatenate([points, extra_points])
+    low, high = points.min(0), points.max(0)
+    size = np.maximum(1, np.floor((high - low) / pitch + .5).astype(np.intp))
+    # Two empty cells on each side leave room to align a horizontal face.
+    shape = size + 4
+    origin = low + ((high - low) - (shape - 1) * pitch) / 2
+    if align_z is not None:
+        offset = np.floor((align_z - origin[2]) / pitch) + .5
+        origin[2] = align_z - offset * pitch
+    cells = np.zeros(shape, bool)
+    for i, part in enumerate(parts, 1):
+        cells |= _solid_cells(part, origin, pitch, shape, i)
+    if extra_points is not None:
+        index = np.floor((extra_points - origin) / pitch + .5).astype(np.intp)
+        cells[tuple(index.T)] = True
+    return cells, origin
+
+
+def _signed_volume(triangles):
+    """Signed volume of a closed surface in the cube of the input unit."""
+    a, b, c = (triangles - triangles[0, 0]).transpose(1, 0, 2)
+    return float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6)
+
+
+def _voxel_surface(occ, origin, pitch):
+    """Extract the interface halfway between occupied and empty cell centres."""
+    from skimage.measure import marching_cubes
+
+    verts, faces, _, _ = marching_cubes(np.pad(occ, 1).astype(np.float32), level=0.5,
+                                        spacing=(pitch, pitch, pitch))
+    verts = verts - pitch + origin
+    volume = _signed_volume(verts[faces])
+    if volume < 0:
+        faces = faces[:, ::-1]
+    return verts, faces.astype(np.int64), float(abs(volume))
+
+
 def voxel_union(parts: list[np.ndarray], pitch: float, extra_points: np.ndarray | None = None,
-                align_z: float | None = None, keep_largest: bool = True, *, air_points=None):
-    """Closed surface that encloses the union of the parts.
+                align_z: float | None = None, keep_largest: bool = True, *, air_points=None,
+                solid: bool = False, air_paths=None):
+    """Approximate the outer surface of the merged parts on a voxel grid.
 
     Parameters
     ----------
@@ -406,13 +524,20 @@ def voxel_union(parts: list[np.ndarray], pitch: float, extra_points: np.ndarray 
     extra_points : ndarray, shape (P, 3), optional
         Further solid points, for example a slab that replaces a detailed part.
     align_z : float, optional
-        Height at which a voxel boundary is placed, so that a flat face there stays at
-        ``z = align_z``.
+        Height of a horizontal voxel boundary, in the units of the parts.
     keep_largest : bool
         Keep only the largest connected body.
     air_points : array_like, shape (P, 3), optional
         Points that must remain in the air, in the frame and units of the input.
         A point on or inside the output surface raises ValueError.
+    solid : bool
+        Fill cells whose centres lie inside any part. Each part must be one closed,
+        consistently wound shell. For a single part without extra points, reject splits,
+        changes in the through-hole count and sampled losses of air space.
+        By default, sample the surfaces and fill enclosed cells.
+    air_paths : array_like, shape (P, 2, 3), optional
+        Pairs of endpoints in input coordinates. Each straight segment must stay in
+        exterior air. Contact with the output surface raises ValueError.
 
     Returns
     -------
@@ -422,11 +547,10 @@ def voxel_union(parts: list[np.ndarray], pitch: float, extra_points: np.ndarray 
         Vertex indices of the triangles, wound outward.
     info : dict
         Pitch, number of input triangles, of connected bodies and of output triangles, share of
-        the largest body, volume and clearances at the requested air points. For a single
-        closed shell, also the change in handle count and sampled losses of air space.
+        the largest body, volume, air point clearances and number of clear paths. For a single
+        closed shell, also the input volume, change in handle count and sampled losses of
+        air space. Volumes use the cube of the input length unit.
     """
-    from skimage.measure import marching_cubes
-
     h = float(pitch)
     if not np.isfinite(h) or h <= 0:
         raise ValueError("pitch must be positive and finite")
@@ -435,50 +559,73 @@ def voxel_union(parts: list[np.ndarray], pitch: float, extra_points: np.ndarray 
         if (air_points.ndim != 2 or air_points.shape[1] != 3 or not len(air_points)
                 or not np.isfinite(air_points).all()):
             raise ValueError("air_points must contain finite (x, y, z) coordinates")
-    tris = np.concatenate([np.asarray(p, np.float64) for p in parts])
+    if align_z is not None and not np.isfinite(align_z):
+        raise ValueError("align_z must be finite")
+    parts = [np.asarray(p, np.float64) for p in parts]
+    if not parts or any(p.ndim != 3 or p.shape[1:] != (3, 3) or not len(p)
+                        or not np.isfinite(p).all() for p in parts):
+        raise ValueError("provide finite triangles for every part")
+    if extra_points is not None:
+        extra_points = np.asarray(extra_points, np.float64)
+        if (extra_points.ndim != 2 or extra_points.shape[1] != 3
+                or not np.isfinite(extra_points).all()):
+            raise ValueError("extra_points must contain finite (x, y, z) coordinates")
+    tris = np.concatenate(parts)
     handles = None
     if len(parts) == 1 and extra_points is None:
         extent = np.ptp(tris.reshape(-1, 3), axis=0)
         tol = 1e-7 * np.linalg.norm(extent)
-        if tol > 0:
+        if solid:
+            v, f = np.unique(tris.reshape(-1, 3), axis=0, return_inverse=True)
+            handles = _handles(v, f.reshape(-1, 3))
+        elif tol > 0:
             handles = _handles(*_weld(tris, tol))
-    pts = sample_triangles(tris, h / 3)
-    if extra_points is not None:
-        pts = np.concatenate([pts, np.asarray(extra_points, np.float64)])
-    lo = pts.min(0) - 2 * h
-    if align_z is not None:
-        # marching cubes puts the surface at lo + (i + 1/2) h between voxels i and i + 1
-        lo[2] = align_z - 0.5 * h - np.ceil((align_z - 0.5 * h - lo[2]) / h) * h
-    idx = np.floor((pts - lo) / h).astype(int)
-    occ = np.zeros(idx.max(0) + 3, bool)
-    occ[idx[:, 0], idx[:, 1], idx[:, 2]] = True
-    del idx, pts
+    if solid:
+        occ, lo = _solid_grid(parts, tris, h, align_z, extra_points)
+    else:
+        pts = sample_triangles(tris, h / 3)
+        if extra_points is not None:
+            pts = np.concatenate([pts, np.asarray(extra_points, np.float64)])
+        lo = pts.min(0) - 2 * h
+        if align_z is not None:
+            # marching cubes puts the surface at lo + (i + 1/2) h between voxels i and i + 1
+            lo[2] = align_z - 0.5 * h - np.ceil((align_z - 0.5 * h - lo[2]) / h) * h
+        idx = np.floor((pts - lo) / h).astype(int)
+        occ = np.zeros(idx.max(0) + 3, bool)
+        occ[idx[:, 0], idx[:, 1], idx[:, 2]] = True
+        del idx, pts
     filled = ndimage.binary_fill_holes(occ)
-    samples = _filled_air(tris, filled & ~occ, lo, h) if handles is not None else []
+    samples = []
+    if handles is not None:
+        samples = _filled_air(tris, filled & ~occ, lo - h / 2 if solid else lo, h)
     occ = filled
     lab, n = ndimage.label(occ)
     sizes = ndimage.sum(occ, lab, range(1, n + 1)) if n else np.array([0.0])
     if keep_largest and n > 1:
         occ = lab == (1 + int(np.argmax(sizes)))
-    verts, faces, _, _ = marching_cubes(np.pad(occ, 1).astype(np.float32), level=0.5,
-                                        spacing=(h, h, h))
-    verts = verts - h + lo
-    # marching cubes winds the faces with normals towards the low values, the outside of this
-    # volume: check and fix
+    verts, faces, vol = _voxel_surface(occ, lo, h)
     v = verts[faces]
-    vol = np.einsum("ij,ij->i", v[:, 0], np.cross(v[:, 1], v[:, 2])).sum() / 6
-    if vol < 0:
-        faces = faces[:, ::-1]
     clearance = _air_clearance(v, air_points, h) if air_points is not None else []
+    path_count = _check_air_paths(v, air_paths, h) if air_paths is not None else 0
     lost = sum(abs(solid_angle(p, *v.transpose(1, 0, 2)).sum()) > 2 * np.pi for p in samples)
-    output_handles = _handles(verts, faces) if handles is not None else None
-    info = {"pitch": h, "n_input_triangles": int(len(tris)), "n_bodies": int(n),
+    output_handles = _handles(verts, faces) if handles is not None or solid else None
+    if solid and handles is not None:
+        if n != 1 or output_handles is None:
+            raise ValueError("solid split into separate surfaces. Try a finer pitch.")
+        if output_handles != handles:
+            raise ValueError(f"through holes changed from {handles} to {output_handles} "
+                             f"at pitch {h:g}. Try a finer pitch.")
+        if lost:
+            raise ValueError(f"lost air space at pitch {h:g}. Try a finer pitch.")
+    info = {"pitch": h, "solid": bool(solid), "n_input_triangles": int(len(tris)),
+            "n_bodies": int(n), "n_air_paths": path_count,
+            "input_volume": abs(_signed_volume(tris)) if handles is not None else None,
             "largest_fraction": float(sizes.max() / max(sizes.sum(), 1)),
             "kept_largest_only": bool(keep_largest and n > 1),
             "input_handles": handles, "output_handles": output_handles,
             "filled_air_samples": int(lost), "air_clearance": clearance,
-            "n_triangles": int(len(faces)), "volume": float(abs(vol))}
-    return verts, faces.astype(np.int64), info
+            "n_triangles": int(len(faces)), "volume": vol}
+    return verts, faces, info
 
 
 def prep_report(verts, tris, info, c=343.0, unit_to_m=1.0):
@@ -486,15 +633,25 @@ def prep_report(verts, tris, info, c=343.0, unit_to_m=1.0):
     v = verts[tris]
     e = np.linalg.norm(v[:, [1, 2, 0]] - v, axis=2)
     h = info["pitch"] * unit_to_m
+    bodies = info["n_bodies"]
+    count = "1 connected body" if bodies == 1 else f"{bodies} connected bodies"
     print(f"  input    : {info['n_input_triangles']} triangles -> voxel pitch {info['pitch']:g} "
-          f"({info['n_bodies']} connected bodies; "
-          f"largest {100 * info['largest_fraction']:.1f}% of the voxels)")
+          f"({count}, largest {100 * info['largest_fraction']:.1f}% of the voxels)")
     print(f"  output   : {len(tris)} triangles, mean edge {e.mean():.3g}, max {e.max():.3g} "
           f"(input units)")
     print(f"  lambda/6 : ~{c / (6 * e.max() * unit_to_m):.0f} Hz "
           f"(guideline based on the longest edge)")
-    print(f"  Details and gaps smaller than {info['pitch']:g} may be lost. "
-          f"Thin plates become >= {info['pitch']:g} thick.")
+    if info.get("input_volume"):
+        change = 100 * (info["volume"] / info["input_volume"] - 1)
+        print(f"  volume   : {info['input_volume']:.6g} -> {info['volume']:.6g} "
+              f"({change:+.2f}%, input units cubed)")
+    if info.get("solid"):
+        print("  Thin walls and gaps can disappear between voxel centres.")
+        if info["input_handles"] is None and info["output_handles"] is not None:
+            print(f"  Through holes in the merged surface: {info['output_handles']}")
+    else:
+        print(f"  Details and gaps smaller than {info['pitch']:g} may be lost. "
+              f"Thin plates become >= {info['pitch']:g} thick.")
     if info.get("kept_largest_only"):
         print(f"  [WARN] {info['n_bodies']} separate bodies: only the largest was kept "
               f"(use --keep_all to keep all)")
@@ -505,13 +662,15 @@ def prep_report(verts, tris, info, c=343.0, unit_to_m=1.0):
     if info.get("filled_air_samples"):
         print("  [WARN] Voxelization filled air inside a recess or passage. "
               "Check openings at a finer pitch.")
+    if info.get("n_air_paths"):
+        print(f"  clear air paths: {info['n_air_paths']}")
     if info.get("air_clearance"):
         print(f"  air      : {len(info['air_clearance'])} points outside the body, "
               f"minimum clearance {min(info['air_clearance']):.4g} (input units)")
 
 
 def main(argv=None):
-    """Inspect, refine or merge STL meshes.
+    """Mesh a STEP model or inspect, refine and merge STL meshes.
 
     Parameters
     ----------
@@ -525,9 +684,13 @@ def main(argv=None):
     """
     ap = argparse.ArgumentParser(
         "stl2bem-prep",
-        description="Refine a closed surface or merge overlapping STL parts for the BEM.")
-    ap.add_argument("parts", nargs="+", help="STL files of the parts, in the same coordinate frame")
+        description="Mesh a STEP model, refine an STL mesh or merge overlapping STL parts.")
+    ap.add_argument("parts", nargs="+", help="one STEP model or STL files in a common frame")
+    ap.add_argument("--min_circle_segments", type=int,
+                    help="minimum segments per full circular edge in a STEP file")
     mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--target_edge", type=float,
+                      help="target edge length for one STEP model, in --units")
     mode.add_argument("--pitch", type=float, help="voxel size for merging parts (STL units)")
     mode.add_argument("--max_edge", type=float,
                       help="subdivide a single closed STL to this maximum edge length (STL units)")
@@ -552,16 +715,34 @@ def main(argv=None):
                        help="stop if subdivision would exceed this many triangles")
     ap.add_argument("--units", default="auto", choices=["auto", "m", "cm", "mm"],
                     help="length unit of input and output coordinates")
+    ap.add_argument("--solid", action="store_true",
+                    help="with --pitch, fill voxels whose centres lie inside a closed part")
     ap.add_argument("--align_z", type=float, default=None,
-                    help="keep a flat face exactly at this height")
+                    help="align a horizontal voxel boundary with this height")
     ap.add_argument("--keep_all", action="store_true",
                     help="keep every connected body, not only the largest")
     ap.add_argument("--air_point", type=float, nargs=3, action="append", metavar=("X", "Y", "Z"),
                     help="require this point to stay in exterior air (STL units, repeatable)")
+    ap.add_argument("--air_path", type=float, nargs=6, action="append",
+                    metavar=("X1", "Y1", "Z1", "X2", "Y2", "Z2"),
+                    help="require a clear line between two points in air (STL units, repeatable)")
     ap.add_argument("--report_passages", action="store_true",
                     help="report straight passage candidates in one closed STL")
     ap.add_argument("--out", help="output STL, required for merging or refinement")
     args = ap.parse_args(argv)
+    if args.target_edge is not None:
+        allowed = {"parts", "target_edge", "units", "out", "max_triangles", "min_circle_segments"}
+        if args.out is None or args.units == "auto":
+            ap.error("STEP meshing requires --units and --out")
+        for key, value in vars(args).items():
+            if key not in allowed and value != ap.get_default(key):
+                ap.error(f"--{key} cannot be combined with --target_edge")
+    elif args.min_circle_segments is not None:
+        ap.error("--min_circle_segments requires --target_edge and a STEP file")
+    elif any(Path(p).suffix.lower() in (".step", ".stp") for p in args.parts):
+        ap.error("STEP meshing requires --target_edge")
+    if args.solid and args.pitch is None:
+        ap.error("--solid requires --pitch")
     if args.report_passages and len(args.parts) != 1:
         ap.error("--report_passages requires a single closed STL")
     if args.out is None:
@@ -590,7 +771,31 @@ def _report_passages(args, output=None):
         report(mesh, output * scale, args.pitch * scale)
 
 
+def _write_step_mesh(args):
+    from .step import mesh_from_step
+
+    if len(args.parts) != 1 or Path(args.parts[0]).suffix.lower() not in (".step", ".stp"):
+        raise ValueError("--target_edge requires one STEP file")
+    path = Path(args.out)
+    if path.suffix.lower() != ".stl":
+        raise ValueError("--out must be an STL file")
+    if path.exists():
+        raise ValueError(f"{file_label(path)} already exists")
+    try:
+        mesh = mesh_from_step(args.parts[0], target_edge=args.target_edge, units=args.units,
+                              min_circle_segments=args.min_circle_segments,
+                              max_triangles=args.max_triangles, verbose=True)
+    except (ImportError, RuntimeError) as exc:
+        raise ValueError(str(exc)) from exc
+    coordinates = mesh.verts / mesh.info["scale_to_m"]
+    write_stl(path, coordinates[mesh.tris])
+    print(f"  written  : {file_label(path)} ({args.units})")
+    return 0
+
+
 def _run(args):
+    if args.target_edge is not None:
+        return _write_step_mesh(args)
     if args.out is None:
         _report_passages(args)
         return 0
@@ -614,8 +819,8 @@ def _run(args):
     if points is not None and not np.isfinite(points).all():
         raise ValueError("air points must be finite")
     verts, tris, info = voxel_union(parts, args.pitch, align_z=args.align_z,
-                                    keep_largest=not args.keep_all)
-    if args.air_point or args.report_passages:
+                                    keep_largest=not args.keep_all, solid=args.solid)
+    if args.air_point or args.air_path or args.report_passages:
         # Check the coordinates as stored in binary STL before opening the output file.
         rounded = verts.astype(np.float32).astype(np.float64)
     if args.report_passages:
@@ -623,6 +828,10 @@ def _run(args):
     if points is not None:
         _air_clearance(verts[tris], points, args.pitch)
         info["air_clearance"] = _air_clearance(rounded[tris], points, args.pitch)
+    if args.air_path:
+        paths = np.asarray(args.air_path).reshape(-1, 2, 3)
+        _check_air_paths(verts[tris], paths, args.pitch)
+        info["n_air_paths"] = _check_air_paths(rounded[tris], paths, args.pitch)
     write_stl(args.out, verts[tris], header="stl2bem.prep voxel union")
     prep_report(verts, tris, info, unit_to_m=scale)
     print(f"  written  : {file_label(args.out)}")
@@ -691,13 +900,19 @@ def _refine_stl(args):
                   f"The closest midpoint is {distances[i]:.6g} units from the centre.")
     if mesh.info["nested_shells"]:
         print("  [WARN] Enclosed shells retained. Check the exterior boundary before solving.")
+    shells = None
+    if (args.air_point or args.air_path) and result.info["nested_shells"]:
+        shells = _edge_report(result.tris)[2]
     if args.air_point:
         points = np.asarray(args.air_point)
         if not np.isfinite(points).all():
             raise ValueError("air points must be finite")
-        shells = _edge_report(result.tris)[2] if result.info["nested_shells"] else None
         distances = _air_clearance(triangles, points, shells=shells)
         print(f"  air      : minimum clearance {min(distances):.4g} (input units)")
+    if args.air_path:
+        paths = np.asarray(args.air_path).reshape(-1, 2, 3)
+        count = _check_air_paths(triangles, paths, shells=shells)
+        print(f"  clear air paths: {count}")
     write_stl(args.out, triangles, header="stl2bem.prep refinement")
     print(f"  elements : {len(mesh.tris)} -> {len(result.tris)} triangles")
     print(f"  max edge : {result.info['edge_max_m'] / scale:.6g} (input units)")
