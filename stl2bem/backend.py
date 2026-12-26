@@ -5,6 +5,8 @@ of ``Backend``, so the same code runs on the CPU and on the GPU.
 """
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import scipy.linalg as _sp_la
 from scipy.linalg import blas as _sp_blas
@@ -128,6 +130,14 @@ def _solve_r(a, c, adjoint):
          n, c.shape[1], one.ctypes.data, a.data.ptr, m, c.data.ptr, m)
 
 
+REFINEMENT_TOL = 1e-11
+REFINEMENT_STEPS = 6
+
+
+class BackendUnavailable(RuntimeError):
+    """The requested computation backend cannot run."""
+
+
 class Backend:
     """Array module and dense linear algebra of the solver, on the CPU or the GPU.
 
@@ -163,9 +173,9 @@ class Backend:
         elif name == "cupy":
             ok, why = gpu_available()
             if not ok:
-                raise RuntimeError(f"backend 'cupy' requested but {why} "
-                                   "(pip install cupy-cuda12x matching your CUDA version, or use "
-                                   "--backend numpy)")
+                raise BackendUnavailable(
+                    f"backend 'cupy' requested but {why}. Install a matching CuPy build "
+                    "or use --backend numpy.")
         if name not in ("cupy", "numpy"):
             raise ValueError(f"unknown backend {name!r} (use auto, cupy or numpy)")
         self.name = name
@@ -305,6 +315,55 @@ class Backend:
     def lu_adjoint(self, lu_piv, t):
         """Rows W = t A^-1 (k, n) for rows t (k, n), from k solves of A^H W^H = t^H."""
         return self._la.lu_solve(lu_piv, t.conj().T, trans=2).conj().T
+
+    def _refine_adjoint(self, a, t):
+        """Solve W A = T with single precision factors and double precision residuals.
+
+        For a tall matrix the GPU keeps W^H in the column space of A. A and T
+        remain available for a double precision solve on failure.
+        """
+        xp = self.xp
+        m, n = a.shape
+        tall = m > n
+        if tall and not self.gpu:
+            raise ValueError("QR refinement requires the GPU backend")
+        steps, ratio = 0, np.nan
+        try:
+            with warnings.catch_warnings(), np.errstate(over="raise", invalid="raise"):
+                warnings.simplefilter("error", _sp_la.LinAlgWarning)
+                factors = (self.lstsq_factor if tall else self.lu_factor)(
+                    a.astype(xp.complex64, order="F"))
+            scale = xp.linalg.norm(t, axis=1)
+            scale = xp.where(scale > 0, scale, 1.)
+            if tall:
+                work = xp.empty((m, len(t)), dtype=xp.complex64, order="F")
+                z = xp.zeros((n, len(t)), dtype=xp.complex128, order="F")
+            residual = t
+            previous = np.inf
+            for steps in range(REFINEMENT_STEPS + 1):
+                if tall:
+                    # R^H R approximates A^H A. Rebuild W from A Z at each step.
+                    work[:n] = residual.conj().T
+                    _solve_r(factors[1], work, adjoint=True)
+                    _solve_r(factors[1], work, adjoint=False)
+                    z += work[:n]
+                    w = (a @ z).conj().T
+                else:
+                    update = self.lu_adjoint(factors, residual.astype(xp.complex64))
+                    if steps == 0:
+                        w = update.astype(xp.complex128)
+                    else:
+                        w += update
+                residual = t - w @ a
+                ratio = float(xp.max(xp.linalg.norm(residual, axis=1) / scale))
+                if not np.isfinite(ratio) or ratio >= previous:
+                    break
+                if ratio <= REFINEMENT_TOL:
+                    return w, steps, ratio
+                previous = ratio
+        except (np.linalg.LinAlgError, _sp_la.LinAlgWarning, FloatingPointError):
+            pass
+        return None, steps, ratio
 
     def __repr__(self):
         return f"Backend({self.name})"

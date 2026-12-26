@@ -15,6 +15,9 @@
   `stl2bem-prep --target_edge` saves the surface as STL.
 - `receiver_projections` reports the nearest surface position and distance for each
   microphone and flags ties between distinct positions.
+- `--precision mixed` refines rigid adjoint solves with single precision LU factors
+  or GPU QR factors when CHIEF equations are active. `inspect --progress` reports
+  the method at each frequency and any double precision retries.
 
 ### Changed
 
