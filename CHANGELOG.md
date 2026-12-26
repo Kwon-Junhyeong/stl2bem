@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-27
+
 ### Added
 
 - `refine_frequencies` refines a rigid surface until microphone pressures
