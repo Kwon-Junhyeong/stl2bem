@@ -18,6 +18,13 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".${{ matrix.extras }}" pytest sofar
+      - name: Install Gmsh
+        if: matrix.python == '3.11' && matrix.extras != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglu1-mesa
+          python -m pip install -e ".[step]"
+          python -c "import gmsh"
       - run: python -m pytest -q
 
   python310:
