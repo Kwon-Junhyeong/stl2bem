@@ -1,0 +1,5 @@
+include examples/array/housing.step
+include examples/array/mics.csv
+include examples/devices/coupled.stl
+include examples/devices/head.stl
+include examples/gallery/models/star.stl
