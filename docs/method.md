@@ -2,35 +2,27 @@
 
 ## Users and design
 
-A microphone array on a robot or another device finds the direction of a sound by comparing what its microphones
-record with the response each direction would produce (the steering vectors, or array manifold). Microphones on a
-body do not hear the free field: the body shadows the sound and diffracts it around its surface, so responses
-computed from the microphone positions alone do not match the recordings. Measuring the responses takes a recording
-for every direction and starts again whenever the body or a microphone position changes.
+Direction finding and beamforming require the complex response of each microphone
+to sound from each direction. A free-field model uses the microphone coordinates
+alone. On a device, the housing scatters sound and changes both magnitude and
+phase. Developers can use a CAD model to calculate these changes before building
+a prototype. For a model of a head, the responses at the two ears are head-related
+transfer functions (HRTFs).
 
-stl2bem is for developers of such arrays who have the CAD model of the body: it computes the responses for any
-microphone layout before the device is built. Head-related transfer functions are the same table for the two ears.
-
-| requirement | how stl2bem meets it |
+| Task | Calculation |
 |---|---|
-| Input as CAD exports it: an STL in mm, cm or m, often several overlapping parts | `--units` is required; `stl2bem-prep` merges the parts into one closed surface |
-| Output that localization code uses without conversion | p[R, D, F] relative to the incident wave at the origin, on the FFT bins of `--fs` and `--nfft`, in the phase convention of an STFT |
-| Microphones where the CAD puts them, also on an edge or a vertex | projected onto the surface and evaluated with a corrected formula (second order on a rigid sphere) |
-| Valid across the band, including the interior resonances of the body | CHIEF points inside the body |
-| A full direction grid (65,160 grid directions at 1 degree, 64,442 distinct) at every frequency | one factorization per frequency and, with fewer microphones than directions, one solve per microphone; each direction is a product |
+| Prepare the boundary | Read a closed STL surface or mesh a STEP solid. Separate solids may share one STEP file if air separates them. Merge overlapping parts before solving. |
+| Locate microphones | Project flush microphones onto the mesh, including edges and vertices, or evaluate the field at specified points in air. |
+| Sample the response | Choose frequencies and directions explicitly or use the bins of a fast Fourier transform (FFT). Store complex pressure relative to the incident pressure at the origin. |
+| Solve for many directions | The adjoint method solves once per microphone and frequency. The automatic choice also considers the number of directions and the memory budget. |
+| Check sharp changes | Compare responses on finer meshes. Interior equations address nonuniqueness of the boundary equation. An open cavity can also have a physical resonance. |
 
-The command `stl2bem` (`run.py`) reads and checks the mesh (`stl_io.py`), projects the microphones onto the surface
-(`panels.py`) and places the CHIEF points (`chief.py`). `bem_core.py` assembles and solves every frequency with the
-integrals of `kernels.py`, on CuPy or NumPy through `backend.py`; `iterative.py` solves without forming the matrix,
-with the products of `cuda_kernels.py` on the GPU. Around the solver, `prep.py` (`stl2bem-prep`) merges overlapping
-CAD parts, `sofa.py` exports tables to SOFA, `analysis.py` evaluates tables for direction finding, `viz.py` computes
-the pressure on points around the body, and `analytic.py` and `shapes.py` provide the rigid-sphere solutions and the
-closed test shapes of the validation.
-
-| | |
-|---|---|
-| Existing libraries | NumPy and SciPy (CPU linear algebra, incomplete LU), CuPy with cuSOLVER (GPU QR), h5py (HDF5), sofar (SOFA), scikit-image (marching cubes in `stl2bem-prep`) |
-| This package | mesh checks, surface receivers, CHIEF point search, kernel integration, assembly and solve, matrix-free LSQR and GMRES, command line, CAD merge, direction-finding analysis of the tables, pressure on points around the body |
+The [command line and Python interface](usage.md) share the mesh and receiver
+setup in `simulation.py`. Gmsh meshes STEP solids in `step.py`. The STL path uses
+`stl_io.py`, with optional voxel merging in `prep.py`. The solver in `bem_core.py`
+uses NumPy and SciPy on the CPU or CuPy on the GPU. Direct solves factor a matrix
+at each frequency that requires a solve. The [iterative solver](#iterative-solver) computes
+matrix products in blocks without storing the full matrix.
 
 ## Problem
 
@@ -94,54 +86,90 @@ interior equation at points inside the body; the over-determined system is solve
 Candidate points are sampled uniformly in the bounding box, kept when a majority of three rays finds them inside,
 filtered by their distance from the surface and spread by farthest-point sampling.
 
-CHIEF points must lie about one element away from the surface (by default, at least 0.75 x the mean edge from the
-nearest element centroid): a CHIEF row is the representation formula evaluated inside the material, and with
-constant elements that formula is inaccurate close to the surface. Inaccurate CHIEF rows pull the least-squares solution away from the correct one. With a
-thin-walled bottle (4 mm glass, 6 mm elements) they flattened the Helmholtz resonance and put a notch where the
-peak should be, while the plain CBIE gave the expected single sharp peak. Thin-walled bodies (mugs, bells, pipes,
-bottles) need no CHIEF at all in practice: the irregular frequencies belong to the material region, and for a wall
-of thickness t they start near c / (2t) (about 40 kHz for 4 mm), far above the band such a mesh resolves. When no
-interior point is deep enough, stl2bem solves the CBIE alone and reports it.
+The default minimum clearance is 0.75 times the mean edge length. The solver uses
+distance to the nearest centroid to estimate depth and rank candidates. For the
+clearance test it measures the shortest distance to the triangles, including their
+edges and vertices. A point next to a wall can be far from all nearby centroids.
 
-How many points: each CHIEF row removes at most one direction of the null space of the CBIE, so an interior eigenvalue
-of multiplicity g needs at least g points that see its modes (none of them on a nodal surface). For a sphere of radius
-a the eigenvalue at a zero of j_l is (2l + 1)-fold and l < ka there; generic bodies have simple but denser eigenvalues
-as ka grows (their number near a given k grows like (kR)², Weyl). The number of points therefore grows with the size
-of the body against the wavelength: at least 20, and 0.25 (k_max R)², with k_max the wavenumber of the highest
-frequency solved and R the depth of the body (the largest clearance of the candidates; the radius for a sphere), so 20
-up to k_max R = 8.9 and 0.25 (k_max R)² beyond. The candidates are drawn in proportion (60 per point). Modes of high
-order are confined to within about a wavelength of the surface (j_l(kr) is small for kr < l), so the pool of
-candidates, normally the deepest ones (clearance at least 0.35 R), reaches down to half a wavelength from the surface
-when that is less. `solve_table` and the command line apply both when they place the points themselves
-(`chief_points(mesh, n, k_max=...)`; `n` and `--n_chief` are the minimum); for bodies up to k_max R = 8.9 nothing
-changes. On a sphere, 5 and 10 points left the 7- to 11-fold eigenvalues below ka = 10 unremoved (errors 7.7-21 %
-against 0.9 % with 20 points), 20 points the 19- to 27-fold ones at ka = 14-18 (5.5-13 %), 40 points from the deep
-pool still gave 3.8 % at ka = 18 (1.0 % from a pool reaching the surface), 80 points 0.85 % and the automatic rule (65
-points) 0.48 % (see [validation.md](validation.md#chief-points)). The rows are cheap: N_c rows next to the N of the
-CBIE. The constant 0.25 is empirical, fitted on two spheres; on bodies it was not fitted on (a cube up to
-k_max R = 14.7 with a 15-fold eigenvalue, a cylinder up to 13.9) the automatic count came within a factor of 1.00-1.22
-of four times as many points for every seed. It follows the depth R of the body, not its volume, so a body with
-several separated thick parts gets too few: two 0.16 m cubes joined by a thin bar (two coinciding 9-fold eigenvalues
-at k_max R = 9.8) got 20-21 points and errors of 4.3-6.9 % against 1.96 % with 40 and 1.61 % with 80 points. Give such
-bodies more points (`n` / `--n_chief`), or use the optional rule below. The depth is the largest clearance among
-random candidates, about 10 % below the true one on a cube.
+A CHIEF row evaluates the representation formula inside the material. Near the
+surface, the constant pressure approximation can distort that row and bias the
+least-squares solution. In a bottle with a 4 mm wall and 6 mm elements, points too
+close to the wall suppressed the Helmholtz resonance. If no candidate meets the
+clearance, the solver uses the CBIE alone. For a body with thick and thin parts,
+check that the remaining points cover the thick regions.
 
-Optional rule for bodies with several thick parts (`chief_points(..., rule="parts")`, `solve_table(...,
-chief_rule="parts")`, `--chief_rule parts`; the default is unchanged). The candidates are split into thick parts: each
-candidate moves to the deepest candidate ball (centre at a candidate, radius its clearance) that contains it, and
-again, until it reaches a ball contained in no deeper one; that ball's centre is the deepest point of the part and its
-radius the part's depth R_p. Part p gets 0.25 (k_max R_p)² × V_p / (4/3 π R_p³) points, V_p its volume (Monte Carlo
-over the candidates): the rule above for a ball of radius R_p, times the number of such balls the part holds. The
-count is thus proportional to the Weyl number of interior eigenvalues in a window of width about 1/R_p (V k² / (2π²)
-per unit k), summed over the parts, instead of following the depth of the deepest part only. Parts with
-k_max R_p < π/2 get none; this cutoff, like the partition and the constant, is empirical. The requested total,
-max(n, the sum of the part counts rounded up), is shared in the same proportions by largest-remainder rounding. Each
-part's points are placed by farthest-point sampling in its own pool (deeper than min(0.35 R_p, half a wavelength)),
-at most as many as the part has admissible candidates. Fewer than `n` points, or none, result when no part is
-eligible or a part has too few admissible candidates. On the sphere, the cube, the cylinder and the FABIAN mesh it
-places 1.4-2.5 times the default's points (on a ball about 1.4 times, because the sampled depth is low), on the two cubes and a bar 1.7-4.6 times: 92-93 points
-(46 per cube) at k_max R = 9.8, which gave 1.61-1.64 % (default 4.3-6.9 %); on a head and torso the head gets its own
-count (19 of 102 points at 3.7 kHz instead of 3 of 20). See [validation.md](validation.md#chief-points).
+### Number and placement of interior points
+
+Each CHIEF equation can remove at most one independent ambiguity in the surface
+pressure. For a mode of multiplicity $g$, the interior equations must give $g$
+independent constraints on its eigenspace. Even many points can miss a mode
+if they all lie on a surface where that mode vanishes. For a sphere, a zero of
+the spherical Bessel function $j_l$ has multiplicity $2l+1$.
+
+The default placement rule estimates the depth of each candidate by its distance
+to the nearest triangle centroid. Let $R$ be the largest such estimate in the
+initial sample and $k_{\max}$ the wavenumber at the highest requested frequency.
+The target number of points is
+
+$$ N_c = \max\left(n, \left\lceil 0.25 (k_{\max} R)^2 \right\rceil\right). $$
+
+The requested count $n$ defaults to 20. The coefficient 0.25 was fitted on two
+spheres. The initial draw uses 60 candidates per requested point, with a minimum
+of 200 candidates. If the target increases, the solver draws more candidates.
+The surface clearance test can leave fewer than $N_c$ points.
+
+Among the candidates that pass, the solver favours depths of at least 35% of
+the largest remaining estimate. At high frequencies this threshold drops to
+half a wavelength if that is smaller, so that modes concentrated near the surface
+are sampled. If too few candidates meet the depth threshold, the solver draws
+from the deepest available candidates that passed the clearance test.
+
+For several thick regions joined by a narrow bridge, the depth of the largest
+region alone can underestimate how many points are needed. Use `--chief_rule parts`
+or `solve_table(..., chief_rule="parts")` to allocate points separately. Each
+candidate moves to the centre of the deepest candidate ball containing it.
+The ball radius is the estimated depth. Candidates reaching the same centre
+form a part.
+
+For part $p$, let $R_p$ be the depth at that centre and $V_p$ the volume
+estimated by sampling. The allocation weight is
+
+$$ a_p = 0.25 (k_{\max} R_p)^2 \frac{V_p}{(4\pi/3)R_p^3}. $$
+
+Parts with $k_{\max} R_p < \pi/2$ receive zero weight. The target is the larger of
+$n$ and the sum of the weights rounded up. The solver distributes that total
+in proportion to the weights, using largest-remainder rounding. Each part has
+its own depth threshold and candidate pool. No points are placed if all weights
+vanish. See the [placement tests](validation.md#chief-points) for results on
+spheres, cylinders, a head and torso, and two cubes joined by a bar.
+
+### Frequency-dependent CHIEF weights
+
+For a rigid scatterer, the irregular frequencies of the conventional boundary
+integral equation are the interior Dirichlet eigenfrequencies of the solid.
+A resonance of air in an open cavity can occur far below them. The two effects
+can both produce sharp changes in pressure.
+
+Let $L_x,L_y,L_z$ be the side lengths of the axis-aligned box enclosing the mesh.
+The first Dirichlet frequency of this box is
+
+$$ f_b = \frac{c}{2}\sqrt{L_x^{-2}+L_y^{-2}+L_z^{-2}}. $$
+
+Extending a Dirichlet trial function by zero from the solid to the box preserves
+its Rayleigh quotient. Minimizing over the larger domain can only decrease the
+first eigenvalue. Thus $f_b$ is a lower bound for the continuous interior problem.
+
+The optional `chief_band` rule uses the square boundary system through $f_0=f_b/2$.
+Between $f_0$ and $1.5 f_0$, it multiplies both sides of every interior equation by
+$w=\sin^2(\pi(f-f_0)/f_0)$. At and above $1.5 f_0$ the weight is one.
+This gives zero slope at both ends. The transition interval is a numerical choice.
+The bound does not certify the accuracy of a discrete mesh. Rotating the mesh can
+change the enclosing box and hence the weights.
+
+The direct solver and LSQR use the weighted system. GMRES solves the square system
+and checks the unweighted interior residual where $w>0$ and points are available.
+If automatic selection switches from GMRES to LSQR, LSQR uses the weight for that
+frequency. Check `solver_krylov` for the method used at each completed frequency.
 
 ## Locally reacting surfaces
 
@@ -163,7 +191,7 @@ static 1/r integral is evaluated by edge integrals and the solid angle. The rema
 the triangle rule with the limit −jk for (exp(−jkr) − 1)/r at r = 0. More distant pairs use
 the triangle rule for the full kernel.
 
-Choose `formulation="chief"` and `integration="analytic"` with either solver.
+Choose `formulation="chief"` with either `integration="analytic"` or `integration="near"`.
 For impedance input, `backend="auto"` and `"numpy"` use the double-precision CPU path.
 Explicit `backend="cupy"` supports single and double precision. The GPU direct solver
 adds V diag(d) in place. Matrix-free kernels add each contribution before conjugation and
@@ -192,7 +220,7 @@ applies. The receiver coordinates are unchanged.
 
 Flat triangles, constant pressure per element, collocation at the element centroids (N unknowns).
 
-**Integration.** The kernel is split into a static part and a smooth remainder,
+**Integration.** The kernel is split into a static part and a frequency-dependent remainder,
 
     ∂G/∂n_y = ∂G0/∂n_y + ∂(G - G0)/∂n_y ,     G0 = 1 / (4π r).
 
@@ -200,13 +228,34 @@ Flat triangles, constant pressure per element, collocation at the element centro
   (Van Oosterom & Strackee 1983, tan(Ω/2) = a·(b×c) / (abc + (a·b)c + (a·c)b + (b·c)a) with a, b, c the vectors from
   x to the vertices). This is the singular and near-singular part: neighboring elements at an edge, the two faces of
   a thin plate and a receiver just above the surface are integrated exactly.
-* Smooth remainder: d/dr[(e^{-jkr} - 1)/(4π r)] = ((z - 1)e^z + 1)/(4π r²), z = -jkr, which tends to -k²/(8π) as
+* Radial derivative of the remainder: d/dr[(e^{-jkr} - 1)/(4π r)] = ((z - 1)e^z + 1)/(4π r²), z = -jkr, which tends to -k²/(8π) as
   r → 0 (a series is used for kr < 0.1). It is integrated with a symmetric 1-, 3- or 7-point triangle rule.
 * The self term (x at the centroid of its own flat element) is zero.
+* For a surface receiver, the dynamic double layer on each touching triangle
+  tends to zero with the evaluation height. The solver uses this limit and
+  retains the signed solid angle at the evaluation point. Sampling the remainder
+  directly at a quadrature node would leave a finite contribution as the height
+  tends to zero. The single layer for impedance boundaries is unchanged.
+
+**Narrow gaps.** Let h be the signed distance from the target to the source
+triangle's plane, positive on the side of its outward normal. The radial
+derivative above is bounded, but the factor h/r in the double layer varies
+rapidly across a triangle facing a nearby target. The default `analytic` rule
+samples their product. With `--integration near`, the solver replaces the
+quadrature of the leading term of M by its integral,
+
+    −k² h / (8π) ∫_T dS/r.
+
+The correction is exact for this term up to three triangle radii from the
+centroid. The radius is the distance to the farthest vertex. Between three
+and four radii the weight falls smoothly to zero. The remaining terms use
+the selected triangle rule. Both solvers reuse the geometric coefficients
+across frequencies. This correction leaves the pressure constant on each
+element. Check [mesh refinement](usage.md#refining-a-closed-mesh) separately.
 
 With `--integration centroid`, one sample at the triangle centroid represents the
 entire kernel. The approximation loses accuracy when the source and target
-separation is comparable to the element size.
+separation is comparable to the element size. Surface receivers accept `analytic` and `near`.
 
 **Receivers.** After solving for the element pressures p_j:
 
@@ -291,6 +340,44 @@ Unlike reciprocity, no source is modelled at the receiver. This is the adjoint, 
 frequency instead of D. It is chosen when there are fewer receivers than directions and the R×N rows fit the memory
 budget (`adjoint="auto"`, `--solve_per auto`); field maps with many points are solved per direction. Both give the
 same table up to rounding (validation.md#performance). Only receiver rows are stored.
+
+### Mixed precision adjoint solves
+
+For a rigid boundary with a square system, the direct solver can form A and t
+in double precision and factor a single precision copy of A. It uses these LU
+factors for the first estimate of W and for each correction ΔW. The residual
+and the sum W + ΔW are computed in double precision.
+
+    E = t − W A
+    ΔW A = E
+
+The stopping criterion is the largest Euclidean norm ratio ‖Eᵣ‖₂ / ‖tᵣ‖₂ over
+receiver rows r, with denominator 1 for a zero row. A ratio at most 10⁻¹¹
+accepts the solution. If the ratio stops decreasing, becomes nonfinite or
+exceeds the tolerance after six corrections, the solver factors A again in
+double precision. It also retries if the single precision factorization fails.
+
+With active CHIEF rows, the GPU uses a single precision QR factorization of
+the tall matrix A. The equation W A = t alone does not determine W uniquely.
+The minimum-norm solution also satisfies Wᴴ = A Z for some Z. Starting with
+Z = 0 and E = t, each step solves two triangular systems and updates W:
+
+    Rᴴ Y = Eᴴ
+    R ΔZ = Y
+    Z ← Z + ΔZ
+    W ← (A Z)ᴴ
+    E ← t − W A
+
+R is the triangular factor of the single precision copy. The products with A
+use the original double precision matrix. The algorithm never forms Aᴴ A.
+Rebuilding W from Z preserves the minimum-norm condition to the accuracy of
+the product. The same residual and step limits apply. If refinement fails,
+the GPU repeats the QR solve in double precision.
+
+The row residual measures how closely W satisfies the discrete equations.
+A poorly conditioned system can still give inaccurate pressures. Check
+the pressures against a double precision solution and assess mesh convergence
+separately.
 
 ## Iterative solver
 
@@ -409,6 +496,21 @@ remains slow there; no preconditioner tried (near-field ILU or exact LU, wider n
 estimate, products, convergence and probe residual (`solver_krylov`, `solver_iterations`, `solver_residual`,
 `solver_products`, `solver_converged`, `solver_chief_residual`).
 
+#### Mixed precision GMRES
+
+With `--solver iterative --precision mixed`, the matrix product in an Arnoldi
+step uses single precision geometry and complex values. The near correction,
+preconditioner, orthogonalization and solution update use double precision.
+The CHIEF probe and any LSQR solve also use double precision.
+
+For each right-hand side, a restart cycle aims to reduce the relative residual
+to the larger of `tol` and one ten-thousandth of its value at the start of the
+cycle. The solver then recomputes the residual with the double precision
+operator. It discards updates that fail to reduce the residual or produce a
+nonfinite norm. If any column fails to halve its residual, all remaining
+steps in this block use double precision. The iteration limit still applies.
+Only the recomputed residual determines convergence.
+
 **Direct or iterative.** The direct solver pays one O(N³) factorization and 8 N² bytes, after which receivers and
 directions are cheap; while the matrix fits it is usually as fast or faster, and it gives the CHIEF least-squares
 table at every frequency. The iterative solver needs no N² memory and reaches far larger meshes, but each product still
@@ -505,6 +607,48 @@ mode: if CHIEF results look suspicious at some frequencies, solving with both fo
   is not resolved.
 * The default CHIEF count follows the depth of one part: bodies with several thick parts of similar size (two, three
   or six equal blocks in the tests) need `--chief_rule parts` or more points.
+
+### Comparing pressure tables
+
+For each microphone, frequency and elevation, let $p$ and $q$ contain the complex
+pressures over $D$ azimuth samples, with $q$ from the second table. The relative
+difference is $100\|p-q\|_2/\|q\|_2$ percent. If the reference is weak, also check
+`incident_rms_pct`, which is $100\|p-q\|_2/\sqrt{D}$ for unit incident pressure.
+`peak_azimuth_deg` locates the largest absolute complex difference.
+
+Level differences are the absolute values of $20\log_{10}(|p|/|q|)$ in dB.
+Phase differences are the absolute angles of $p\overline{q}$ in degrees, wrapped
+to at most 180 degrees. The report gives the 95th percentile and maximum of each.
+A zero in either table excludes that pair from both statistics, increments `nulls`
+and prevents the group from passing the requested limits. Near a null these
+statistics can be large even for a small absolute change in pressure.
+
+### Refinement by frequency
+
+For a fixed microphone and elevation, write $a,b,c$ for the pressure vectors
+on three meshes in order of increasing triangle count. In
+`refine_frequencies`, all three pairs must meet the limits. The relative
+pressure difference uses the finer mesh as the denominator. The level and
+phase tests use the maximum over directions to retain isolated discrepancies.
+
+The final comparison allows for a further change as large as the last one.
+For complex pressures, let $d=\|b-c\|_2/\|c\|_2$. If $d\geq1$, continue refining.
+Otherwise the triangle inequality gives a margin test in percent,
+
+$$
+100\,\frac{\|a-c\|_2/\|c\|_2+d}{1-d}.
+$$
+
+For level and phase, add the maxima for $a,c$ and $b,c$, capping the phase
+sum at 180 degrees. Apply the same limits to these three values. Exact nulls
+leave the comparison unresolved. If an independent reference is supplied,
+compare $c$ directly with that reference as well.
+
+The observed change $d$ need not bound the next change. Splitting the triangles
+of a faceted STL cannot recover the curvature of the original surface. For
+curved parts, repeat the comparison with meshes made from the STEP solid.
+A local refinement checks only the effect of varying the mesh in that region.
+Check the rest of the surface separately.
 
 ## Memory and time
 
