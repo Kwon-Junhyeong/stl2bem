@@ -12,6 +12,8 @@
 
 - `mesh_from_arrays` orients closed components separately. Pressures can change
   for meshes with reversed shells.
+- Automatic CHIEF placement checks the distance to the nearest triangle surface.
+  On thin walls, this can change the point count and the microphone responses near resonance.
 
 ### Fixed
 
