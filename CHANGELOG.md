@@ -10,6 +10,8 @@
 - GMRES supports single precision products with double precision residual checks
   for rigid bodies (`--solver iterative --precision mixed`).
 - STL errors identify the input triangles at a defective edge or surface intersection.
+- `--max_frequencies` limits new solves in a sweep. Continue from the saved
+  table with `--resume`.
 - `--integration near` corrects the leading dynamic term of the double layer
   for closely spaced surfaces. Both direct and iterative solves support it.
 - `stl2bem-prep --solid` merges closed STL parts by testing voxel centres.
@@ -23,11 +25,18 @@
 - `--precision mixed` refines rigid adjoint solves with single precision LU factors
   or GPU QR factors when CHIEF equations are active. `inspect --progress` reports
   the method at each frequency and any double precision retries.
+- `--chief_band` reduces the weight of interior equations at low frequencies
+  on closed rigid meshes. Use `chief_band=True` in Python.
+- `--time_limit` pauses a sweep between frequencies. `--resume` reuses completed results.
+  `inspect --progress` reports the status and duration of each frequency, including failed solves.
+  For paused direct solves, `inspect` estimates the remaining time from consistent timings.
 
 ### Changed
 
 - Iterative solve times in `estimate_cost` and `--dry_run` account for GPU
   precision, quadrature and the residual check in each GMRES cycle.
+- `--n_el 1` and `spherical_doa_grid(n_el=1)` select the horizontal plane.
+  Use `--elevations -90` for the previous direction.
 - `mesh_from_arrays` orients closed components separately. Pressures can change
   for meshes with reversed shells.
 - Automatic CHIEF placement checks the distance to the nearest triangle surface.
@@ -44,6 +53,7 @@
   `--receivers field` requires microphone coordinates outside the body.
 - `solve_table` and `write_free_field` reject negative or non-finite frequencies
   and store frequencies and microphone coordinates in double precision.
+- `solve_table` rejects field receivers and point sources on the mesh or inside sealed cavities.
 - `estimate_cost` accounts for the GMRES basis and its conjugate during the restart cycle.
 - `double_layer_apply` handles empty products and avoids overflow near quadrature nodes.
 - `load_table` and `--resume` check stored convergence flags and residuals.
