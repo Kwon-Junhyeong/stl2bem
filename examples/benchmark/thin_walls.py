@@ -52,7 +52,6 @@ def main():
                     info[label].update(its=f["solver_iterations"][:].tolist(),
                                        rho=f["solver_chief_residual"][:].tolist(),
                                        thin=float(f.attrs["thin_fraction"]))
-    ref = tab["chief"] if direct else tab["lsqr"]
 
     def d(a, b, i):
         return float(np.abs(a[:, :, i] - b[:, :, i]).max() / np.abs(b[:, :, i]).max())
@@ -61,14 +60,18 @@ def main():
     for i, f in enumerate(freqs):
         row = dict(body=name, N=len(m.tris), chief=len(pts), f=float(f), thin=info["gmres"]["thin"],
                    its_lsqr=info["lsqr"]["its"][i], its_gmres=info["gmres"]["its"][i],
-                   rho=info["gmres"]["rho"][i], gmres_vs_chief=d(tab["gmres"], ref, i),
-                   lsqr_vs_chief=d(tab["lsqr"], ref, i) if direct else 0.0)
+                   rho=info["gmres"]["rho"][i])
         if direct:
-            row.update(cbie_vs_chief=d(tab["cbie"], ref, i),
+            row.update(gmres_vs_chief=d(tab["gmres"], tab["chief"], i),
+                       lsqr_vs_chief=d(tab["lsqr"], tab["chief"], i),
+                       cbie_vs_chief=d(tab["cbie"], tab["chief"], i),
                        gmres_vs_cbie=d(tab["gmres"], tab["cbie"], i))
+        else:
+            row["gmres_vs_lsqr"] = d(tab["gmres"], tab["lsqr"], i)
         rows.append(row)
         print(json.dumps(row), flush=True)
-    path = os.path.join(HERE, "thin_walls.json")
+    os.makedirs(os.path.join(HERE, "data"), exist_ok=True)
+    path = os.path.join(HERE, "data", "thin_walls.json")
     out = json.load(open(path)) if os.path.exists(path) else {"rows": [], "seconds_total": {}}
     out["rows"] = [r for r in out["rows"] if r["body"] != name] + rows
     out["seconds_total"][name] = {k: v["seconds_total"] for k, v in info.items()}

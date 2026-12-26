@@ -39,6 +39,11 @@ def load(name):
     return mesh, auto_panel_targets(mesh, n=8), False
 
 
+def table_path(folder, solver, freq):
+    label = repr(float(freq)).removesuffix(".0")
+    return os.path.join(folder, f"{solver}_{label}.h5")
+
+
 def child(args):
     """One mesh and one solver: a table per frequency in args.tmp, timings in
     args.tmp/<solver>.json.
@@ -76,7 +81,7 @@ def child(args):
     pts = chief_points(mesh, n=20, seed=0, use_gpu=False, verbose=False)
     out = []
     for f in args.freqs:
-        fn = os.path.join(args.tmp, f"{args.solver}_{f:g}.h5")
+        fn = table_path(args.tmp, args.solver, f)
         pool.free_all_blocks()
         peak[0] = pool.used_bytes()
         t0 = time.perf_counter()
@@ -139,7 +144,7 @@ def main():
                     help="CuPy memory pool limit in GB")
     ap.add_argument("--note", default="",
                     help="benchmark conditions to include in the results")
-    ap.add_argument("--out", default=os.path.join(HERE, "results_iterative.json"))
+    ap.add_argument("--out", default=os.path.join(HERE, "data", "results_iterative.json"))
     ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--solver", help=argparse.SUPPRESS)
     ap.add_argument("--tmp", help=argparse.SUPPRESS)
@@ -150,6 +155,7 @@ def main():
     sys.path.insert(0, ROOT)
     import numpy as np
     from stl2bem.analysis import load_table
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     results = json.load(open(args.out)) if os.path.exists(args.out) else {"cases": []}
     if args.note:
         results["note"] = args.note
@@ -169,8 +175,8 @@ def main():
                 results["machine"] = res["machine"]
             if "direct" in rows and "iterative" in rows:
                 for r in rows["iterative"]:
-                    a = load_table(os.path.join(tmp, f"iterative_{r['freq']:g}.h5")).p
-                    b = load_table(os.path.join(tmp, f"direct_{r['freq']:g}.h5")).p
+                    a = load_table(table_path(tmp, "iterative", r["freq"])).p
+                    b = load_table(table_path(tmp, "direct", r["freq"])).p
                     r["agreement_vs_direct"] = float(np.abs(a - b).max() / np.abs(b).max())
             for solver_rows in rows.values():
                 results["cases"] += solver_rows

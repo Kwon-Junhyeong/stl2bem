@@ -65,8 +65,9 @@ def case(n: int, backend: str) -> dict:
         out["gpu_peak_gb"] = (state["peak"] - state["base"]) / 2**30
     try:
         import resource
-        # kB on Linux
-        out["peak_rss_gb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+        # ru_maxrss is in bytes on macOS and KiB on Linux.
+        peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        out["peak_rss_gb"] = peak_rss / (2**30 if sys.platform == "darwin" else 2**20)
     except ImportError:
         pass
     return out
@@ -81,14 +82,15 @@ def main():
     if args.case is not None:
         print(json.dumps(case(args.case, args.backend)))
         return
-    path = os.path.join(HERE, "results.json")
+    os.makedirs(os.path.join(HERE, "data"), exist_ok=True)
+    path = os.path.join(HERE, "data", "results.json")
     res = json.load(open(path)) if os.path.exists(path) else {}
     for n in [int(x) for x in args.n.split(",")]:
         r = subprocess.run([sys.executable, __file__, "--backend", args.backend, "--case", str(n)],
-                           capture_output=True, text=True)
+                           stdout=subprocess.PIPE, text=True)
         if r.returncode != 0:
-            print(f"n={n} {args.backend}: failed\n{r.stderr[-800:]}", flush=True)
-            break
+            print(f"n={n} {args.backend}: failed", file=sys.stderr)
+            raise SystemExit(r.returncode)
         rec = json.loads(r.stdout.strip().splitlines()[-1])
         res[f"{args.backend}_{rec['elements']}"] = rec
         json.dump(res, open(path, "w"), indent=1)
