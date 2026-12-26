@@ -20,7 +20,7 @@ from .simulation import simulate
 from .step import mesh_from_step
 from .stl_io import Mesh, build_mesh, mesh_from_arrays, read_stl, write_stl
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 __all__ = [
     "refine_frequencies", "RefinementResult",
