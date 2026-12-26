@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 
 import stl2bem as bem
-from stl2bem.analysis import doa_error, free_field, load_table
-from stl2bem.shapes import box
+from stl2bem import mesh_from_arrays, solve_table
+from stl2bem.analysis import _music, angle_between, doa_error, free_field, load_table
+from stl2bem.shapes import box, icosphere
 
 
 @pytest.fixture
@@ -37,6 +38,295 @@ def test_empty_band(table, method):
     with pytest.raises(ValueError, match="frequenc"):
         load_table(table, band=(150, 450))
     assert load_table(table, band=(500, 500)).p.shape == (4, 36, 1)
+
+
+@pytest.mark.parametrize("complex_type", [np.complex64, np.complex128])
+def test_srp_source_blocks(table, monkeypatch, complex_type):
+    from stl2bem import analysis
+
+    truth = load_table(table)
+    truth.p = truth.p.astype(complex_type)
+    model = free_field(truth, doa=analysis.azimuth_ring(73, 12.5))
+    model.p = model.p.astype(complex_type)
+    sources = [9, -1, 5, 9, 8, 13, 0]
+    band = (500, 1000)
+    keep = (truth.freqs >= band[0]) & (truth.freqs <= band[1])
+    s = model.p[:, :, keep]
+    single = np.array([analysis._srp_phat(truth.p[:, i, keep], s) for i in sources])
+    block = analysis._srp_phat(truth.p[:, sources][:, :, keep], s)
+    np.testing.assert_allclose(block, single, atol=2e-6 if complex_type == np.complex64 else 1e-14)
+    monkeypatch.setattr(analysis, "_SRP_BLOCK_BYTES", 4500)
+    out = doa_error(truth, model, band=band, sources=sources)
+    np.testing.assert_array_equal(out["true"], truth.doa[sources])
+    np.testing.assert_array_equal(out["estimate"], model.doa[single.argmax(axis=1)])
+    np.testing.assert_array_equal(doa_error(truth, model, sources=[])["angle"], [])
+
+
+@pytest.mark.parametrize("obs_type", [np.complex64, np.complex128])
+@pytest.mark.parametrize("model_type", [np.complex64, np.complex128])
+def test_srp_pair_scores(table, monkeypatch, obs_type, model_type):
+    from stl2bem import analysis
+
+    truth = load_table(table)
+    truth.p = truth.p.astype(obs_type)
+    model = free_field(truth, doa=bem.direction_grid(np.arange(0, 360, 10), [-40, 0, 40]))
+    model.p = model.p.astype(model_type)
+    sources = np.tile([1, -1, 4, 7, 5, 1, 3], 19)
+    band = truth.freqs > 0
+    obs = truth.p[:, sources][:, :, band]
+    steering = model.p[:, :, band]
+    packed = analysis._phase_pairs(obs) @ analysis._phase_pairs(steering).T
+    single = np.array([analysis._srp_phat(x, steering) for x in obs.transpose(1, 0, 2)])
+    atol = 2e-6 if np.complex64 in (obs_type, model_type) else 1e-12
+    np.testing.assert_allclose(packed, single, atol=atol, rtol=0)
+    full = doa_error(truth, model, sources=sources)
+    monkeypatch.setattr(analysis, "_SRP_BLOCK_BYTES", 1)
+    reference = doa_error(truth, model, sources=sources)
+    for key in full:
+        np.testing.assert_array_equal(full[key], reference[key])
+
+
+def test_srp_steering_blocks(monkeypatch):
+    from stl2bem import analysis
+
+    rng = np.random.default_rng(16)
+    p = rng.normal(size=(3, 17, 33)) + 1j * rng.normal(size=(3, 17, 33))
+    s = rng.normal(size=(3, 101, 33)) + 1j * rng.normal(size=(3, 101, 33))
+    band = np.ones(33, bool)
+    monkeypatch.setattr(analysis, "_SRP_BLOCK_BYTES", 128 * 1024)
+    rows = analysis._direction_scores(p, np.arange(17), band, s, "srp-phat")
+    for i, scores in rows:
+        np.testing.assert_allclose(scores, analysis._srp_phat(p[:, i], s), atol=1e-12)
+
+
+def test_srp_unresolved_source(table):
+    t = load_table(table, elevations=0)
+    model = free_field(t)
+    t.p[:, 3] = 0
+    with pytest.raises(ValueError, match="source 3"):
+        doa_error(t, model, sources=[2, 3, 4])
+
+
+def test_srp_tied_directions(table):
+    t = load_table(table, elevations=0)
+    model = t.select(doa=[1, 3, 6, 7])
+    model.p[:, 0] = model.p[:, 2]
+    result = doa_error(t, model, sources=[6, 3, 6])
+    np.testing.assert_array_equal(result["estimate"], model.doa[[0, 1, 0]])
+    np.testing.assert_array_equal(result["ambiguous"], [True, False, True])
+    np.testing.assert_allclose(result["angle_bounds"], [[0, 150], [0, 0], [0, 150]], atol=1e-5)
+
+
+@pytest.mark.parametrize("method", ["srp-phat", "music"])
+def test_mirror_directions(table, method):
+    from stl2bem.analysis import summarize
+
+    source = load_table(table)
+    source.positions[:, 2] = .036
+    grid = bem.direction_grid([0., 90., 180.], [-45., 0., 45.])
+    model = free_field(source, doa=grid)
+    truth = model.select(doa=[0, 1, 2])
+    for order in (1, -1):
+        result = doa_error(truth, model.select(doa=slice(None, None, order)), method=method,
+                           search="full")
+        np.testing.assert_array_equal(result["ambiguous"], [True, False, True])
+        np.testing.assert_allclose(result["angle_bounds"], [[0, 90], [0, 0], [0, 90]], atol=1e-9)
+        np.testing.assert_allclose(result["elevation_bounds"], [[0, 90], [0, 0], [-90, 0]],
+                                   atol=1e-9)
+        expected = [0, 0, -90] if order == 1 else [90, 0, 0]
+        np.testing.assert_allclose(result["elevation_error"], expected, atol=1e-9)
+        assert "2 of 3 with tied directions" in summarize(result)
+    other = free_field(source, doa=grid)
+    other.p[0] *= np.exp(1j * np.linspace(0., .001, len(grid)))[:, None]
+    result = doa_error(other, other, method=method, search="full")
+    assert not result["ambiguous"].any()
+    np.testing.assert_allclose(result["angle_bounds"], 0, atol=1e-9)
+
+
+def test_tied_pole_and_repeated_sources(table):
+    t = load_table(table, band=(500, 1500))
+    out = doa_error(t, t, sources=[0, 3, 3, -1])
+    assert out["ambiguous"].all()
+    np.testing.assert_allclose(out["angle_bounds"], [[0, 180]] * 4, atol=1e-9)
+    upper = t.select(doa=t.doa[:, 2] >= 0.)
+    out = doa_error(t, upper, sources=[2])
+    assert not out["ambiguous"].any()
+    np.testing.assert_allclose(out["angle_bounds"], 0., atol=1e-9)
+    empty = doa_error(t, upper, sources=[])
+    assert empty["angle_bounds"].shape == (0, 2) and not empty["ambiguous"].size
+    assert empty["elevation_bounds"].shape == (0, 2)
+    assert empty["elevation_error"].shape == (0,)
+
+
+@pytest.mark.parametrize("option, value", [
+    ("method", "invalid"), ("search", "invalid"), ("sources", [0.5]),
+    ("sources", [[0, 1]]), ("sources", [True, False]),
+])
+def test_doa_options(table, option, value):
+    t = load_table(table)
+    with pytest.raises(ValueError, match=option):
+        doa_error(t, t, **{option: value})
+
+
+def test_periodic_interpolation(table):
+    t = free_field(load_table(table), doa=bem.direction_grid(np.arange(0, 360, 10)))
+    t.doa = t.doa.astype(np.float32)
+    order = np.arange(1, t.p.shape[1], 2)[::-1]
+    ring = t.select(doa=order)
+    az = np.arange(10., 360., 20.)
+    p = ring.interpolate_azimuths(az)
+    np.testing.assert_allclose(p.p, ring.p[:, ::-1], rtol=0, atol=1e-14)
+    np.testing.assert_array_equal(p.freqs, t.freqs)
+    np.testing.assert_array_equal(p.positions, t.positions)
+    assert p.attrs["azimuth_step_deg"] == 20.
+    assert "azimuth_step_deg" not in t.attrs
+    mid = ring.interpolate_azimuths([360., -20., 0., 340.])
+    np.testing.assert_array_equal(mid.p[:, :2], mid.p[:, 2:])
+    np.testing.assert_allclose(mid.p[:, 0, 1], t.p[:, 0, 1], atol=1e-3)
+    np.testing.assert_allclose(mid.p[:, 1, 1], t.p[:, 34, 1], atol=1e-3)
+    np.testing.assert_array_equal(mid.p[:, :, 0], 1.)
+
+
+def test_interpolate_point_sources(table):
+    grid = bem.direction_grid(np.tile([0, 90, 180, 270], 2), 30)
+    t = load_table(table, elevations=0).select(doa=slice(8))
+    t.doa = grid
+    t.sources = grid * np.repeat([1., 2.], 4)[:, None]
+    t = free_field(t)
+    with pytest.raises(ValueError, match="multiple ranges"):
+        t.interpolate_azimuths(90, 30)
+    p = t.interpolate_azimuths(90, 30, distance=2.)
+    np.testing.assert_allclose(p.p[:, 0], t.p[:, 5])
+    np.testing.assert_allclose(p.sources[0], t.sources[5])
+
+
+def test_incomplete_azimuths(table):
+    t = load_table(table, elevations=0)
+    for ids in [[0, 3, 6], [0, 3, 6, 6], [0, 3, 6, 10], np.arange(11)]:
+        with pytest.raises(ValueError, match="four directions|full circle"):
+            t.select(doa=ids).interpolate_azimuths(0)
+    with pytest.raises(ValueError, match="poles"):
+        load_table(table).interpolate_azimuths(0, 90)
+    with pytest.raises(ValueError, match="azimuths"):
+        t.interpolate_azimuths([np.nan])
+
+
+def test_interpolate_directions(table, monkeypatch):
+    from stl2bem import analysis
+
+    monkeypatch.setattr(analysis, "_SPLINE_BLOCK_BYTES", 1)
+    a = np.arange(15., 360., 30.)
+    z = np.array([-90., -46., -15., 10., 41., 65., 90.])
+    t = load_table(table)
+    t.attrs["c_sound"] = 332.
+    body = free_field(t, doa=bem.direction_grid(a, z))
+    body = body.select(doa=np.random.default_rng(31).permutation(len(body.doa)))
+    out = body.interpolate_directions([85., 0., 360., -15.], [48., -90., -11., 90.])
+    expected = free_field(t, doa=bem.direction_grid([85., 0., 360., -15.], [48., -90., -11., 90.]))
+    np.testing.assert_allclose(out.doa, expected.doa)
+    np.testing.assert_allclose(out.p, expected.p, atol=2e-14, rtol=0)
+    np.testing.assert_allclose(out.attrs["elevation_nodes_deg"], z)
+    np.testing.assert_array_equal(out.freqs, t.freqs)
+    np.testing.assert_array_equal(out.positions, t.positions)
+    assert out.attrs["free_field_normalized"] and out.sources is None
+    assert "elevation_nodes_deg" not in t.attrs
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_interpolate_directions_stored_values(table, normalize):
+    rng = np.random.default_rng(74)
+    a = np.arange(0, 360, 15)
+    z = np.arange(-75, 76, 15)
+    t = free_field(load_table(table), doa=bem.direction_grid(a, z))
+    t.doa = t.doa.astype(np.float32).astype(float)
+    t.p *= rng.random(t.p.shape) + 1j*rng.random(t.p.shape)
+    selected = t.select(doa=np.arange(len(t.doa))[::-1])
+    out = selected.interpolate_directions(a, z, normalize=normalize)
+    np.testing.assert_array_equal(out.p, t.p)
+    single = selected.interpolate_directions(90., 45., normalize=normalize)
+    np.testing.assert_array_equal(single.p, t.p[:, [6 * len(z) + 8]])
+    if not normalize:
+        test = selected.interpolate_directions([20, 40, 110], -15, normalize=False)
+        ring = selected.interpolate_azimuths([20, 40, 110], -15)
+        np.testing.assert_allclose(test.p, ring.p, atol=1e-13)
+
+
+def test_interpolate_direction_ranges(table):
+    grid = bem.direction_grid(np.arange(0., 360., 30.), [-60., -20., 0., 20., 60.])
+    t = free_field(load_table(table), doa=np.tile(grid, (2, 1)))
+    t.sources = t.doa * np.repeat([1., 2.], len(grid))[:, None]
+    model = free_field(t)
+    with pytest.raises(ValueError, match="multiple ranges"):
+        model.interpolate_directions([10, 100], 15.)
+    with pytest.raises(ValueError, match="Nearest distance"):
+        model.interpolate_directions(0, 0, distance=.5)
+    part = model.interpolate_directions([10., 100.], [15., -35.], distance=2.)
+    np.testing.assert_allclose(part.sources, 2*part.doa, rtol=0, atol=1e-14)
+    np.testing.assert_allclose(part.p, free_field(part).p, rtol=1e-13)
+
+
+def test_incomplete_direction_grid(table):
+    t = load_table(table)
+    with pytest.raises(ValueError, match="four elevations"):
+        t.interpolate_directions(0, 0)
+    grid = bem.direction_grid([0, 90, 180, 270], [-45, 0, 45, 90])
+    x = free_field(t, doa=grid)
+    with pytest.raises(ValueError, match="sampled range"):
+        x.interpolate_directions(0, -46)
+    with pytest.raises(ValueError, match="at least four directions"):
+        x.select(doa=slice(1, None)).interpolate_directions(90, -22.5)
+    with pytest.raises(ValueError, match="normalize"):
+        x.interpolate_directions(0, 0, normalize=1)
+    with pytest.raises(ValueError, match="point sources"):
+        x.interpolate_directions(0, 0, distance=1.)
+    x.p[:, -1] = -x.p[:, -1]
+    with pytest.raises(ValueError, match="conflicting pressures"):
+        x.interpolate_directions(90, 90)
+
+
+def test_angles_for_stored_directions(table):
+    t = load_table(table, elevations=0, band=(500., 1500.))
+    np.testing.assert_array_equal(angle_between(t.doa, t.doa), 0.)
+    np.testing.assert_array_equal(angle_between(t.doa, -t.doa), 180.)
+    np.testing.assert_array_equal(doa_error(t, t, search="full")["angle"], 0.)
+    a = np.deg2rad(1e-8)
+    pairs = np.array([[np.cos(a), np.sin(a), 0.], [-np.cos(a), np.sin(a), 0.]])
+    np.testing.assert_allclose(angle_between([1., 0., 0.], pairs), [1e-8, 180. - 1e-8],
+                               atol=1e-13, rtol=0)
+    with pytest.raises(ValueError, match="nonzero"):
+        angle_between(np.zeros(3), pairs)
+
+
+def test_music_null_vectors(table):
+    t = load_table(table, elevations=0, band=(500, 500))
+    silent = load_table(table, elevations=0, band=(500, 500))
+    silent.p.fill(0)
+    with pytest.raises(ValueError, match="direction"):
+        doa_error(silent, t, method="music", sources=[0])
+    x = np.array([[1.], [2.], [1.]])
+    s = np.array([[0., 1., 1.], [0., 1., 0.], [0., 1., 0.]])[:, :, None]
+    scores = _music(x, s)
+    assert scores[0] == 0 and scores.argmax() == 1
+    np.testing.assert_array_equal(_music(x * 0, s), np.zeros(3))
+    np.testing.assert_array_equal(_music(x, s * 0), np.zeros(3))
+    np.testing.assert_array_equal(_music(np.c_[x, x * 0], np.repeat(s, 2, axis=2)), scores)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_music_matches_noise_subspace(dtype):
+    rng = np.random.default_rng(9)
+    x = (rng.normal(size=(5, 7)) + 1j * rng.normal(size=(5, 7))).astype(dtype)
+    a = (rng.normal(size=(5, 13, 7)) + 1j * rng.normal(size=(5, 13, 7))).astype(dtype)
+    expected = np.zeros(13)
+    for j in range(7):
+        column = x[:, j:j + 1].astype(complex)
+        _, vectors = np.linalg.eigh(column @ column.conj().T)
+        steering = a[:, :, j].astype(complex)
+        steering /= np.linalg.norm(steering, axis=0)
+        noise = vectors[:, :-1].conj().T @ steering
+        score = 1. / (np.linalg.norm(noise, axis=0)**2 + 1e-12)
+        expected += score / score.max()
+    np.testing.assert_allclose(_music(x, a), expected, rtol=1e-13)
 
 
 def test_partial_read(table, monkeypatch):
@@ -182,3 +472,188 @@ def test_nonfinite_receiver(tmp_path):
     with pytest.raises(ValueError, match="receiver"):
         bem.write_free_field([receiver], np.eye(3), [500], path)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+@pytest.mark.parametrize("method", ["music", "srp-phat"])
+def test_band_endpoint(tmp_path, dtype, method):
+    from stl2bem.analysis import azimuth_ring
+
+    path = tmp_path / "ring.h5"
+    freqs = np.fft.rfftfreq(24, 1 / 16000)
+    bem.write_free_field(.1 * azimuth_ring(4), azimuth_ring(12), freqs, path, verbose=False)
+    with h5py.File(path, "r+") as f:
+        np.testing.assert_array_equal(f["freqs"][:], freqs)
+        if dtype == "f4":
+            del f["freqs"]
+            f["freqs"] = freqs.astype(dtype)
+    band = (freqs[1], freqs[1])
+    t = load_table(path)
+    part = load_table(path, band=band)
+    np.testing.assert_array_equal(part.p, t.p[:, :, 1:2])
+    e = doa_error(t, free_field(t), band=band, method=method)
+    np.testing.assert_allclose(e["azimuth_error"], 0., atol=1e-5)
+    with pytest.raises(ValueError, match="direction"):
+        doa_error(t, t, band=(0, 0), method=method)
+
+
+def test_free_field_sound_speed(tmp_path):
+    path = tmp_path / "free.h5"
+    bem.write_free_field([[.1, 0, 0]], np.eye(3), [4000], path, c=330, verbose=False)
+    t = load_table(path)
+    u = free_field(t)
+    assert u.attrs["c_sound"] == 330
+    np.testing.assert_allclose(u.p, t.p, atol=2e-6)
+    assert abs(free_field(t, c=343).p - t.p).max() > .1
+
+
+@pytest.mark.parametrize("grid", [np.fft.fftfreq(5, 1/2000), [np.nan], [np.inf], [1j], [], [[1]]])
+def test_invalid_frequency_grid(tmp_path, grid):
+    path = tmp_path / "table.h5"
+    m = bem.mesh_from_arrays(*box(.1, .1, .1, 1))
+    with pytest.raises(ValueError, match="frequencies"):
+        bem.solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, grid, np.eye(3),
+                        path, panel_indices=[0], backend="numpy", verbose=False)
+    with pytest.raises(ValueError, match="frequencies"):
+        bem.write_free_field([[.1, 0, 0]], np.eye(3), grid, path, verbose=False)
+    assert not path.exists()
+
+
+def test_resume_refuses_other_settings(tmp_path):
+    m = mesh_from_arrays(*icosphere(0.05, 1))
+    kw = dict(receivers=np.array([[0.1, 0.0, 0.0]]), use_chief=False, backend="numpy",
+              verbose=False)
+    doa = np.array([[1.0, 0, 0]])
+    fn = str(tmp_path / "r.h5")
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn, **kw)
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
+                resume=True, **kw)
+    with pytest.raises(ValueError, match="freqs"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 700.0], doa, fn,
+                    resume=True, **kw)
+    with pytest.raises(ValueError, match="formulation"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
+                    resume=True, formulation="burton-miller", **kw)
+    # same shapes, other problem: speed of sound, a moved mesh, the integration rule order
+    with pytest.raises(ValueError, match="speed of sound"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
+                    resume=True, c=340.0, **kw)
+    with pytest.raises(ValueError, match="mesh"):
+        solve_table(m.verts * 1.01, m.tris, m.centroids * 1.01, m.normals, m.areas * 1.0201,
+                    [500.0, 600.0], doa, fn, resume=True, **kw)
+    with pytest.raises(ValueError, match="dyn_quad"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
+                    resume=True, dyn_quad=3, **kw)
+    import h5py
+    with h5py.File(fn, "a") as f:
+        del f.attrs["setup_sha256"]
+    with pytest.raises(ValueError, match="fingerprint"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0, 600.0], doa, fn,
+                    resume=True, **kw)
+
+
+def test_load_checks_only_selected_frequencies(tmp_path):
+    import h5py
+
+    path = tmp_path / "partial.h5"
+    with h5py.File(path, "w") as f:
+        f["p"] = np.ones((1, 1, 3), np.complex64)
+        f["positions"] = np.zeros((1, 3))
+        f["doa_grid"] = [[1., 0., 0.]]
+        f["freqs"] = [0., 500., 1000.]
+    assert load_table(path).p.shape == (1, 1, 3)
+    with h5py.File(path, "r+") as f:
+        f["freq_done"] = [1, 1, 0]
+    assert load_table(path, band=(0., 500.)).p.shape == (1, 1, 2)
+    with pytest.raises(ValueError, match="incomplete.*1000"):
+        load_table(path)
+    with h5py.File(path, "r+") as f:
+        f["freq_done"][2] = 1
+        f["p"][0, 0, 2] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        load_table(path)
+    assert load_table(path, band=(500., 500.)).p.shape == (1, 1, 1)
+
+
+def test_sofa_rejects_incomplete_table(tmp_path):
+    import h5py
+    pytest.importorskip("sofar")
+    from stl2bem.sofa import main
+
+    path = tmp_path / "incomplete.h5"
+    with h5py.File(path, "w") as f:
+        f["p"] = np.zeros((1, 1, 1), np.complex64)
+        f["positions"] = np.zeros((1, 3))
+        f["doa_grid"] = [[1., 0., 0.]]
+        f["freqs"] = [500.]
+        f["freq_done"] = [0]
+    with pytest.raises(SystemExit, match="incomplete.*500"):
+        main([str(path)])
+    assert not path.with_suffix(".sofa").exists()
+
+
+def test_resume_continues_an_interrupted_table(tmp_path):
+    """Resuming preserves completed frequencies and requires the same setup fingerprint.
+    """
+    import h5py
+    m = mesh_from_arrays(*icosphere(0.05, 1))
+    kw = dict(receivers=np.array([[0.1, 0.0, 0.0], [0.0, 0.0, 0.1]]), use_chief=False,
+              backend="numpy", verbose=False, extra_metadata={"setup_sha256": "not the solver's"})
+    doa = np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
+    freqs = [300.0, 500.0, 700.0]
+    full, cut = str(tmp_path / "full.h5"), str(tmp_path / "cut.h5")
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, full, **kw)
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, cut, **kw)
+    with h5py.File(cut, "a") as f:  # interrupted after one frequency
+        assert f.attrs["setup_sha256"] != "not the solver's"
+        f["p"][:, :, 1:] = 0
+        f["freq_done"][1:] = 0
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, cut,
+                resume=True, **kw)
+    assert np.array_equal(load_table(cut).p, load_table(full).p)
+    with pytest.raises(ValueError, match="frequencies"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas,
+                    [300.0, 500.0, 700.0 * (1 + 1e-7)], doa, cut, resume=True, **kw)
+
+
+def test_frequency_chunks_resume(tmp_path):
+    """A large direction grid can be read by receiver and resumed by frequency."""
+    import h5py
+    from stl2bem import spherical_doa_grid
+
+    mesh = mesh_from_arrays(*icosphere(0.05, 0))
+    grid, _, _ = spherical_doa_grid(512, 4)
+    path = tmp_path / "chunked.h5"
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [0., 400., 800.], grid, path)
+    opts = dict(panel_indices=[0, 1], backend="numpy", use_chief=False, verbose=False)
+    solve_table(*args, **opts)
+    with h5py.File(path, "r+") as f:
+        assert f["p"].chunks[-1] == 1
+        expected = f["p"][:]
+        f["freq_done"][1] = 0
+        f["p"][:, :, 1] = np.nan
+    solve_table(*args, resume=True, **opts)
+    np.testing.assert_array_equal(load_table(path).p, expected)
+
+
+def test_sofa_export(tmp_path):
+    """A table written as SOFA (GeneralTF) reads back with the same values, directions and
+    receivers.
+    """
+    sf = pytest.importorskip("sofar")
+    from stl2bem.analysis import Table
+    from stl2bem.sofa import write_sofa
+    rng = np.random.default_rng(1)
+    doa = np.array([[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0], [-0.6, 0, 0.8]])
+    pos = rng.normal(size=(3, 3)) * 0.05
+    freqs = np.array([0.0, 500.0, 1000.0])
+    p = rng.normal(size=(3, 4, 3)) + 1j * rng.normal(size=(3, 4, 3))
+    fn = write_sofa(Table(p, doa, freqs, pos, {"body_id": "test"}), tmp_path / "t.sofa")
+    s = sf.read_sofa(str(fn))
+    assert s.GLOBAL_SOFAConventions == "GeneralTF"
+    assert np.allclose(s.Data_Real + 1j * s.Data_Imag, p.transpose(1, 0, 2))
+    assert np.allclose(s.N, freqs) and np.allclose(s.ReceiverPosition, pos)
+    az, el = np.radians(s.SourcePosition[:, 0]), np.radians(s.SourcePosition[:, 1])
+    assert np.allclose(np.column_stack([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az),
+                                        np.sin(el)]), doa)

@@ -1,0 +1,160 @@
+"""Command-line options and output tables."""
+import numpy as np
+import pytest
+
+from stl2bem.analysis import load_table
+from stl2bem.shapes import icosphere
+
+
+def test_command_line_without_chief_points(tmp_path):
+    """--n_chief 0 solves with the CBIE alone: no CHIEF points in the table."""
+    import h5py
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    v, t = icosphere(0.05, 2)
+    stl, mics = tmp_path / "s.stl", tmp_path / "mics.csv"
+    write_stl(stl, 1000 * v[t])
+    np.savetxt(mics, [[50.0, 0, 0], [0, 50.0, 0]], delimiter=",")
+    main(["--stl", str(stl), "--mics", str(mics), "--units", "mm", "--out", str(tmp_path / "out"),
+          "--backend", "numpy", "--n_chief", "0", "--fs", "2000", "--nfft", "4", "--n_az", "8",
+          "--n_el", "3"])
+    tables = list((tmp_path / "out").glob("*.h5"))
+    assert len(tables) == 1 and "_cbie_" in tables[0].name
+    with h5py.File(tables[0]) as f:
+        assert not bool(f.attrs["use_chief"]) and "chief_points" not in f
+
+
+def test_command_line_needs_units(tmp_path):
+    from stl2bem.run import main
+    with pytest.raises(SystemExit):
+        main(["--stl", str(tmp_path / "x.stl"), "--out", str(tmp_path)])
+
+
+def test_command_line(tmp_path):
+    """The stl2bem command: dry run, then a small solve that writes a readable table."""
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    v, t = icosphere(0.05, 2)
+    stl, mics = tmp_path / "s.stl", tmp_path / "mics.csv"
+    write_stl(stl, 1000 * v[t])
+    np.savetxt(mics, [[50.0, 0, 0], [0, 50.0, 0], [0, 0, -50.0]], delimiter=",")
+    common = ["--stl", str(stl), "--mics", str(mics), "--units", "mm", "--out",
+              str(tmp_path / "out"), "--backend", "numpy", "--n_chief", "8", "--fs", "2000",
+              "--nfft", "4", "--n_az", "8", "--n_el", "3"]
+    main(common + ["--dry_run"])
+    main(common + (["--free_field", "--sofa"] if _has("sofar") else []))
+    tables = sorted((tmp_path / "out").glob("*.h5"))
+    assert tables
+    tab = load_table([t for t in tables if "free_field" not in t.name][0])
+    assert tab.p.shape[0] == 3 and np.isfinite(tab.p).all()
+    if _has("sofar"):
+        assert len(list((tmp_path / "out").glob("*.sofa"))) == 2
+    main(common + ["--source_distance", "0.3", "--free_field"])  # near-field sources
+    near = [t for t in (tmp_path / "out").glob("*_r0.3m_*.h5") if "free_field" not in t.name]
+    assert len(near) == 1
+    tn = load_table(near[0])
+    assert tn.sources is not None and np.allclose(np.linalg.norm(tn.sources, axis=1), 0.3)
+    with pytest.raises(SystemExit):
+        main(common + ["--source_distance", "0.01", "--dry_run"])  # inside the sphere
+
+
+def _has(module):
+    import importlib.util
+    return importlib.util.find_spec(module) is not None
+
+
+def test_command_line_frequencies_are_the_fft_bins_also_for_odd_nfft(tmp_path):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    v, t = icosphere(0.05, 1)
+    stl, mics = tmp_path / "s.stl", tmp_path / "mics.csv"
+    write_stl(stl, 1000 * v[t])
+    np.savetxt(mics, [[50.0, 0, 0], [0, 50.0, 0]], delimiter=",")
+    main(["--stl", str(stl), "--mics", str(mics), "--units", "mm", "--out", str(tmp_path / "out"),
+          "--backend", "numpy", "--no_chief", "--fs", "2000", "--nfft", "5", "--n_az", "4",
+          "--n_el", "3"])
+    tab = load_table(next((tmp_path / "out").glob("*.h5")))
+    assert np.allclose(tab.freqs, [0.0, 400.0, 800.0])
+    with pytest.raises(SystemExit):
+        main(["--stl", str(stl), "--mics", str(mics), "--units", "mm", "--out",
+              str(tmp_path / "out"), "--doa_chunk", "0", "--dry_run"])
+
+
+def test_chief_band_preview_and_table(tmp_path, capsys):
+    import h5py
+    from stl2bem import write_stl
+    from stl2bem.run import main
+
+    v, t = icosphere(.1, 1)
+    body = write_stl(tmp_path / "ball.stl", v[t])
+    args = ["--stl", str(body), "--units", "m", "--backend", "numpy", "--n_receivers", "2",
+            "--frequencies", "500", "930", "1715", "--azimuths", "0", "90",
+            "--out", str(tmp_path), "--chief_band"]
+    main([*args, "--solver", "iterative", "--dry_run"])
+    preview = capsys.readouterr().out
+    assert "GMRES" in preview and "LSQR" in preview
+    assert not list(tmp_path.glob("*.h5"))
+    main(args)
+    path, = tmp_path.glob("*_chief_band_*.h5")
+    with h5py.File(path) as f:
+        cutoff = f.attrs["chief_cutoff_hz"]
+        assert 500 < cutoff < 930 < 1.5 * cutoff < 1715
+        assert 0 < f["chief_weight"][1] < 1
+        np.testing.assert_array_equal(f["chief_active"][:], [0, 1, 1])
+    main(["inspect", str(path), "--frequency", "930"])
+    assert "CHIEF weight: 0." in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="chief_band"):
+        main([*args, "--no_chief", "--dry_run"])
+
+
+def test_interior_bound_uses_the_first_exposed_sample(tmp_path, capsys):
+    import h5py
+    from stl2bem import write_stl
+    from stl2bem.run import main
+
+    v, t = icosphere(.1, 1)
+    mesh = write_stl(tmp_path / "sphere.stl", v[t])
+    path = tmp_path / "sphere.h5"
+    options = ["--stl", str(mesh), "--units", "m", "--backend", "numpy",
+               "--n_receivers", "2", "--azimuths", "0", "90", "180", "--out", str(path)]
+    sweep = ["--frequencies", "500", "1715", "1722"]
+    for flags in (["--no_chief", "--frequencies", "500"], ["--chief_band", *sweep],
+                  ["--formulation", "burton-miller", *sweep]):
+        main([*options, *flags, "--dry_run"])
+        assert "box bound" not in capsys.readouterr().out
+    args = [*options, *sweep, "--precision", "mixed", "--no_chief"]
+    main([*args, "--dry_run"])
+    assert "From 1715 Hz in this sweep" in capsys.readouterr().out
+    assert not path.exists()
+    main(args)
+    capsys.readouterr()
+    with h5py.File(path) as f:
+        assert f.attrs["interior_bound_hz"] == pytest.approx(343 * np.sqrt(3) / .4)
+    main(["inspect", str(path)])
+    assert "From 1715 Hz in this sweep" in capsys.readouterr().out
+
+
+def test_mixed_preview_matches_actual_constraints(tmp_path, capsys):
+    import h5py
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    from stl2bem.shapes import box
+
+    for name, size, expected in [("thin", .004, [b"dc", b"refined", b"refined"]),
+                                 ("thick", .1, [b"dc", b"refined", b"double"])]:
+        verts, tris = box(.1, .1, size, 4)
+        mesh = write_stl(tmp_path / (name + ".stl"), verts[tris])
+        path = tmp_path / (name + ".h5")
+        args = ["--stl", str(mesh), "--units", "m", "--backend", "numpy", "--n_receivers", "1",
+                "--azimuths", "0", "180", "--frequencies", "0", "500", "24000",
+                "--chief_band", "--precision", "mixed", "--out", str(path)]
+        main([*args, "--dry_run"])
+        preview = capsys.readouterr().out
+        assert ("zero at every requested frequency" in preview) == (name == "thin")
+        assert f"LU refinement {expected.count(b'refined')}, QR refinement 0" in preview
+        assert f"double precision {expected.count(b'double')}" in preview
+        main(args)
+        with h5py.File(path) as f:
+            assert list(f["direct_method"]) == expected
+        main([*args, "--solve_per", "direction", "--dry_run"])
+        assert "LU refinement 0, QR refinement 0, double precision 2" in capsys.readouterr().out
