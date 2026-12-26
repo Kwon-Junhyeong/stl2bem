@@ -224,10 +224,15 @@ and S was taken as on a convex edge, [method.md](method.md#discretization)); whe
 
 ## CHIEF points
 
-A rigid sphere (a = 0.15 m) is the hardest case for CHIEF: its interior eigenvalue at a zero of j_l is
-(2l + 1)-fold degenerate, and each CHIEF row removes at most one direction of the null space. Surface error against
-the exact solution (corrected microphones at 128-256 points, 4 plane waves), largest within ±0.02-0.04 in ka of each
-irregular frequency of the mesh:
+The placement tests below used full-weight interior equations. They assess the
+number and placement of interior points. The [frequency-dependent rule](method.md#frequency-dependent-chief-weights)
+changes their weight and was not used in these tests.
+
+For a rigid sphere of radius 0.15 m, the interior eigenvalue at a zero of $j_l$
+has multiplicity $2l+1$. Each CHIEF row removes at most one direction of the
+null space. The table gives the largest surface error against the exact solution
+within a window of ±0.02 to ±0.04 in $ka$ around each irregular frequency of
+the mesh. The tests used 128 to 256 surface receivers and four plane waves.
 
 | CHIEF points | ka ≤ 10, multiplicity ≤ 11 (5,120 elements) | ka 13.9-18.4, multiplicity 19-27 (20,480 elements) |
 |---|---|---|
@@ -261,7 +266,7 @@ the discrete irregular frequencies, five placement seeds):
 | two 0.16 m cubes and a bar, 2 × 6-fold (5.9) | 20 | 0.96-1.15 % | 0.94 % | 0.99 % | 160 % |
 | two 0.16 m cubes and a bar, 2 × 9-fold (9.8) | 20-21 | **4.3-6.9 %** | 1.61 % | 5.3 % | 167 % |
 
-The errors of 0.9-1.6 % are the difference between the two formulations on these meshes. The automatic count fails on
+The errors of 0.9-1.6 % measure the difference between the two formulations on these meshes. The automatic count fails on
 the body with two thick parts, whose eigenvalues coincide: it follows the depth of one part. 40 points gave 1.96 %
 there ([method.md](method.md#boundary-integral-equations)). Solving per receiver or per direction changed the tables
 by 2.0-4.5 × 10⁻⁶ of the largest value (1.8 × 10⁻⁵ in the window where the automatic count fails; single precision).
@@ -483,3 +488,54 @@ microphone and per direction) the time estimate is within −7 % to +5 % (dense 
 
 At 1,280 elements fixed costs dominate: the dense time is underestimated by about 60 % (tens of milliseconds), the
 iterative time from the iteration model overestimated by about 10 %, and the GPU memory overestimated by 0.5 GB (the 0.7 GB constant for the context and libraries; 0.18 GB measured).
+
+#### Mixed precision GMRES
+
+The [housing](../examples/array/housing.stl) has 944 triangles and
+[four surface microphones](../examples/array/mics.csv). At 725, 780.5 and 800 Hz,
+each microphone received 12 plane waves at each of three elevations
+(−45°, 0° and 45°). All three solves used the same surface equations without
+interior points. The reference was a double precision direct solve on the CPU.
+
+| GMRES precision | Largest relative pressure difference | Largest residual |
+|---|---:|---:|
+| Double | 0.000024% | 9.86 × 10⁻⁹ |
+| Mixed | 0.000084% | 9.45 × 10⁻⁹ |
+
+The pressure difference is the norm of the difference over the 12 azimuths
+divided by the reference norm, maximized over microphones, elevations and
+frequencies. The values are rounded up. This comparison tests the linear
+solver on one mesh. It does not measure discretization error.
+
+From `examples/array`, use these options for all three runs.
+
+```bash
+stl2bem --stl housing.stl --units mm --mics mics.csv --frequencies 725 780.5 800 \
+  --n_az 12 --elevations -45 0 45 --no_chief --integration near --dyn_quad 3 \
+  --backend numpy --solver iterative --tol 1e-8 --precision mixed --out mixed.h5
+```
+
+Repeat with `--precision double --out double.h5`. For the reference, use
+`--solver direct --precision double --out direct.h5`. Compare each iterative
+table with the reference using `stl2bem compare mixed.h5 direct.h5 --maxima`
+or `stl2bem compare double.h5 direct.h5 --maxima`.
+
+#### Iterative GPU products
+
+The estimate counts each pass over the elements and the residual check at the end
+of each GMRES cycle. It excludes the sparse correction for `--integration near`.
+To time a solve locally, use [`--max_frequencies 1`](usage.md#pausing-and-resuming-a-sweep).
+
+A rigid sphere with 5,120 elements and 1, 4, 8 and 16 columns supplied the GPU
+timings for all but the single precision one-point rule. A separate rigid box
+with 8,112 elements tested 3, 11 and 18 columns. Both used an RTX 4060 Ti and
+a wavenumber of 30 rad/m. The table gives the range of estimated / measured
+time minus one for forward and adjoint products on the box. Each measured time
+is the median of four runs after one warm-up.
+
+| Integration | Single precision | Double precision |
+|---|---:|---:|
+| Centroid | −3.9% to +18.6% | −17.4% to +0.1% |
+| Analytic, 1 point | −3.8% to +29.3% | −12.9% to −1.6% |
+| Analytic, 3 points | −15.5% to +0.9% | −4.5% to +2.3% |
+| Analytic, 7 points | −17.2% to −4.4% | −5.9% to −1.8% |
