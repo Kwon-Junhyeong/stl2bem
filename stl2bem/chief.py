@@ -21,6 +21,44 @@ _DIRS = np.array([[0.5121, 0.7043, 0.4919],
 _DIRS /= np.linalg.norm(_DIRS, axis=1, keepdims=True)
 
 
+def _chief_cutoff(verts, c):
+    """Half the first Dirichlet frequency of the axis-aligned bounding box [Hz]."""
+    span = np.ptp(np.asarray(verts, dtype=np.float64), axis=0)
+    if span.shape != (3,) or not np.isfinite(span).all() or np.any(span <= 0):
+        raise ValueError("chief_band requires a finite three-dimensional bounding box")
+    return float(c) * 0.25 * np.linalg.norm(1.0 / span)
+
+
+def _interior_bound(verts, c):
+    """Lower bound on the first interior Dirichlet frequency for a closed body."""
+    try:
+        return 2 * _chief_cutoff(verts, c)
+    except ValueError:
+        return None
+
+
+def _interior_notice(bound, freqs):
+    """Locate samples where the box bound cannot exclude an irregular frequency."""
+    if bound is None or not np.isfinite(bound) or bound <= 0:
+        return None
+    exposed = freqs[freqs >= bound]
+    if not len(exposed):
+        return None
+    return (f"No CHIEF points. From {exposed.min():.6g} Hz in this sweep, the box bound "
+            f"({bound:.6g} Hz) cannot rule out interior resonances. "
+            "Check sharp peaks with CHIEF points or the Burton-Miller formulation.")
+
+
+def _chief_weights(freqs, cutoff):
+    """Raise the row weight smoothly from zero at cutoff to one at 1.5 cutoff."""
+    weights = np.zeros(len(freqs), dtype=np.float64)
+    full = freqs >= 1.5 * cutoff
+    middle = (freqs > cutoff) & ~full
+    weights[full] = 1.
+    weights[middle] = np.sin(np.pi * (freqs[middle] - cutoff) / cutoff) ** 2
+    return weights
+
+
 def _hit_count(origins, d, v0, e1, e2, xp):
     """Moeller-Trumbore: number of triangles crossed by the ray from each origin along d."""
     pv = xp.cross(xp.broadcast_to(d, e2.shape), e2)
