@@ -57,6 +57,7 @@
 - `estimate_cost` accounts for the GMRES basis and its conjugate during the restart cycle.
 - `double_layer_apply` handles empty products and avoids overflow near quadrature nodes.
 - `load_table` and `--resume` check stored convergence flags and residuals.
+- `clean_paths` copies stored adjoint rows with the pressure table.
 
 ## 0.7.1 - 2026-12-25
 
