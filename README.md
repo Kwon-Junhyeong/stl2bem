@@ -26,7 +26,7 @@ See the [validation results][validation] and [data and scripts on Zenodo](https:
 Use Python 3.10 or later. For the [released package](https://pypi.org/project/stl2bem/), run
 `python -m pip install stl2bem`.
 
-The examples below use the [source tree](https://github.com/Kwon-Junhyeong/stl2bem/tree/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce).
+The examples below use the [source tree](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c).
 From the repository root, install the package and enter the example directory.
 
 ```bash
@@ -79,32 +79,32 @@ The level is higher at microphone 1 at 90° and at microphone 4 at 270°.
 
 ![Surface pressure and directional responses of opposite microphones on the smart speaker](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/examples/devices/speaker.gif)
 
-[Run the directivity calculations](https://github.com/Kwon-Junhyeong/stl2bem/tree/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/examples#directivity)
+[Run the directivity calculations](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples#directivity)
 
-[Estimate source azimuth with virtual microphones on a Booster T1 head](https://github.com/Kwon-Junhyeong/stl2bem/tree/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/examples#booster-t1-head)
+[Estimate source azimuth with virtual microphones on a Booster T1 head](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples#booster-t1-head)
 
 ## Documentation
 
-- [Command line and Python](https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/docs/usage.md) and [examples for arrays and cavities][models]
-- [Boundary element method](https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/docs/method.md) and [performance benchmarks](https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/docs/validation.md#performance)
-- [Tests](https://github.com/Kwon-Junhyeong/stl2bem/tree/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/tests) and [changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/CHANGELOG.md)
+- [Command line and Python](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md) and [examples for arrays and cavities][models]
+- [Boundary element method](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/method.md) and [performance benchmarks](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/validation.md#performance)
+- [Tests](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/tests) and [changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/CHANGELOG.md)
 
 ## Citation
 
 Kwon, J. *stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries.*
 Zenodo. [doi:10.5281/zenodo.24376763](https://doi.org/10.5281/zenodo.24376763).
-See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/CITATION.cff) for citation metadata.
+See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/CITATION.cff) for citation metadata.
 
 ## License
 
 [MIT](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/LICENSE)
 
-[housing]: https://github.com/Kwon-Junhyeong/stl2bem/tree/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/examples#microphone-array
-[models]: https://github.com/Kwon-Junhyeong/stl2bem/tree/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/examples#arrays-and-cavities
-[extras]: https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/docs/usage.md#optional-packages
-[validation]: https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/docs/validation.md
-[materials]: https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/docs/usage.md#surface-materials
-[output]: https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/docs/usage.md#output
-[cad]: https://github.com/Kwon-Junhyeong/stl2bem/blob/daeeb5ff85b2a3f29a47ac337dab1ef18c2933ce/docs/usage.md#preparing-cad
+[housing]: https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples#microphone-array
+[models]: https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples#arrays-and-cavities
+[extras]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md#optional-packages
+[validation]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/validation.md
+[materials]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md#surface-materials
+[output]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md#output
+[cad]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md#preparing-cad
 [stl]: https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/examples/array/housing.stl
 [mics]: https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/examples/array/mics.csv
