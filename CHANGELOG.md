@@ -17,6 +17,11 @@
 - STL errors identify the input triangles at a defective edge or surface intersection.
 - `Table.impulse_response` returns the time axis and real impulse responses
   for a uniformly spaced frequency grid starting at 0 Hz.
+- `join_frequencies` combines pressure tables from separate frequency bands in memory.
+- `stl2bem compare --phase_step` measures differences in phase change between
+  successive frequencies.
+- `stl2bem compare --second_reference` and `compare_tables(second_reference=...)`
+  compare all three pairs of pressure tables at the same frequencies and directions.
 - `Table.interpolate_azimuths` estimates complex pressures between equally spaced
   directions at one elevation and source distance.
 - `--max_frequencies` limits new solves in a sweep. Continue from the saved
@@ -35,6 +40,10 @@
   Use `--csv` or `write_csv` to export them.
 - `inspect --spectrum` and `Table.azimuth_rms` give the RMS pressure over azimuth
   at each frequency for a selected elevation.
+- `stl2bem compare` and `compare_tables` report pressure, level and phase differences
+  by frequency, microphone and elevation. Use `--maxima` or `maxima=True` to locate
+  the source of each largest difference. Select a single microphone and elevation
+  with `--microphone` and `--elevation`.
 - `--precision mixed` refines rigid adjoint solves with single precision LU factors
   or GPU QR factors when CHIEF equations are active. `inspect --progress` reports
   the method at each frequency and any double precision retries.
