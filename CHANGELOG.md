@@ -4,6 +4,8 @@
 
 ### Added
 
+- GMRES supports single precision products with double precision residual checks
+  for rigid bodies (`--solver iterative --precision mixed`).
 - STL errors identify the input triangles at a defective edge or surface intersection.
 - `--integration near` corrects the leading dynamic term of the double layer
   for closely spaced surfaces. Both direct and iterative solves support it.
