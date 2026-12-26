@@ -533,11 +533,12 @@ def test_impedance_products(monkeypatch, order, compiled):
 
 @pytest.mark.parametrize("krylov", ["lsqr", "gmres"])
 @pytest.mark.parametrize("adjoint", [False, True])
-def test_iterative_impedance_table(tmp_path, krylov, adjoint):
+@pytest.mark.parametrize("integration", ["analytic", "near"])
+def test_iterative_impedance_table(tmp_path, krylov, adjoint, integration):
     path = tmp_path / "iter_impedance.h5"
     m = mesh_from_arrays(*icosphere(.1, 1))
     rec, weights, _ = surface_receivers(m.verts[:3], m, verbose=False)
-    opts = dict(adjoint=adjoint, dyn_quad=1, use_chief=krylov == "lsqr",
+    opts = dict(adjoint=adjoint, dyn_quad=1, use_chief=krylov == "lsqr", integration=integration,
                 receivers=rec, receiver_elements=weights)
     if krylov == "gmres":
         opts.update(sources=.5 * DOA, normalized_admittance=BETA)

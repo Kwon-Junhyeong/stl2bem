@@ -187,7 +187,8 @@ def test_gpu_tables_match_cpu(tmp_path, formulation):
     from stl2bem import chief_points, solve_table, spherical_doa_grid, surface_receivers
     from stl2bem.analysis import load_table
     m = _box()
-    rec, w, _ = surface_receivers(m.verts[[0, 7, 30, 55]] * 1.0, m, verbose=False)
+    pts = np.vstack([m.verts[[0, 7, 30, 55]], m.centroids[[4, 16]]])
+    rec, w, _ = surface_receivers(pts, m, verbose=False)
     doa = spherical_doa_grid(12, 5)[0]
     kw = dict(receivers=rec, receiver_elements=w, precision="double", verbose=False,
               formulation=formulation,
@@ -210,7 +211,8 @@ def test_gpu_single_precision_against_cpu_double(tmp_path):
     from stl2bem import chief_points, solve_table, spherical_doa_grid, surface_receivers
     from stl2bem.analysis import load_table
     m = _box()
-    rec, w, _ = surface_receivers(m.verts[[0, 7, 30, 55]] * 1.0, m, verbose=False)
+    pts = np.vstack([m.verts[[0, 7, 30, 55]], m.centroids[[4, 16]]])
+    rec, w, _ = surface_receivers(pts, m, verbose=False)
     doa = spherical_doa_grid(24, 7)[0]
     kw = dict(receivers=rec, receiver_elements=w, verbose=False,
               doa_chunk=50,  # several direction blocks
@@ -239,6 +241,8 @@ def test_in_place_qr_solves_a_vector():
 @pytest.mark.parametrize("real, integration, dyn_quad", [(np.float32, "analytic", 1),
                                                          (np.float32, "analytic", 7),
                                                          (np.float64, "analytic", 3),
+                                                         (np.float32, "near", 1),
+                                                         (np.float64, "near", 3),
                                                          (np.float32, "centroid", 1)])
 def test_fused_products_match_the_assembled_matrix(real, integration, dyn_quad):
     """The matrix-free kernels (A X and A^H Y, entries evaluated on the fly) against the matrix of
@@ -356,3 +360,112 @@ def test_gmres_on_the_gpu_matches_the_direct_cbie(tmp_path):
         with h5py.File(fn) as f:
             assert ((f["solver_krylov"][:] == b"gmres").all()
                     and (f["solver_chief_residual"][:] < 1e-2).all())
+
+
+def test_mixed_precision_adjoint():
+    import cupy as cp
+    rng = np.random.default_rng(78)
+    a = rng.standard_normal((90, 90, 2)).view(complex)[:, :, 0] + 12 * np.eye(90)
+    t = rng.standard_normal((3, 90, 2)).view(complex)[:, :, 0]
+    t[0] *= 1e-6
+    w, steps, ratio = Backend("cupy")._refine_adjoint(cp.asarray(a, order="F"), cp.asarray(t))
+    assert 0 < steps <= 6 and ratio <= 1e-11
+    residual = np.linalg.norm(cp.asnumpy(w) @ a - t, axis=1) / np.linalg.norm(t, axis=1)
+    assert residual.max() <= 1.01e-11
+
+
+@pytest.mark.parametrize("extra", [1, 17, 128])
+def test_qr_refinement_minimum_norm(extra):
+    import cupy as cp
+
+    rng = np.random.default_rng(32)
+    a = rng.normal(size=(64 + extra, 64, 2)).view(complex)[:, :, 0]
+    t = rng.normal(size=(4, 64, 2)).view(complex)[:, :, 0]
+    t[0] = 0
+    t[1] *= 1e-6
+    original = cp.asarray(a, order="F")
+    w, steps, ratio = Backend("cupy")._refine_adjoint(original, cp.asarray(t))
+    assert w is not None and 0 < steps <= 6 and ratio <= 1e-11
+    np.testing.assert_array_equal(cp.asnumpy(original), a)
+    target = np.linalg.lstsq(a.T, t.T, rcond=None)[0].T
+    actual = cp.asnumpy(w)
+    np.testing.assert_array_equal(actual[0], np.zeros(len(a)))
+    error = np.linalg.norm(actual[1:] - target[1:], axis=1)
+    assert np.all(error < 1e-9 * np.linalg.norm(target[1:], axis=1))
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_mixed_gpu_chief_transition(tmp_path, monkeypatch, retry):
+    import h5py
+    from stl2bem import load_table, mesh_from_arrays, solve_table
+    from stl2bem.shapes import icosphere
+
+    mesh = mesh_from_arrays(*icosphere(.1, 2))
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [0, 500, 900, 1715], np.eye(3))
+    options = dict(backend="cupy", panel_indices=[0, 20], adjoint=True, verbose=False,
+                   chief_band=True, chief_points=[[0., 0., 0.], [.02, 0., .01]])
+    ref = tmp_path / "double.h5"
+    path = tmp_path / "mixed.h5"
+    solve_table(*args, ref, precision="double", **options)
+    if retry:
+        trial = Backend._refine_adjoint
+
+        def fail_qr(self, a, t):
+            if a.shape[0] > a.shape[1]:
+                return None, 1, np.inf
+            return trial(self, a, t)
+
+        monkeypatch.setattr(Backend, "_refine_adjoint", fail_qr)
+    solve_table(*args, path, precision="mixed", **options)
+    method = b"qr_retry" if retry else b"qr"
+    with h5py.File(path) as f:
+        assert list(f["direct_method"]) == [b"dc", b"refined", method, method]
+        assert 0 < f["chief_weight"][2] < 1 and f["chief_weight"][3] == 1
+        times = f["frequency_seconds"][:]
+    np.testing.assert_allclose(load_table(path).p, load_table(ref).p, rtol=1e-6, atol=1e-7)
+    solve_table(*args, path, precision="mixed", resume=True, **options)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["frequency_seconds"][:], times)
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_mixed_gmres_residual(tmp_path, adjoint):
+    import h5py
+    from stl2bem import load_table, solve_table
+
+    m = _box(5)
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [550, 725], np.eye(3))
+    options = dict(backend="cupy", solver="iterative", adjoint=adjoint, tol=1e-9,
+                   integration="near", dyn_quad=3, panel_indices=[4, 19], use_chief=False,
+                   verbose=False)
+    path, ref = tmp_path / "mixed.h5", tmp_path / "double.h5"
+    solve_table(*args, ref, precision="double", **options)
+    solve_table(*args, path, precision="mixed", **options)
+    with h5py.File(path) as f:
+        assert np.all(f["solver_single_products"][:] > 0)
+        assert np.all(f["solver_residual"][:] <= options["tol"])
+        assert np.all(f["solver_krylov"][:] == b"gmres")
+    np.testing.assert_allclose(load_table(path).p, load_table(ref).p, rtol=2e-6, atol=2e-7)
+
+
+@pytest.mark.parametrize("solver, precision", [
+    ("direct", "single"), ("direct", "double"), ("direct", "mixed"), ("iterative", "mixed"),
+])
+def test_saved_receiver_rows(tmp_path, solver, precision):
+    import stl2bem as bem
+
+    mesh = _box(3)
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, [0, 500, 980])
+    settings = dict(panel_indices=[0, 4, 11], precision=precision, solver=solver,
+                    integration="near", dyn_quad=3, backend="cupy", verbose=False, tol=1e-8,
+                    chief_points=np.array([[.02, .01, 0.]]), use_chief=solver == "direct")
+    cached, separate = tmp_path / "saved.h5", tmp_path / "separate.h5"
+    az, el = [12, 47, 161], [-20, 60]
+    bem.solve_table(*args, np.eye(3)[:1], cached, save_adjoint=True, **settings)
+    bem.solve_table(*args, bem.direction_grid(az, el), separate, adjoint=True, **settings)
+    reference = bem.load_table(separate)
+    for backend in ("cupy", "numpy"):
+        actual = bem.evaluate_directions(cached, az, el, backend=backend, doa_chunk=2)
+        atol = 3e-6 if precision == "single" else 2e-7
+        np.testing.assert_allclose(actual.p, reference.p, rtol=0, atol=atol)
