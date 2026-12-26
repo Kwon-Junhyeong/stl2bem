@@ -39,8 +39,11 @@
 - Surface receivers require analytic integration and a positive evaluation height.
 - Automatic placement and `snap` reject requests for more receivers than elements.
   `--receivers field` requires microphone coordinates outside the body.
+- `solve_table` and `write_free_field` reject negative or non-finite frequencies
+  and store frequencies and microphone coordinates in double precision.
 - `estimate_cost` accounts for the GMRES basis and its conjugate during the restart cycle.
 - `double_layer_apply` handles empty products and avoids overflow near quadrature nodes.
+- `load_table` and `--resume` check stored convergence flags and residuals.
 
 ## 0.7.1 - 2026-12-25
 
