@@ -26,11 +26,15 @@
   directions at one elevation and source distance.
 - `--max_frequencies` limits new solves in a sweep. Continue from the saved
   table with `--resume`.
+- `stl2bem --max_edge` and `simulate(max_edge=...)` subdivide a closed STL before
+  solving. `--max_triangles` limits the size of an STL or STEP mesh.
 - `--integration near` corrects the leading dynamic term of the double layer
   for closely spaced surfaces. Both direct and iterative solves support it.
 - `stl2bem-prep --solid` merges closed STL parts by testing voxel centres.
   For a single shell, it checks for splits and changes in the number of through holes.
 - `stl2bem-prep --air_path` checks that a straight line through a passage stays in air.
+- `simulate` accepts a CAD model and microphone coordinates and returns a pressure table.
+  Use `Table.response` to select a source angle and frequency, or `Table.level_db` for relative levels.
 - `mesh_from_step` and `--step` mesh a solid or separate bodies in one STEP file.
   `--min_circle_segments` sets a lower bound on the number of segments per circular edge.
   `stl2bem-prep --target_edge` saves the surface as STL.
