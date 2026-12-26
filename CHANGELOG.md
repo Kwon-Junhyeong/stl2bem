@@ -18,6 +18,8 @@
 
 ### Changed
 
+- Iterative solve times in `estimate_cost` and `--dry_run` account for GPU
+  precision, quadrature and the residual check in each GMRES cycle.
 - `mesh_from_arrays` orients closed components separately. Pressures can change
   for meshes with reversed shells.
 - Automatic CHIEF placement checks the distance to the nearest triangle surface.
@@ -32,6 +34,7 @@
 - Surface receivers require analytic integration and a positive evaluation height.
 - Automatic placement and `snap` reject requests for more receivers than elements.
   `--receivers field` requires microphone coordinates outside the body.
+- `estimate_cost` accounts for the GMRES basis and its conjugate during the restart cycle.
 - `double_layer_apply` handles empty products and avoids overflow near quadrature nodes.
 
 ## 0.7.1 - 2026-12-25
