@@ -5,6 +5,9 @@
 ### Added
 
 - STL errors identify the input triangles at a defective edge or surface intersection.
+- `mesh_from_step` and `--step` mesh a solid or separate bodies in one STEP file.
+  `--min_circle_segments` sets a lower bound on the number of segments per circular edge.
+  `stl2bem-prep --target_edge` saves the surface as STL.
 - `receiver_projections` reports the nearest surface position and distance for each
   microphone and flags ties between distinct positions.
 
