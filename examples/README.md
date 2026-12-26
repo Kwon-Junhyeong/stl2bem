@@ -1,12 +1,14 @@
 # Examples
 
-Run the [quick start](../README.md#quick-start) in `examples/array`. Run the other
-scripts from the repository root unless a command changes directory.
+Run the [quick start](../README.md#quick-start) and the microphone spacing example
+in `examples/array`. Run scripts with paths starting in `examples/` from the repository root.
 
 | Task | Example |
 |---|---|
 | Compute a first transfer function | [Four microphones on a ported housing](#microphone-array) |
-| Compare microphone positions | [Robot head and circular array](#directivity) |
+| Compare microphone positions | [Two row spacings on the same housing](#microphone-spacing) |
+| Estimate azimuth with a head model | [Booster T1 with virtual microphones](#booster-t1-head) |
+| Compare directivity patterns | [Robot head and circular array](#directivity) |
 | Model a narrow opening | [Slotted enclosure and coupled cavities](#arrays-and-cavities) |
 | Assign surface impedance | [Absorptive pad](../docs/usage.md#absorptive-pad-example) with a [Python example](pad/run.py) |
 | Inspect surface pressure | [Six CAD models](#gallery-models) |
@@ -18,28 +20,71 @@ scripts from the repository root unless a command changes directory.
 The [STL mesh](array/housing.stl) and [microphone positions](array/mics.csv) are the inputs
 to the [quick start](../README.md#quick-start). The microphone numbers follow the CSV row order.
 
-For a 2 kHz plane wave from +x (0°), the pressure magnitudes at microphones 1 and 2
-are **0.904** and **1.034** relative to the incident pressure at the housing centre.
-The seven elevations run from −90° to 90° for each azimuth. The slice `3::7` selects
-the horizontal plane, starting at +x and advancing in 30° steps towards +y.
+To compute the four horizontal responses on the command line, run these commands in `examples/array`.
 
-```python
-import h5py
-
-with h5py.File("table.h5") as f:
-    magnitude = abs(f["p"][:2, 3::7, -1])
-print(magnitude[:, 0].round(3))
+```bash
+stl2bem --stl housing.stl --units mm --mics mics.csv --frequencies 2000 --azimuths 0 90 180 270 --precision double --out table.h5
+stl2bem inspect table.h5 --frequency 2000 --azimuth 0
 ```
+
+At 0° the plane wave arrives from +x and reaches microphone 2 before microphone 1.
+The pressure magnitudes at microphones 1 and 2 are **0.904** and **1.034**,
+respectively, relative to the incident pressure at the housing centre.
 
 The housing measures 72 × 44 × 20 mm. The CAD origin is at the centre of the bottom face.
 The quick start uses the centre of the bounding box as the phase reference.
 The walls, base and lid are 4 mm thick. A 10 mm diameter port at `(12, 0)` opens into the
 cavity. The four microphones sit flush with the lid at `z = 20` mm.
 
-The 944-triangle mesh and five frequency bins keep the quick start small. The `CBIE only` message
-is expected here. The walls are too thin for the solver to place [CHIEF points](../docs/method.md#boundary-integral-equations)
-far enough from the surface. To study a resonance,
-remesh the [STEP solid](array/housing.step) and check convergence with finer triangles and smaller frequency steps.
+For this STL, `CBIE only` means the solver found no interior points far enough from
+the surface to add [CHIEF equations](../docs/method.md#boundary-integral-equations).
+The air inside the housing connects to the exterior through the port. Keep the inner
+walls in the mesh. To study a resonance, [compare two meshes](../docs/usage.md#comparing-two-meshes)
+of the [same STEP solid](array/housing.step) and sample more closely around the peak.
+
+## Booster T1 head
+
+Use the [Booster T1 head surface](https://github.com/BoosterRobotics/booster_assets/blob/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1/meshes/H2.STL)
+to compare two ways of estimating source azimuth. The free-field model uses only
+the microphone positions. The other model includes scattering by the head.
+
+Download [H2.STL](https://raw.githubusercontent.com/BoosterRobotics/booster_assets/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1/meshes/H2.STL) from Booster Robotics.
+The filename is the one used for the T1 head in the manufacturer's model.
+From `examples/array`, run `python t1_head.py H2.STL`. If the download is in
+a different directory, supply its full path. The script checks the file against
+the linked revision.
+
+[Six virtual microphones](array/t1_mics.csv) lie on the head surface.
+Coordinates are in metres in the STL frame. The calculation uses the head alone
+and horizontal plane waves at 500, 1000, 1500 and 2000 Hz. Azimuth increases
+from +x towards +y.
+
+Simulated source azimuths run from 1° to 359° in steps of 2°. SRP-PHAT searches
+from 0° to 358° in the same steps. The closest estimate is therefore 1° away.
+The mean absolute azimuth error is 1.62° with free-field steering and 1.00°
+with head steering.
+
+The observations and the head steering vectors use the same rigid mesh.
+The comparison measures the effect of the steering model in this simulation.
+Both the microphone positions and the observations are synthetic.
+
+## Microphone spacing
+
+From `examples/array`, run `python compare_layouts.py`.
+The two rows of microphones on the lid are 22 mm apart. In the second layout the rows move
+5 mm towards each long edge, increasing the spacing to 32 mm. The script solves for all eight
+positions together and uses each layout's free-field steering vectors to estimate azimuth.
+
+| Frequencies used for direction finding | Mean absolute azimuth error at 22 mm | At 32 mm |
+|---|---:|---:|
+| 500, 1000, 1500 and 2000 Hz | 1.25° | 0.44° |
+| 2000 Hz alone | 0.56° | 0.84° |
+
+Wider spacing reduces the error when the estimator uses all four frequencies. At 2 kHz alone,
+the narrower spacing gives the smaller error. These results apply to this housing and a
+single plane wave without noise. The simulation includes scattering by the housing.
+SRP-PHAT searches the horizontal plane at 0.5° intervals for each of 72 source azimuths
+spaced 5° apart.
 
 ## Arrays and cavities
 
@@ -151,9 +196,10 @@ python examples/validation_sphere/run.py --backend cupy
 python examples/validation_sphere/summarize.py
 ```
 
-The sphere example writes the field slice, equatorial ring and mesh convergence
-data to `validation_sphere/data`. The summary script produces `results.json` and
-`results.md`. The method key `original` denotes centroid quadrature with the
+The gallery script writes the pressure arrays and `results.json` to `examples/gallery/data/`.
+The sphere example writes the field slice, equatorial ring and mesh convergence data to
+`examples/validation_sphere/data/`. The summary script writes `results.json` and
+`results.md` there. The method key `original` denotes centroid quadrature with the
 nearest element pressure. The `stl2bem` key denotes analytic integration with
 surface receivers.
 
@@ -173,12 +219,14 @@ python examples/crosscheck_bempp/verify_peak.py
 Back in the stl2bem environment, run
 `python examples/crosscheck_bempp/formulations.py --backend cupy` to compare
 the two formulations with the reference fields and resonance fits.
+Both environments use `examples/crosscheck_bempp/data/` for the pressure arrays,
+`results.json` and `results_formulations.json`.
 
 ### Benchmarks
 
 The [performance section](../docs/validation.md#performance) lists the meshes,
-receiver counts and memory measurements. The timing and frequency sweeps update JSON files in the benchmark directory.
-Run them in a separate checkout to preserve the reference results.
+receiver counts and memory measurements. The timing and frequency sweeps write JSON files
+to `examples/benchmark/data/` by default. The reference results are in `examples/benchmark/`.
 `profile_phases.py` prints timings and accepts `--out` for JSON output.
 
 ```bash
@@ -190,7 +238,8 @@ python examples/benchmark/profile_phases.py --backend numpy --n 20,25 --directio
 
 The [iterative benchmarks](../docs/validation.md#iterative-solver) use a GPU.
 The sphere meshes `csN` have 12 N² triangles. For `thin_walls.py`, the three
-frequency values are the start, stop and step in hertz.
+frequency values are the start, stop and step in hertz. With `--no_direct`, the script
+uses LSQR as the reference and reports the relative difference in `gmres_vs_lsqr`.
 
 ```bash
 python examples/benchmark/iterative.py --mesh cs20,cs29 --freqs 1000,1715,2453,4000 --pool_limit_gb 1.1
