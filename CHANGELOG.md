@@ -5,6 +5,8 @@
 ### Added
 
 - STL errors identify the input triangles at a defective edge or surface intersection.
+- `--integration near` corrects the leading dynamic term of the double layer
+  for closely spaced surfaces. Both direct and iterative solves support it.
 - `stl2bem-prep --solid` merges closed STL parts by testing voxel centres.
   For a single shell, it checks for splits and changes in the number of through holes.
 - `stl2bem-prep --air_path` checks that a straight line through a passage stays in air.
@@ -20,6 +22,8 @@
   for meshes with reversed shells.
 - Automatic CHIEF placement checks the distance to the nearest triangle surface.
   On thin walls, this can change the point count and the microphone responses near resonance.
+- Surface pressures can change when a microphone lies at or near a quadrature
+  node. Start a new file for surface calculations. Completed tables remain readable.
 
 ### Fixed
 
@@ -28,6 +32,7 @@
 - Surface receivers require analytic integration and a positive evaluation height.
 - Automatic placement and `snap` reject requests for more receivers than elements.
   `--receivers field` requires microphone coordinates outside the body.
+- `double_layer_apply` handles empty products and avoids overflow near quadrature nodes.
 
 ## 0.7.1 - 2026-12-25
 
