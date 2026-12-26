@@ -12,7 +12,7 @@ sys.path.insert(0, HERE)
 from stl2bem import build_mesh
 from bempp_solve import Solver, make_grid
 
-path = os.path.join(HERE, "results.json")
+path = os.path.join(HERE, "data", "results.json")
 summary = json.load(open(path))
 q = summary["bottle_resonance"]
 o = np.load(os.path.join(HERE, "data", "ours_bottle.npz"))

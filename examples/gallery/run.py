@@ -101,7 +101,7 @@ def main():
         rec["seconds"] = time.time() - t0
         summary[name] = rec
         print(name, json.dumps(rec), flush=True)
-    path = os.path.join(HERE, "results.json")
+    path = os.path.join(HERE, "data", "results.json")
     old = json.load(open(path)) if os.path.exists(path) else {}
     old.update(summary)
     json.dump(old, open(path, "w"), indent=1)

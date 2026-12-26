@@ -30,7 +30,7 @@ def fit_resonance(f, p):
 
 
 def main():
-    path = os.path.join(HERE, "results.json")
+    path = os.path.join(HERE, "data", "results.json")
     summary = json.load(open(path)) if os.path.exists(path) else {}
     for name in ["bottle", "pipe"]:
         o = np.load(os.path.join(HERE, "data", f"ours_{name}.npz"))
