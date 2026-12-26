@@ -6,9 +6,11 @@ import tempfile
 
 import numpy as np
 
+from ._field import field_masks
+from ._inputs import coordinates
 from .analysis import load_table
 from .bem_core import solve_table
-from .chief import chief_points, points_inside
+from .chief import chief_points
 
 
 def plane_grid(center, u, v, half, n):
@@ -62,7 +64,7 @@ def field_on_points(mesh, freq, doa, points, chief=None, backend="auto", precisi
     precision : {"single", "double"}
         Floating-point precision of the solve.
     min_clearance : float
-        Points closer than this to an element centroid are not evaluated [m].
+        Minimum distance from the mesh surface [m].
     budget_mb : float
         Memory for the temporaries of the solve [MB].
     verbose : bool
@@ -71,16 +73,20 @@ def field_on_points(mesh, freq, doa, points, chief=None, backend="auto", precisi
     Returns
     -------
     p : ndarray of complex, shape (P,)
-        Total pressure relative to the free-field pressure at the origin. NaN inside the body and
-        within `min_clearance` of the surface.
+        Total pressure relative to the free-field pressure at the origin. NaN inside the body,
+        on the surface and within `min_clearance` of the surface.
     """
-    pts = np.asarray(points, np.float64)
-    inside = points_inside(pts, mesh.verts, mesh.tris, use_gpu=(backend != "numpy"))
-    if min_clearance > 0:
-        from scipy.spatial import cKDTree
-        inside |= cKDTree(mesh.centroids).query(pts)[0] < min_clearance
+    pts = np.asarray(points)
+    if pts.shape in ((0,), (0, 3)):
+        pts = np.empty((0, 3))
+    else:
+        pts = coordinates(pts, "points")
+    near, inside = field_masks(pts, mesh.verts, mesh.tris, use_gpu=(backend != "numpy"),
+                               min_clearance=min_clearance)
     out = np.full(len(pts), np.nan + 1j * np.nan, np.complex64)
-    sel = np.nonzero(~inside)[0]
+    sel = np.flatnonzero(~(near | inside))
+    if not sel.size:
+        return out
     if chief is None:
         chief = chief_points(mesh, n=20, seed=0, use_gpu=(backend != "numpy"), verbose=False)
     with tempfile.TemporaryDirectory() as tmp:

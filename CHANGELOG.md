@@ -5,6 +5,8 @@
 ### Added
 
 - STL errors identify the input triangles at a defective edge or surface intersection.
+- `receiver_projections` reports the nearest surface position and distance for each
+  microphone and flags ties between distinct positions.
 
 ### Changed
 
@@ -15,6 +17,9 @@
 
 - `--exterior_only` detects intersections within a shell, including overlaps
   beyond a shared edge or vertex.
+- Surface receivers require analytic integration and a positive evaluation height.
+- Automatic placement and `snap` reject requests for more receivers than elements.
+  `--receivers field` requires microphone coordinates outside the body.
 
 ## 0.7.1 - 2026-12-25
 
