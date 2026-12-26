@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- STL errors identify the input triangles at a defective edge or surface intersection.
+
+### Changed
+
+- `mesh_from_arrays` orients closed components separately. Pressures can change
+  for meshes with reversed shells.
+
+### Fixed
+
+- `--exterior_only` detects intersections within a shell, including overlaps
+  beyond a shared edge or vertex.
+
 ## 0.7.1 - 2026-12-25
 
 ### Fixed
