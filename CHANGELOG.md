@@ -4,6 +4,9 @@
 
 ### Added
 
+- `--save_adjoint` stores receiver rows for new plane-wave directions with
+  `stl2bem evaluate` or `evaluate_directions`. Both can evaluate saved rows in
+  double precision without another solve.
 - GMRES supports single precision products with double precision residual checks
   for rigid bodies (`--solver iterative --precision mixed`).
 - STL errors identify the input triangles at a defective edge or surface intersection.
