@@ -4,6 +4,8 @@
 
 ### Added
 
+- `refine_frequencies` refines a rigid surface until microphone pressures
+  agree across successive meshes at each frequency.
 - `--save_adjoint` stores receiver rows for new plane-wave directions with
   `stl2bem evaluate` or `evaluate_directions`. Both can evaluate saved rows in
   double precision without another solve.
