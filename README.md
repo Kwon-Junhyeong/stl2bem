@@ -5,9 +5,8 @@
 [![tests](https://github.com/Kwon-Junhyeong/stl2bem/actions/workflows/tests.yml/badge.svg)](https://github.com/Kwon-Junhyeong/stl2bem/actions/workflows/tests.yml)
 
 stl2bem computes microphone array transfer functions and head-related transfer functions (HRTFs)
-from a closed STL mesh and microphone positions. At each frequency, one adjoint boundary element
-solve per microphone covers all source directions. Both rigid and [impedance boundaries](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#surface-materials)
-are supported on CPUs and NVIDIA GPUs.
+from microphone coordinates and a closed STL mesh or STEP model.
+On dense grids, one adjoint boundary element solve per microphone and frequency covers all source directions.
 
 <a href="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/docs/img/fig_pipeline.png">
   <picture>
@@ -24,59 +23,47 @@ See the [validation results][validation] and [data and scripts on Zenodo](https:
 
 ## Install
 
-The CPU solver requires Python 3.10 or later.
+Use Python 3.10 or later. For the [released package](https://pypi.org/project/stl2bem/), run
+`python -m pip install stl2bem`.
+
+The examples below use the [source tree](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c).
+From the repository root, install the package and enter the example directory.
 
 ```bash
-python -m pip install stl2bem
+python -m pip install .
+cd examples/array
 ```
 
-[Optional packages][extras] add compiled CPU kernels, GPU acceleration, CAD preparation and SOFA export.
+The solver supports rigid and [impedance boundaries][materials].
+[Optional packages][extras] add NVIDIA GPU support, compiled CPU kernels, STEP meshing and SOFA export.
 
 ## Quick start
 
-Save [housing.stl](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/examples/array/housing.stl) and [mics.csv](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/examples/array/mics.csv) in the same directory and run the command there.
-The four microphones sit on the lid of a [ported housing][housing]. Both files use millimetres.
-This example uses double precision on the CPU.
-
-```bash
-stl2bem --stl housing.stl --units mm --mics mics.csv --fs 4000 --nfft 8 --n_az 12 --n_el 7 --backend numpy --precision double --out table.h5
-```
-
-The thin walls leave too little room for interior CHIEF points, so `CBIE only` is expected.
-Read the complex pressures from the [HDF5 file](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#output) in Python.
+Four microphones sit on the lid of a [ported housing][housing]. Both [housing.stl][stl]
+and [mics.csv][mics] use millimetres. With stl2bem 0.8.0 or later, you can also
+download just these two files and run the example in their directory.
 
 ```python
-import h5py
-
-with h5py.File("table.h5") as f:
-    p = f["p"]
-    print(p.shape)
-    print(f"{abs(p[0, 3, -1]):.3f}")
-```
-
-The table has shape `(4, 84, 5)`. The axes are microphone, direction (12 azimuths × 7 elevations) and frequency.
-For a 2 kHz wave from +x, the pressure magnitude at microphone 1 is **0.904** times
-the incident pressure magnitude at the housing centre.
-
-To compute the same table in Python, apply the mesh scale and origin shift to the microphone coordinates.
-
-```python
-import numpy as np
 import stl2bem as bem
 
-mesh = bem.build_mesh("housing.stl", units="mm", f_max=2000)
-xyz = bem.load_mic_positions("mics.csv", scale=mesh.info["scale_to_m"],
-                             shift=mesh.info["origin_shift"])
-mics, weights, _ = bem.surface_receivers(xyz, mesh)
-doa, _, _ = bem.spherical_doa_grid(12, 7)
-freqs = np.linspace(0, 2000, 5)
-bem.solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
-                freqs, doa, "python.h5", receivers=mics, receiver_elements=weights,
-                backend="numpy", precision="double")
+table = bem.simulate(
+    "housing.stl", "mics.csv", units="mm",
+    freqs=2000, azimuths=[0, 90, 180, 270]
+)
+p = table.response(frequency=2000,
+                   azimuth=0)
+print(abs(p).round(3))
 ```
 
-For your own array, [prepare a closed mesh](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#preparing-cad) and supply one `x,y,z` row per microphone
-in STL units, without a header. Use `--dry_run` to check the inputs and estimate memory and time.
+For a 2 kHz plane wave from +x, the pressure magnitudes are **0.904, 1.034, 1.033 and 0.904**
+in microphone order, relative to the incident pressure at the housing centre.
+Azimuth increases from +x towards +y.
+
+`table.p` holds complex pressures indexed by microphone, direction and frequency.
+Add `out="table.h5"` to save an [HDF5 file][output] or use `bem.write_csv(table, "responses.csv")`.
+
+For your own array, [prepare a closed surface][cad] and supply one `x,y,z` row per microphone in the CAD frame.
+From `examples/array` in the source tree, run `python compare_layouts.py` to compare microphone spacings.
 
 ## Directivity
 
@@ -92,25 +79,32 @@ The level is higher at microphone 1 at 90° and at microphone 4 at 270°.
 
 ![Surface pressure and directional responses of opposite microphones on the smart speaker](https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/examples/devices/speaker.gif)
 
-[Run the directivity calculations](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples#directivity)
+[Run the directivity calculations](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples#directivity)
+
+[Estimate source azimuth with virtual microphones on a Booster T1 head](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples#booster-t1-head)
 
 ## Documentation
 
-- [Usage](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md) and [examples for arrays and cavities][models]
-- [Boundary element method](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/method.md) and [performance benchmarks](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md#performance)
-- [Tests](https://github.com/Kwon-Junhyeong/stl2bem/tree/main/tests) and [changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/CHANGELOG.md)
+- [Command line and Python](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md) and [examples for arrays and cavities][models]
+- [Boundary element method](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/method.md) and [performance benchmarks](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/validation.md#performance)
+- [Tests](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/tests) and [changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/CHANGELOG.md)
 
 ## Citation
 
 Kwon, J. *stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries.*
 Zenodo. [doi:10.5281/zenodo.24376763](https://doi.org/10.5281/zenodo.24376763).
-See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/CITATION.cff) for citation metadata.
+See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/CITATION.cff) for citation metadata.
 
 ## License
 
 [MIT](https://github.com/Kwon-Junhyeong/stl2bem/blob/main/LICENSE)
 
-[housing]: https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples#microphone-array
-[models]: https://github.com/Kwon-Junhyeong/stl2bem/tree/main/examples#arrays-and-cavities
-[extras]: https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/usage.md#optional-packages
-[validation]: https://github.com/Kwon-Junhyeong/stl2bem/blob/main/docs/validation.md
+[housing]: https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples#microphone-array
+[models]: https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples#arrays-and-cavities
+[extras]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md#optional-packages
+[validation]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/validation.md
+[materials]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md#surface-materials
+[output]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md#output
+[cad]: https://github.com/Kwon-Junhyeong/stl2bem/blob/681c3f796acbb48beed88ec1f1221ca583b9f12c/docs/usage.md#preparing-cad
+[stl]: https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/examples/array/housing.stl
+[mics]: https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/examples/array/mics.csv

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stl2bem"
-version = "0.7.1"
-description = "Microphone transfer functions from STL meshes with rigid or impedance boundaries"
+version = "0.8.0"
+description = "Microphone transfer functions from rigid or impedance surfaces in STL or STEP files"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -29,6 +29,7 @@ dependencies = ["numpy>=1.22", "scipy>=1.8", "h5py>=3.0", "tqdm"]
 gpu = ["cupy-cuda12x"]                      # CUDA 12; for other CUDA versions install the matching CuPy
 numba = ["numba>=0.57"]
 prep = ["scikit-image>=0.19"]
+step = ["gmsh>=4.15"]
 sofa = ["sofar>=1.1"]
 crosscheck = ["bempp-cl>=0.4"]
 dev = ["pytest", "numba>=0.57", "scikit-image>=0.19", "sofar>=1.1", "build", "twine"]

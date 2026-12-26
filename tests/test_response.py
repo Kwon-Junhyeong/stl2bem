@@ -1,0 +1,280 @@
+"""Microphone responses at stored frequencies and source angles."""
+import numpy as np
+import pytest
+
+from stl2bem import (Table, compare_tables, direction_grid, join_frequencies, load_table,
+                     write_free_field)
+from stl2bem.analysis import free_field
+
+
+def test_angles_and_channel_order(tmp_path):
+    path = tmp_path / "array.h5"
+    doa = direction_grid([0, 37, 270], [-90, 0, 23, 89.99, 90])
+    write_free_field([[.04, 0, 0], [0, .05, 0]], doa, [500, 2000], path, verbose=False)
+    t = load_table(path, receivers=[1, 0])
+    np.testing.assert_array_equal(t.response(2000, -90), t.p[:, 11, 1])
+    np.testing.assert_array_equal(t.response(500, 37, 23), t.p[:, 7, 0])
+    np.testing.assert_array_equal(t.response(500, 37, 89.99), t.p[:, 8, 0])
+    np.testing.assert_allclose(t.response(2000, 120, 90), 1, atol=1e-14)
+    np.testing.assert_allclose(t.response(500, -80, -90), 1, atol=1e-14)
+    with pytest.raises(ValueError, match="Nearest direction.*270"):
+        t.response(500, -89)
+    with pytest.raises(ValueError, match="Nearest frequency.*2000 Hz"):
+        t.response(1999, 0)
+
+
+def test_source_range(tmp_path):
+    path = tmp_path / "near.h5"
+    sources = [[.3, .4, 0], [.6, .8, 0]]
+    write_free_field([[.1, 0, 0]], None, [500], path, sources=sources, verbose=False)
+    t = load_table(path)
+    az = np.degrees(np.arctan2(.4, .3))
+    with pytest.raises(ValueError, match="Specify distance"):
+        t.response(500, az)
+    with pytest.raises(ValueError, match="Nearest distance.*0.5 m"):
+        t.response(500, az, distance=.4)
+    np.testing.assert_array_equal(t.response(500, az, distance=1), t.p[:, 1, 0])
+
+
+def test_level_and_duplicate_frequencies():
+    p = np.array([[[0, 1j, 1j]], [[1j, 3+4j, 3+4j]]])
+    t = Table(p, direction_grid(0), np.array([0, 500, 500]), np.zeros((2, 3)))
+    assert t.level_db.shape == p.shape
+    assert np.isneginf(t.level_db[0, 0, 0])
+    np.testing.assert_allclose(t.level_db[:, 0, 1], [0, 20 * np.log10(5)])
+    np.testing.assert_array_equal(t.response(500, 360), [1j, 3+4j])
+    t.p[0, 0, 2] = 1
+    with pytest.raises(ValueError, match="duplicate"):
+        t.response(500, 0)
+
+
+def test_plane_wave_arrival_times():
+    # The receivers are one sample to either side of the origin.
+    positions = np.array([[.042875, 0, 0], [-.042875, 0, 0]])
+    grid = Table(None, direction_grid([0, 180]), np.arange(0, 4001, 1000), positions)
+    table = free_field(grid, c=343)
+    time, h = table.impulse_response(sample_rate=8000)
+    np.testing.assert_array_equal(time, np.arange(-4, 4) / 8000)
+    np.testing.assert_allclose(h, np.eye(8)[[[3, 5], [5, 3]]], atol=1e-15)
+    np.testing.assert_allclose(np.fft.rfft(np.fft.ifftshift(h, axes=-1)), table.p, atol=1e-15)
+
+
+def test_point_source_amplitude_and_odd_length():
+    # A source at twice the receiver distance gives a gain of two at the receiver.
+    grid = Table(None, direction_grid(0), np.arange(0, 401, 100), np.array([[.1, 0, 0]]),
+                 sources=np.array([[.2, 0, 0]]))
+    table = free_field(grid, c=343)
+    time, h = table.impulse_response(sample_rate=900)
+    np.testing.assert_array_equal(time, np.arange(-4, 5) / 900)
+    np.testing.assert_allclose(h.sum(axis=-1), 2)
+    np.testing.assert_allclose(np.fft.rfft(np.fft.ifftshift(h, axes=-1)), table.p, atol=1e-15)
+    with pytest.raises(ValueError, match="Nyquist"):
+        table.impulse_response(sample_rate=800)
+
+
+def test_taper_and_zero_padding():
+    p = np.array([[[1, 2j, 1 + 2j, -3j, 4 + 2j]]], dtype=np.complex64)
+    t = Table(p.copy(), direction_grid(0), np.arange(0, 501, 125), np.zeros((1, 3)))
+    for rate, taper, spectrum in (
+        (1000, 250, [1, 2j, 1 + 2j, -1.5j, 0]),
+        (1500, None, [1, 2j, 1 + 2j, -3j, 4 + 2j, 0, 0]),
+    ):
+        _, h = t.impulse_response(sample_rate=rate, taper_from=taper)
+        actual = np.fft.rfft(np.fft.ifftshift(h, axes=-1))
+        np.testing.assert_allclose(actual[0, 0], spectrum, atol=1e-14)
+    np.testing.assert_array_equal(t.p, p)
+
+
+@pytest.mark.parametrize("freqs", [[0], [5, 10], [0, 0], [0, 5, 5], [0, 10, 5], [0, 5, 15]])
+def test_impulse_response_grid(freqs):
+    t = Table(np.ones((1, 1, len(freqs))), direction_grid(0), np.array(freqs), np.zeros((1, 3)))
+    with pytest.raises(ValueError, match="frequencies"):
+        t.impulse_response(sample_rate=40)
+
+
+def test_impulse_response_endpoints():
+    t = Table(np.ones((1, 1, 3), complex), direction_grid(0), np.array([0, 5, 10]),
+              np.zeros((1, 3)))
+    for rate in [0, -1, 15, 21, np.inf, True]:
+        with pytest.raises(ValueError, match="sample_rate"):
+            t.impulse_response(sample_rate=rate)
+    for start in [-1, 10, 15, np.nan]:
+        with pytest.raises(ValueError, match="taper_from"):
+            t.impulse_response(sample_rate=20, taper_from=start)
+    t.p[0, 0, 0] = 1j
+    with pytest.raises(ValueError, match="0 Hz"):
+        t.impulse_response(sample_rate=20)
+    t.p[0, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        t.impulse_response(sample_rate=20)
+
+
+def test_frequency_interpolation():
+    def pressures(hz):
+        x = hz / 1000
+        return np.array([[1, 2], [3, 4]])[..., None] * (1 - x*x + 1j * x**3)
+
+    nodes = np.array([0., 200., 450., 700., 1000.])
+    sources = np.array([[1., 0, 0], [0, 2., 0]])
+    table = Table(pressures(nodes), direction_grid([0, 90]), nodes, np.zeros((2, 3)),
+                  {"c_sound": 345, "solve_seconds": 3, "n_freq": 5}, sources)
+    target = np.array([1000., 300., 0., 800., 300., 450.])
+    result = table.interpolate_frequencies(target)
+    np.testing.assert_array_equal(result.freqs, target)
+    np.testing.assert_allclose(result.p, pressures(target), atol=1e-14)
+    np.testing.assert_array_equal(result.p[..., [0, 2, 5]], table.p[..., [4, 0, 2]])
+    np.testing.assert_array_equal(result.sources, table.sources)
+    np.testing.assert_array_equal(result.positions, table.positions)
+    np.testing.assert_array_equal(result.doa, table.doa)
+    np.testing.assert_array_equal(result.attrs["frequency_nodes_hz"], nodes)
+    assert result.attrs["c_sound"] == 345
+    assert "solve_seconds" not in result.attrs and "n_freq" not in result.attrs
+    assert table.interpolate_frequencies(450).p.shape == (2, 2, 1)
+    result.p[:] = 0
+    np.testing.assert_array_equal(table.p, pressures(nodes))
+
+
+def test_shared_rational_response(monkeypatch):
+    from stl2bem import analysis
+
+    f = np.array([300., 310., 322., 340., 353., 360., 375., 390.])
+    grid = direction_grid([0, 90, 180], 10)
+    src = grid * 1.25
+    phase = np.exp(1j * np.arange(6)).reshape(2, 3, 1)
+
+    def pressure(hz):
+        return (phase + .001 * hz + 2 / (hz - 318 + .7j)
+                + phase**2 / (hz - 363 + .5j))
+
+    table = Table(pressure(f), grid, f, np.zeros((2, 3)), {"c_sound": 345}, src)
+    target = np.array([375., 317.5, 300., 363., 317.5, 389.])
+    full = table.interpolate_frequencies(target, rational_order=2)
+    monkeypatch.setattr(analysis, "_FIT_BLOCK_BYTES", 1)
+    split = table.interpolate_frequencies(target, rational_order=2)
+    for result in (full, split):
+        np.testing.assert_array_equal(result.freqs, target)
+        np.testing.assert_array_equal(result.p[:, :, [0, 2]], table.p[:, :, [6, 0]])
+        np.testing.assert_allclose(result.p, pressure(target), atol=1e-10, rtol=0)
+        np.testing.assert_array_equal(result.sources, src)
+        np.testing.assert_array_equal(result.attrs["frequency_nodes_hz"], f)
+        assert result.attrs["frequency_rational_order"] == 2
+        assert result.attrs["c_sound"] == 345
+    np.testing.assert_array_equal(table.p, pressure(f))
+
+
+def test_rational_fit_guards():
+    f = np.array([1., 2., 3., 5., 6., 7.])
+    table = Table(np.ones((1, 1, 6)), direction_grid(0), f, np.zeros((1, 3)))
+    for order in [0, -1, .5, True]:
+        with pytest.raises(ValueError, match="positive integer"):
+            table.interpolate_frequencies(4., rational_order=order)
+    with pytest.raises(ValueError, match="at least 7"):
+        table.interpolate_frequencies(4., rational_order=3)
+    with pytest.raises(ValueError, match="variation"):
+        table.interpolate_frequencies(4., rational_order=1)
+    with pytest.raises(ValueError, match="within"):
+        table.interpolate_frequencies(8., rational_order=1)
+    np.testing.assert_array_equal(table.interpolate_frequencies(f, rational_order=1).p, 1)
+    table.p = (1. / (f - 4.))[None, None, :]
+    with pytest.raises(ValueError, match="vanishes"):
+        table.interpolate_frequencies(4., rational_order=1)
+    out = table.interpolate_frequencies([2., 3.5], rational_order=1)
+    np.testing.assert_allclose(out.p, [[[-.5, -2.]]], atol=1e-12)
+    table.p = (np.exp(1j * f))[None, None, :]
+    with pytest.raises(ValueError, match="unique denominator"):
+        table.interpolate_frequencies(4., rational_order=2)
+    table.p = np.tile(table.p, (1, 3, 1))
+    table.doa = direction_grid([0, 15, 30])
+    with pytest.raises(ValueError, match="unique denominator"):
+        table.interpolate_frequencies(4., rational_order=2)
+
+
+def test_frequency_checks(monkeypatch):
+    import stl2bem.analysis as analysis
+
+    rng = np.random.default_rng(7)
+    doa = direction_grid([0, 30, 60, 90], [-20, 10])[1:]
+    f = np.arange(0., 201., 20.)
+    p = rng.normal(size=(2, len(doa), len(f), 2))
+    table = Table(p[..., 0] + 1j * p[..., 1], doa, f, np.zeros((2, 3)))
+    choices = np.arange(0., 201., 5.)
+    targets = np.setdiff1d(choices, f)
+    high = table.interpolate_frequencies(targets, rational_order=3)
+    low = table.interpolate_frequencies(targets, rational_order=2)
+    for scales in [(1., .1, 1.), (1., 10., .1), (.1, 20., 30.)]:
+        scores = dict.fromkeys(targets, 0.)
+        for row in compare_tables(low, high):
+            hz = row["frequency_hz"]
+            scores[hz] = max(scores[hz], row["relative_pct"] / scales[0],
+                             row["level_db_p95"] / scales[1], row["phase_deg_p95"] / scales[2])
+        expected = []
+        for hz in sorted(scores, key=scores.get, reverse=True):
+            if all(abs(hz - other) >= 25 for other in expected):
+                expected.append(hz)
+        kwargs = dict(rational_order=3, count=4, min_spacing=25, scales=scales)
+        result = table.suggest_frequency_checks(np.r_[choices[::-1], choices], **kwargs)
+        np.testing.assert_array_equal(result, expected[:4])
+    monkeypatch.setattr(analysis, "_FIT_BLOCK_BYTES", 1)
+    np.testing.assert_array_equal(table.suggest_frequency_checks(targets, **kwargs), result)
+    assert table.suggest_frequency_checks(f, **kwargs).size == 0
+    np.testing.assert_array_equal(table.suggest_frequency_checks(95, **kwargs), [95.])
+    with pytest.raises(ValueError, match="original samples"):
+        high.suggest_frequency_checks(targets, **kwargs)
+
+
+def test_spline_frequency_checks():
+    f = np.arange(5.)
+    table = Table((1 + f**2)[None, None, :], direction_grid(0), f, np.zeros((1, 3)))
+    candidates = [0, .5, 1, 1.5, 3.5, 4]
+    np.testing.assert_array_equal(table.suggest_frequency_checks(candidates, count=2), [.5, 1.5])
+    picks = table.suggest_frequency_checks(candidates, count=3, min_spacing=2)
+    np.testing.assert_array_equal(picks, [.5, 3.5])
+    table.p[:] = 1
+    np.testing.assert_array_equal(table.suggest_frequency_checks([3.5, 2.5], count=1), [2.5])
+    table.p[:] = 0
+    np.testing.assert_array_equal(table.suggest_frequency_checks([1.5, .5], count=2), [.5, 1.5])
+
+
+def test_frequency_checks_after_combining_tables():
+    f = np.arange(7.)
+    doa = direction_grid([0, 90, 180, 270], [-30, 0, 30, 60])
+    table = Table(np.ones((1, len(doa), len(f))), doa, f, np.zeros((1, 3)))
+    estimates = table.interpolate_frequencies([.5, 1.5, 2.5, 3.5])
+    joined = join_frequencies(table, estimates)
+    assert joined.attrs["frequency_interpolated"]
+    assert "frequency_nodes_hz" not in joined.attrs
+    for source in (joined, estimates, join_frequencies(joined, table.interpolate_frequencies(4.5))):
+        angled = source.interpolate_directions([15], [5])
+        with pytest.raises(ValueError, match="original samples"):
+            angled.suggest_frequency_checks(1.25, count=1)
+    original = join_frequencies(table.select(freqs=slice(3)), table.select(freqs=slice(3, None)))
+    np.testing.assert_array_equal(original.suggest_frequency_checks([2.5, 1], count=1), [2.5])
+
+
+def test_frequency_check_inputs():
+    f = np.arange(9.)
+    table = Table(np.ones((1, 1, len(f))), direction_grid(0), f, np.zeros((1, 3)))
+    kwargs = dict(rational_order=2, count=1)
+    for name, value in [("rational_order", 1), ("count", True), ("count", 0),
+                        ("min_spacing", -1.), ("min_spacing", np.inf),
+                        ("scales", (1, 0, 1)), ("scales", [1, 2]), ("scales", (1, np.nan, 1))]:
+        with pytest.raises(ValueError, match=name):
+            table.suggest_frequency_checks(2.5, **{**kwargs, name: value})
+    with pytest.raises(ValueError, match="variation"):
+        table.suggest_frequency_checks(2.5, **kwargs)
+    with pytest.raises(ValueError, match="within"):
+        table.suggest_frequency_checks([2.5, 8.5], **kwargs)
+    with pytest.raises(ValueError, match="increasing"):
+        table.select(freqs=slice(5)).suggest_frequency_checks(2.5, **kwargs)
+
+
+def test_frequency_interpolation_bounds():
+    table = Table(np.ones((1, 1, 4)), direction_grid(0), np.array([100, 200, 300, 400]),
+                  np.zeros((1, 3)))
+    for target in (99, 401, [150, 500], [np.nan], [], [[250]], True):
+        with pytest.raises(ValueError):
+            table.interpolate_frequencies(target)
+    for indices in ([0, 1, 2], [0, 1, 1, 3], [0, 2, 1, 3]):
+        with pytest.raises(ValueError, match="increasing"):
+            table.select(freqs=indices).interpolate_frequencies(150)
+    np.testing.assert_array_equal(table.interpolate_frequencies([100, 400]).p, 1)

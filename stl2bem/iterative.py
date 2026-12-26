@@ -11,11 +11,14 @@ import contextlib
 import functools
 import math
 import time
+from contextvars import ContextVar
+from typing import NamedTuple
 
 import numpy as np
 
-from .kernels import (_dynamic_factor, _near_radii, add_single_layer, double_layer,
-                      single_layer_pairs)
+from ._cost import gmres_restart
+from .kernels import (_dynamic_factor, _near_blocks, _near_radii, add_single_layer,
+                      double_layer, single_layer_pairs)
 
 # near-field radius of the preconditioner, in mean element edges
 NEARFIELD_RADIUS = 2.0
@@ -94,7 +97,8 @@ def product_kernels(el, integration: str = "analytic") -> str:
     if el.bk.gpu:
         return "cuda"
     from . import cpu_kernels
-    return "numba" if cpu_kernels.supported(el, integration) else "numpy"
+    method = "analytic" if integration == "near" else integration
+    return "numba" if cpu_kernels.supported(el, method) else "numpy"
 
 
 class _SingleLayer:
@@ -139,7 +143,7 @@ class _SingleLayer:
 def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "analytic",
                        n_self: int = 0, diag: float = 0.0, adjoint: bool = False,
                        budget_mb: float = 256.0, fused: bool = True, coefficient=None,
-                       layer=None):
+                       layer=None, corrections=None):
     """Product with the double-layer rows of the targets, without storing them.
 
     The matrix is A[t, j] = M[t, j] (``kernels.double_layer``), except A[t, t] = `diag` for the
@@ -158,7 +162,7 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
         Columns to multiply, of shape (N, m), or (T, m) with `adjoint`.
     cdtype : dtype
         Complex type of the product.
-    integration : {"analytic", "centroid"}
+    integration : {"analytic", "near", "centroid"}
         Integration of the kernel.
     n_self : int
         Number of leading targets that are the element centroids.
@@ -176,6 +180,8 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
         Add V diag(coefficient) after setting the double-layer diagonal.
     layer : _SingleLayer, optional
         Cached near entries for the leading rows of the same targets and coefficients.
+    corrections : tuple, optional
+        Double-layer correction blocks for the same targets in the same order.
 
     Returns
     -------
@@ -185,12 +191,36 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
     bk, xp = el.bk, el.bk.xp
     x = bk.asarray(targets, dtype=el.real_dtype)
     X = xp.asarray(X, dtype=cdtype)
+    if x.ndim != 2 or x.shape[1] != 3:
+        raise ValueError("targets must have shape (T, 3)")
+    T, N = x.shape[0], el.n
+    if X.ndim != 2 or X.shape[0] != (T if adjoint else N):
+        raise ValueError(f"X must have shape ({T if adjoint else N}, m)")
+    if not isinstance(n_self, (int, np.integer)) or not 0 <= n_self <= min(T, N):
+        raise ValueError("n_self must be an integer between zero and min(T, N)")
+    if integration == "near":
+        out = double_layer_apply(k, x, el, X, cdtype, "analytic", n_self, diag, adjoint,
+                                 budget_mb, fused, coefficient, layer)
+        if k and T and N and X.shape[1]:
+            if corrections is None:
+                corrections = _near_blocks(x, el, n_self)
+            for rows, block in corrections:
+                if adjoint:
+                    out += k ** 2 * block.apply(X[rows], True)
+                else:
+                    out[rows] += k ** 2 * block.apply(X, False)
+        return out
+    if integration not in ("analytic", "centroid"):
+        raise ValueError(f"unknown integration {integration!r}")
+    m = X.shape[1]
     if coefficient is not None:
         if (not bk.gpu and cdtype != np.complex128) or integration != "analytic":
             raise ValueError("impedance products require analytic integration and double "
                              "precision on the CPU")
         if not bk.gpu and not np.any(coefficient):
             coefficient = None
+    if not T or not N or not m:
+        return xp.zeros((N if adjoint else T, m), dtype=cdtype)
     if bk.gpu and fused:
         from .cuda_kernels import double_layer_apply_gpu, supported
         if supported(el, X):
@@ -198,7 +228,7 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
                                           adjoint=adjoint, coefficient=coefficient)
     if fused and not bk.gpu:
         from . import cpu_kernels
-        if cpu_kernels.supported(el, integration):
+        if cpu_kernels.supported(el, integration) and cpu_kernels.phase_in_range(k, x, el):
             if coefficient is not None and layer is None:
                 layer = _SingleLayer(k, x, el, coefficient)
             arrays = None if layer is None else layer.arrays(len(x), adjoint)
@@ -206,8 +236,6 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
                 return cpu_kernels.double_layer_apply_cpu(
                     k, x, el, X, n_self=n_self, diag=diag, adjoint=adjoint, budget_mb=budget_mb,
                     layer=arrays)
-    T, N = x.shape[0], el.n
-    m = X.shape[1]
     out = xp.zeros((N if adjoint else T, m), dtype=cdtype)
     rows = int(max(8, min(T, budget_mb * 2 ** 20 / 2 // max(1, N * np.dtype(cdtype).itemsize))))
     for t0 in range(0, T, rows):
@@ -304,6 +332,9 @@ def pair_entries(k: float, el, rows, cols, cdtype, integration: str = "analytic"
                 D, rs = _dynamic_factor(xp, k, d, cdtype)
                 val = val + (w * D * (Rn / rs)) * el.areas[j]
         out[p0:p0 + len(r)] = bk.asnumpy(val.astype(cdtype, copy=False))
+    if integration == "near" and k and len(rows):
+        _, block = next(_near_blocks(el.centroids, el, el.n))
+        out += k ** 2 * block.pairs(rows, cols)
     return out
 
 
@@ -342,7 +373,7 @@ class NearFieldILU:
         ``(rows, cols)`` from `nearfield_pairs`.
     cdtype : dtype
         Complex type in which the entries are computed.
-    integration : {"analytic", "centroid"}
+    integration : {"analytic", "near", "centroid"}
         Integration of the kernel.
     drop_tol, fill_factor, ordering
         Settings of ``spilu``.
@@ -417,7 +448,26 @@ class Identity:
     solve_h = solve
 
 
-def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp):
+class _LSQRState(NamedTuple):
+    """Recurrence vectors and per-column scalars before the next LSQR step."""
+
+    x: object
+    u: object
+    v: object
+    w: object
+    alpha: np.ndarray
+    phibar: np.ndarray
+    rhobar: np.ndarray
+    norm0: np.ndarray
+    res: np.ndarray
+    its: np.ndarray
+    active: np.ndarray
+
+
+_adjoint_checkpoint = ContextVar("adjoint_checkpoint", default=None)
+
+
+def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp, *, checkpoint=None):
     """LSQR for the columns of a block of right-hand sides, in lockstep.
 
     Parameters
@@ -440,6 +490,8 @@ def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp):
         residual of the normal equations ||B^H r|| / ||B^H b||.
     xp : module
         ``numpy`` or ``cupy``.
+    checkpoint : optional
+        Restore a recurrence or suspend it between iterations.
 
     Returns
     -------
@@ -461,23 +513,31 @@ def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp):
     def scale(a, s):  # a / s per column, s = 0 left alone
         return a / xp.asarray(np.where(s > 0, s, 1.0))[None, :]
 
-    beta = colnorm(b)
-    u = scale(b, beta)
-    v = op_h(u)
-    products = 1
-    alpha = colnorm(v)
-    v = scale(v, alpha)
-    w = v.copy()
-    x = xp.zeros((n, k), dtype=np.complex128)
-    phibar, rhobar = beta.copy(), alpha.copy()
-    norm0 = beta.copy() if consistent else alpha * beta
-    res = np.where(norm0 > 0, 1.0, 0.0)  # b = 0 (or B^H b = 0): x = 0 is the solution
-    its = np.zeros(k, np.int64)
-    active = norm0 > 0
-    for _ in range(int(maxiter)):
+    state = None if checkpoint is None else checkpoint.restore(b, n, xp)
+    if state is None:
+        beta = colnorm(b)
+        u = scale(b, beta)
+        v = op_h(u)
+        products = 1
+        alpha = colnorm(v)
+        v = scale(v, alpha)
+        w = v.copy()
+        x = xp.zeros((n, k), dtype=np.complex128)
+        phibar, rhobar = beta.copy(), alpha.copy()
+        norm0 = beta.copy() if consistent else alpha * beta
+        res = np.where(norm0 > 0, 1.0, 0.0)
+        its = np.zeros(k, np.int64)
+        active = norm0 > 0
+    else:
+        x, u, v, w, alpha, phibar, rhobar, norm0, res, its, active = state
+        products = 1 + 2 * int(its.max())
+        del state
+    for _ in range(products // 2, int(maxiter)):
         act = np.nonzero(active)[0]
         if len(act) == 0:
             break
+        if checkpoint is not None and checkpoint.expired():
+            checkpoint.pause(_LSQRState(x, u, v, w, alpha, phibar, rhobar, norm0, res, its, active))
         sel = slice(None) if len(act) == k else xp.asarray(act)
         al, ph, rb = alpha[act], phibar[act], rhobar[act]
         ua = op(v[:, sel]) - xp.asarray(al)[None, :] * u[:, sel]
@@ -504,7 +564,7 @@ def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp):
     return x, its, res, products
 
 
-def gmres(op, b, tol: float, maxiter: int, restart: int, xp):
+def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None):
     """Restarted GMRES for the columns of a block of right-hand sides, in lockstep.
 
     The Arnoldi process uses classical Gram-Schmidt with one reorthogonalization, and the complex
@@ -527,6 +587,8 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp):
         Length of a cycle.
     xp : module
         ``numpy`` or ``cupy``.
+    inner : callable, optional
+        Approximate product for Arnoldi steps. The residual always uses `op`.
 
     Returns
     -------
@@ -570,16 +632,21 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp):
         steps = np.zeros(a, np.int64)  # Arnoldi steps each column uses
         alive = np.ones(a, bool)
         budget = np.minimum(m, maxiter - its[act])
+        target = tol if inner is None else np.maximum(tol, 1e-4 * res[act])
         for j in range(m):
             if not alive.any():
                 break
-            w = op(V[j])
+            w = op(V[j]) if inner is None else inner(V[j])
             products += 1
             for _ in range(2):  # classical Gram-Schmidt, twice
                 h = xp.einsum("inc,nc->ic", V[:j + 1].conj(), w)
                 w -= xp.einsum("inc,ic->nc", V[:j + 1], h)
                 H[:j + 1, j] += host(h)
             hn = colnorm(w)
+            if inner is not None and not np.isfinite(hn).all():
+                its[act[alive]] += 1
+                steps.fill(0)
+                break
             H[j + 1, j] = hn
             V[j + 1] = w / xp.asarray(np.where(hn > 0, hn, 1.0))[None, :]
             for i in range(j):  # previous rotations
@@ -601,18 +668,38 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp):
             steps[alive] = j + 1
             its[act[alive]] += 1
             est = np.abs(g[j + 1]) / bnorm[act]
-            alive &= ~((est <= tol) | (steps >= budget) | (hn == 0))
+            alive &= ~((est <= target) | (steps >= budget) | (hn == 0))
         upd = xp.zeros((n, a), dtype=np.complex128)
         for c in range(a):  # x += V y with R y = g, per column
             jc = int(steps[c])
             if jc:
-                y = np.linalg.solve(np.triu(H[:jc, :jc, c]), g[:jc, c])
+                try:
+                    y = np.linalg.solve(np.triu(H[:jc, :jc, c]), g[:jc, c])
+                except np.linalg.LinAlgError:
+                    if inner is None:
+                        raise
+                    continue
+                if inner is not None and not np.isfinite(y).all():
+                    continue
                 upd[:, c] = xp.einsum("in,i->n", V[:jc, :, c], xp.asarray(y))
         del V
-        x[:, sel] += upd
-        r[:, sel] = b[:, sel] - op(x[:, sel])  # true residual at the restart
+        candidate = upd
+        candidate += x[:, sel]
+        residual = b[:, sel] - op(candidate)
         products += 1
-        beta[act] = colnorm(r[:, sel])
+        norms = colnorm(residual)
+        if inner is not None:
+            # Keep only improvements and switch to full precision on stagnation.
+            reject = ~np.isfinite(norms) | (norms >= beta[act])
+            if np.any(reject | (norms > .5 * beta[act])):
+                inner = None
+            if reject.any():
+                ids = act[reject]
+                candidate[:, reject] = x[:, ids]
+                residual[:, reject] = r[:, ids]
+                norms[reject] = beta[ids]
+        x[:, sel], r[:, sel], beta[act] = candidate, residual, norms
+        del candidate, residual, upd
         res[act] = beta[act] / bnorm[act]
         active[act] = (res[act] > tol) & (its[act] < maxiter)
     return x, its, res, products
@@ -631,7 +718,7 @@ class IterativeSystem:
         CHIEF points, as a backend array.
     cdtype : dtype
         Complex type of the products.
-    integration : {"analytic", "centroid"}
+    integration : {"analytic", "near", "centroid"}
         Integration of the kernel.
     pairs : tuple of ndarray, optional
         ``(rows, cols)`` from `nearfield_pairs` for the preconditioner. Default: no preconditioner.
@@ -646,6 +733,9 @@ class IterativeSystem:
         square CBIE rows only; the CHIEF rows are then used by `chief_residual` alone.
     coefficient : complex or ndarray, optional
         Single-layer multiplier jk beta, uniform or one value per source element.
+    chief_weight : float
+        Multiplier of the CHIEF rows in LSQR. Scale their right-hand sides by the
+        same factor. GMRES checks the unscaled residual.
 
     Attributes
     ----------
@@ -655,10 +745,11 @@ class IterativeSystem:
     """
 
     def __init__(self, k, el, chief, cdtype, integration="analytic", pairs=None, tol=1e-5,
-                 maxiter=1000, budget_mb=256.0, krylov="lsqr", coefficient=None):
+                 maxiter=1000, budget_mb=256.0, krylov="lsqr", coefficient=None, chief_weight=1.):
         if krylov not in ("lsqr", "gmres"):
             raise ValueError(f"unknown krylov {krylov!r} (lsqr or gmres)")
         self.krylov = krylov
+        self.inner_elements = None
         bk, xp = el.bk, el.bk.xp
         self.k, self.el, self.cdt, self.integration, self.budget_mb = (
             k, el, cdtype, integration, budget_mb)
@@ -667,9 +758,13 @@ class IterativeSystem:
         self.targets = el.centroids if chief is None or len(chief) == 0 else xp.concatenate(
             [el.centroids, bk.asarray(chief, dtype=el.real_dtype)])
         self.M = int(self.targets.shape[0])
+        self.chief_weight = chief_weight if self.M > self.N else 1.
         self.tol, self.maxiter = float(tol), int(maxiter)
         self.coefficient = coefficient if coefficient is not None and np.any(coefficient) else None
         start = time.perf_counter()
+        self.corrections = None
+        if integration == "near" and k:
+            self.corrections = tuple(_near_blocks(self.targets, el, self.N))
         self.layer = None
         if self.coefficient is not None and product_kernels(el, integration) == "numba":
             self.layer = _SingleLayer(k, self.targets, el, coefficient)
@@ -682,17 +777,26 @@ class IterativeSystem:
                       "setup_seconds": time.perf_counter() - start}
 
     def _apply(self, targets, X, adjoint):
+        blocks = self.corrections
+        if blocks and len(targets) == self.N:
+            blocks = blocks[:1]
         return double_layer_apply(
             self.k, targets, self.el, X, self.cdt, self.integration, n_self=self.N, diag=0.5,
             adjoint=adjoint, budget_mb=self.budget_mb, coefficient=self.coefficient,
-            layer=self.layer).astype(np.complex128)
+            layer=self.layer, corrections=blocks).astype(np.complex128)
 
     def A(self, X):
         """A X (M, m) for X (N, m), in complex128."""
-        return self._apply(self.targets, X, False)
+        out = self._apply(self.targets, X, False)
+        if self.chief_weight != 1.:
+            out[self.N:] *= self.chief_weight
+        return out
 
     def AH(self, Y):
         """A^H Y (N, m) for Y (M, m), in complex128."""
+        if self.chief_weight != 1.:
+            Y = Y.copy()
+            Y[self.N:] *= self.chief_weight
         return self._apply(self.targets, Y, True)
 
     def A_sq(self, X):
@@ -703,13 +807,29 @@ class IterativeSystem:
         """Conjugate transpose product with the square CBIE rows."""
         return self._apply(self.el.centroids, Y, True)
 
-    def restart(self, columns):
-        """Restart length of GMRES, between 10 and 60.
+    def _inner(self, adjoint):
+        """Preconditioned square product for the Arnoldi basis."""
+        el = self.inner_elements
+        if el is None:
+            return None
+        method = "analytic" if self.integration == "near" else self.integration
+        solve = self.P.solve_h if adjoint else self.P.solve
 
-        The Krylov basis, of 16 (restart + 1) N columns bytes, is kept within `budget_mb`.
-        """
-        return int(min(60, max(10, self.budget_mb * 2 ** 20
-                               // (16 * self.N * max(columns, 1)) - 1)))
+        def apply(v):
+            x = solve(v)
+            y = double_layer_apply(self.k, el.centroids, el, x, np.complex64, method,
+                                   n_self=self.N, diag=0.5, adjoint=adjoint,
+                                   budget_mb=self.budget_mb).astype(np.complex128)
+            if self.corrections:
+                y += self.k ** 2 * self.corrections[0][1].apply(x, adjoint)
+            self.stats["single_products"] = self.stats.get("single_products", 0) + 1
+            return y
+
+        return apply
+
+    def restart(self, columns):
+        """Restart length of GMRES for a block of right-hand sides."""
+        return gmres_restart(self.N, columns, self.budget_mb)
 
     def chief_residual(self, x, b):
         """Maximum relative CHIEF residual across the columns of the CBIE solution.
@@ -747,7 +867,7 @@ class IterativeSystem:
         if self.krylov == "gmres":
             b = self.xp.asarray(b, dtype=np.complex128)[:self.N]
             y, its, res, prods = gmres(lambda V: self.A_sq(P.solve(V)), b, self.tol, self.maxiter,
-                                       self.restart(b.shape[1]), self.xp)
+                                       self.restart(b.shape[1]), self.xp, inner=self._inner(False))
             self._record(its, res, prods)
             return P.solve(y)
         y, its, res, prods = lsqr(lambda V: self.A(P.solve(V)), lambda U: P.solve_h(self.AH(U)), b,
@@ -767,13 +887,15 @@ class IterativeSystem:
         if self.krylov == "gmres":
             th = self.xp.asarray(t, dtype=np.complex128).conj().T
             z, its, res, prods = gmres(lambda V: self.AH_sq(P.solve_h(V)), th, self.tol,
-                                       self.maxiter, self.restart(th.shape[1]), self.xp)
+                                       self.maxiter, self.restart(th.shape[1]), self.xp,
+                                       inner=self._inner(True))
             self._record(its, res, prods)
             W = self.xp.zeros((th.shape[1], self.M), dtype=np.complex128)
             W[:, :self.N] = P.solve_h(z).conj().T
             return W
         rhs = P.solve_h(self.xp.asarray(t, dtype=np.complex128).conj().T)
         w, its, res, prods = lsqr(lambda V: P.solve_h(self.AH(V)), lambda U: self.A(P.solve(U)),
-                                  rhs, self.M, self.tol, self.maxiter, consistent=True, xp=self.xp)
+                                  rhs, self.M, self.tol, self.maxiter, consistent=True, xp=self.xp,
+                                  checkpoint=_adjoint_checkpoint.get())
         self._record(its, res, prods)
         return w.conj().T

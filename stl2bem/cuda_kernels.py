@@ -13,22 +13,37 @@ import functools
 
 import numpy as np
 
-_SRC = r"""
+_HEADER = r"""
 #include <cupy/complex.cuh>
 typedef REAL rt;
 typedef complex<rt> cplx;
 
+__device__ __forceinline__ rt quadrature_distance(rt x, rt y, rt z)
+{
+    const rt r2 = x * x + y * y + z * z;
+    // A subnormal squared distance can flush to zero even for a normal displacement.
+    if (sizeof(rt) == sizeof(float) && r2 < 1.17549435e-38f) {
+        const rt scale = 18446744073709551616.0f;  // 2^64
+        x *= scale; y *= scale; z *= scale;
+        return SQRT(x * x + y * y + z * z) / scale;
+    }
+    return SQRT(r2);
+}
+"""
+
+_SRC = _HEADER + r"""
 extern "C" __global__ void double_layer(
     const rt* __restrict__ x, const rt* __restrict__ v0, const rt* __restrict__ v1,
     const rt* __restrict__ v2, const rt* __restrict__ n2, const rt* __restrict__ nrm,
     const rt* __restrict__ cen, const rt* __restrict__ area, const rt* __restrict__ qp,
     const rt* __restrict__ qw, const int nq, const rt k, const long long T, const long long N,
-    cplx* out, const long long st, const long long sj, const int centroid_rule, const int exclude_self)
+    cplx* out, const long long st, const long long sj,
+    const int centroid_rule, const int exclude_self)
 {
     const long long p = (long long)blockDim.x * blockIdx.x + threadIdx.x;
     if (p >= T * N) return;
     long long t, j;
-    if (st == 1) { t = p % T; j = p / T; }             // consecutive threads write consecutive memory
+    if (st == 1) { t = p % T; j = p / T; }  // adjacent threads write adjacent entries
     else         { j = p % N; t = p / N; }
     cplx* o = out + t * st + j * sj;
     if (exclude_self && t == j) { *o = cplx(0, 0); return; }
@@ -52,7 +67,8 @@ extern "C" __global__ void double_layer(
         return;
     }
 
-    // static part: Omega / (4 pi) = atan2(a . (b x c), den) / (2 pi), a, b, c the vertices seen from x
+    // a, b and c run from x to the vertices.
+    // Static part: Omega / (4 pi) = atan2(a . (b x c), den) / (2 pi).
     const rt ax = v0[3 * j] - xx, ay = v0[3 * j + 1] - xy, az = v0[3 * j + 2] - xz;
     const rt bx = v1[3 * j] - xx, by = v1[3 * j + 1] - xy, bz = v1[3 * j + 2] - xz;
     const rt cx = v2[3 * j] - xx, cy = v2[3 * j + 1] - xy, cz = v2[3 * j + 2] - xz;
@@ -60,31 +76,36 @@ extern "C" __global__ void double_layer(
     const rt lb = SQRT(bx * bx + by * by + bz * bz);
     const rt lc = SQRT(cx * cx + cy * cy + cz * cz);
     const rt trip = ax * n2[3 * j] + ay * n2[3 * j + 1] + az * n2[3 * j + 2];
-    const rt den = la * lb * lc + (ax * bx + ay * by + az * bz) * lc + (ax * cx + ay * cy + az * cz) * lb
+    const rt den = la * lb * lc + (ax * bx + ay * by + az * bz) * lc
+                     + (ax * cx + ay * cy + az * cz) * lb
                      + (bx * cx + by * cy + bz * cz) * la;
     const rt stat = ATAN2(trip, den) / two_pi;
 
-    // dynamic part: sum_q w_q D(r_q) (R_q . n / r_q), D(r) = ((z - 1) e^z + 1) / (4 pi r^2), z = -jkr
+    // Dynamic part: sum_q w_q D(r_q) (R_q . n / r_q).
+    // D(r) = ((z - 1) e^z + 1) / (4 pi r^2), z = -jkr.
     const rt c2 = (rt)0.5, c3 = (rt)(1.0 / 3.0), c4 = (rt)0.125, c5 = (rt)(1.0 / 30.0),
                c6 = (rt)(1.0 / 144.0);
     cplx dyn(0, 0);
     for (int q = 0; q < nq; ++q) {
         const rt* y = qp + 3 * ((long long)q * N + j);
         const rt Rx = xx - y[0], Ry = xy - y[1], Rz = xz - y[2];
-        const rt r = SQRT(Rx * Rx + Ry * Ry + Rz * Rz);
+        const rt r = quadrature_distance(Rx, Ry, Rz);
         const rt Rn = Rx * nx + Ry * ny + Rz * nz;
         const rt kr = k * r;
         const cplx z(0, -kr);
         cplx num;
+        rt divisor;
         if (kr < (rt)0.1) {
-            num = z * z * (c2 + z * (c3 + z * (c4 + z * (c5 + z * c6))));
+            num = -(k * k) * (c2 + z * (c3 + z * (c4 + z * (c5 + z * c6))));
+            divisor = four_pi;
         } else {
             rt s, c;
             SINCOS(kr, &s, &c);
             num = (z - (rt)1) * cplx(c, -s) + (rt)1;
+            divisor = four_pi * r * r;
         }
         const rt rs = r > 0 ? r : (rt)1;
-        dyn += qw[q] * num / (four_pi * rs * rs) * (Rn / rs);
+        dyn += qw[q] * num / divisor * (Rn / rs);
     }
     *o = stat + dyn * area[j];
 }
@@ -148,11 +169,7 @@ def double_layer_gpu(k: float, x, el, out, integration: str, exclude_self: bool)
 # the rounding error of single precision grows with the chunk length and the number of chunks, not
 # with N. The loop range is split over gridDim.y blocks, whose partial sums (S, rows, KC) are added
 # afterwards. Memory: O((rows + N) * columns), never O(N^2).
-_MF_SRC = r"""
-#include <cupy/complex.cuh>
-typedef REAL rt;
-typedef complex<rt> cplx;
-
+_MF_SRC = _HEADER + r"""
 struct Elem {
     rt v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z;   // vertices
     rt mx, my, mz;                                    // 2 * area * normal
@@ -162,8 +179,10 @@ struct Elem {
     rt q[3 * NQ];                                     // quadrature points
 };
 
-__device__ __forceinline__ void load_elem(Elem& e, const rt* __restrict__ v0, const rt* __restrict__ v1,
-    const rt* __restrict__ v2, const rt* __restrict__ n2, const rt* __restrict__ nrm, const rt* __restrict__ cen,
+__device__ __forceinline__ void load_elem(
+    Elem& e, const rt* __restrict__ v0, const rt* __restrict__ v1,
+    const rt* __restrict__ v2, const rt* __restrict__ n2,
+    const rt* __restrict__ nrm, const rt* __restrict__ cen,
     const rt* __restrict__ area, const rt* __restrict__ qp, const long long j, const long long N)
 {
     e.v0x = v0[3 * j]; e.v0y = v0[3 * j + 1]; e.v0z = v0[3 * j + 2];
@@ -184,7 +203,7 @@ __device__ __forceinline__ void load_elem(Elem& e, const rt* __restrict__ v0, co
 __device__ __forceinline__ cplx entry(const rt xx, const rt xy, const rt xz, const Elem& e,
                                       const rt* __restrict__ qw, const rt k)
 {
-    const rt four_pi = (rt)12.566370614359172, two_pi = (rt)6.283185307179586;
+    const rt four_pi = (rt)12.566370614359172;
 #if CENTROID
     const rt Rx = xx - e.cx, Ry = xy - e.cy, Rz = xz - e.cz;
     const rt r = SQRT(Rx * Rx + Ry * Ry + Rz * Rz);
@@ -197,6 +216,7 @@ __device__ __forceinline__ cplx entry(const rt xx, const rt xy, const rt xz, con
     }
     return cplx(0, 0);
 #else
+    const rt two_pi = (rt)6.283185307179586;
     const rt ax = e.v0x - xx, ay = e.v0y - xy, az = e.v0z - xz;
     const rt bx = e.v1x - xx, by = e.v1y - xy, bz = e.v1z - xz;
     const rt cx = e.v2x - xx, cy = e.v2y - xy, cz = e.v2z - xz;
@@ -204,7 +224,8 @@ __device__ __forceinline__ cplx entry(const rt xx, const rt xy, const rt xz, con
     const rt lb = SQRT(bx * bx + by * by + bz * bz);
     const rt lc = SQRT(cx * cx + cy * cy + cz * cz);
     const rt trip = ax * e.mx + ay * e.my + az * e.mz;
-    const rt den = la * lb * lc + (ax * bx + ay * by + az * bz) * lc + (ax * cx + ay * cy + az * cz) * lb
+    const rt den = la * lb * lc + (ax * bx + ay * by + az * bz) * lc
+                     + (ax * cx + ay * cy + az * cz) * lb
                      + (bx * cx + by * cy + bz * cz) * la;
     const rt stat = ATAN2(trip, den) / two_pi;
     const rt c2 = (rt)0.5, c3 = (rt)(1.0 / 3.0), c4 = (rt)0.125, c5 = (rt)(1.0 / 30.0),
@@ -213,20 +234,23 @@ __device__ __forceinline__ cplx entry(const rt xx, const rt xy, const rt xz, con
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
         const rt Rx = xx - e.q[3 * q], Ry = xy - e.q[3 * q + 1], Rz = xz - e.q[3 * q + 2];
-        const rt r = SQRT(Rx * Rx + Ry * Ry + Rz * Rz);
+        const rt r = quadrature_distance(Rx, Ry, Rz);
         const rt Rn = Rx * e.nx + Ry * e.ny + Rz * e.nz;
         const rt kr = k * r;
         const cplx z(0, -kr);
         cplx num;
+        rt divisor;
         if (kr < (rt)0.1) {
-            num = z * z * (c2 + z * (c3 + z * (c4 + z * (c5 + z * c6))));
+            num = -(k * k) * (c2 + z * (c3 + z * (c4 + z * (c5 + z * c6))));
+            divisor = four_pi;
         } else {
             rt s, c;
             SINCOS(kr, &s, &c);
             num = (z - (rt)1) * cplx(c, -s) + (rt)1;
+            divisor = four_pi * r * r;
         }
         const rt rs = r > 0 ? r : (rt)1;
-        dyn += qw[q] * num / (four_pi * rs * rs) * (Rn / rs);
+        dyn += qw[q] * num / divisor * (Rn / rs);
     }
     return stat + dyn * e.area;
 #endif
@@ -381,7 +405,8 @@ extern "C" __global__ void dl_rmatvec(
 #pragma unroll
         for (int c = 0; c < KC; ++c) sub[c] = cplx(0, 0);
         for (long long t = tb; t < te; ++t) {
-            cplx a = (t < n_self && t == j) ? cplx(diag, 0) : entry(x[3 * t], x[3 * t + 1], x[3 * t + 2], e, qw, k);
+            cplx a = (t < n_self && t == j) ? cplx(diag, 0)
+                     : entry(x[3 * t], x[3 * t + 1], x[3 * t + 2], e, qw, k);
 #if IMPEDANCE
             if (d[j] != cplx(0, 0))
                 a += d[j] * single_layer(x[3*t], x[3*t+1], x[3*t+2], e, qw, k, cutoff2[j]);

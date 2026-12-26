@@ -2,6 +2,108 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-27
+
+### Added
+
+- `refine_frequencies` refines a rigid surface until microphone pressures
+  agree across successive meshes at each frequency.
+- `--save_adjoint` stores receiver rows for new plane-wave directions with
+  `stl2bem evaluate` or `evaluate_directions`. Both can evaluate saved rows in
+  double precision without another solve.
+- `Table.interpolate_directions` interpolates pressures in azimuth and elevation.
+- `Table.interpolate_frequencies` estimates complex pressures using cubic splines
+  or a rational fit with a shared denominator.
+- `Table.suggest_frequency_checks` selects frequencies for additional solves.
+- `doa_error` reports signed elevation errors and the range of errors for tied directions.
+- GMRES supports single precision products with double precision residual checks
+  for rigid bodies (`--solver iterative --precision mixed`).
+- STL errors identify the input triangles at a defective edge or surface intersection.
+- `Table.impulse_response` returns the time axis and real impulse responses
+  for a uniformly spaced frequency grid starting at 0 Hz.
+- `join_frequencies` combines pressure tables from separate frequency bands in memory.
+- `stl2bem compare --phase_step` measures differences in phase change between
+  successive frequencies.
+- `stl2bem compare --second_reference` and `compare_tables(second_reference=...)`
+  compare all three pairs of pressure tables at the same frequencies and directions.
+- `Table.interpolate_azimuths` estimates complex pressures between equally spaced
+  directions at one elevation and source distance.
+- `--max_frequencies` limits new solves in a sweep. Continue from the saved
+  table with `--resume`.
+- `stl2bem --max_edge` and `simulate(max_edge=...)` subdivide a closed STL before
+  solving. `--max_triangles` limits the size of an STL or STEP mesh.
+- `--integration near` corrects the leading dynamic term of the double layer
+  for closely spaced surfaces. Both direct and iterative solves support it.
+- `stl2bem-prep --solid` merges closed STL parts by testing voxel centres.
+  For a single shell, it checks for splits and changes in the number of through holes.
+- `stl2bem-prep --air_path` checks that a straight line through a passage stays in air.
+- `simulate` accepts a CAD model and microphone coordinates and returns a pressure table.
+  Use `Table.response` to select a source angle and frequency, or `Table.level_db` for relative levels.
+- `mesh_from_step` and `--step` mesh a solid or separate bodies in one STEP file.
+  `--min_circle_segments` sets a lower bound on the number of segments per circular edge.
+  `stl2bem-prep --target_edge` saves the surface as STL.
+- `receiver_projections` reports the nearest surface position and distance for each
+  microphone and flags ties between distinct positions.
+- `--frequencies`, `--azimuths` and `--elevations` select the samples to compute.
+- `python -m stl2bem` runs the command line solver and table commands.
+- `stl2bem inspect` lists saved frequencies and microphone responses.
+  Use `--csv` or `write_csv` to export them.
+- `inspect --spectrum` and `Table.azimuth_rms` give the RMS pressure over azimuth
+  at each frequency for a selected elevation.
+- `stl2bem compare` and `compare_tables` report pressure, level and phase differences
+  by frequency, microphone and elevation. Use `--maxima` or `maxima=True` to locate
+  the source of each largest difference. Select a single microphone and elevation
+  with `--microphone` and `--elevation`.
+- `--precision mixed` refines rigid adjoint solves with single precision LU factors
+  or GPU QR factors when CHIEF equations are active. `inspect --progress` reports
+  the method at each frequency and any double precision retries.
+- `--chief_band` reduces the weight of interior equations at low frequencies
+  on closed rigid meshes. Use `chief_band=True` in Python.
+- For rigid bodies without CHIEF points, the solver and `inspect` flag sweeps
+  that reach the lower bound for the first interior resonance.
+- `--time_limit` pauses a sweep between frequencies. `--resume` reuses completed results.
+  `inspect --progress` reports the status and duration of each frequency, including failed solves.
+  For paused direct solves, `inspect` estimates the remaining time from consistent timings.
+
+### Changed
+
+- Iterative solve times in `estimate_cost` and `--dry_run` account for GPU
+  precision, quadrature and the residual check in each GMRES cycle.
+- `doa_error` reuses steering phases across source directions in SRP-PHAT.
+  Invalid methods, search modes and noninteger source indices raise `ValueError`.
+- `--n_el 1` and `spherical_doa_grid(n_el=1)` select the horizontal plane.
+  Use `--elevations -90` for the previous direction.
+- `mesh_from_arrays` orients closed components separately. Pressures can change
+  for meshes with reversed shells.
+- `--dry_run` shows microphone displacement in the CAD frame and flags distinct
+  surface positions at the same minimum distance.
+- Automatic CHIEF placement checks the distance to the nearest triangle surface.
+  On thin walls, this can change the point count and the microphone responses near resonance.
+- Surface pressures can change when a microphone lies at or near a quadrature
+  node. Start a new file for surface calculations. Completed tables remain readable.
+- The command line requires `--overwrite` to replace output files. Use `--resume`
+  to continue a calculation with the same settings.
+- `free_field` retains the phase origin and uses the table's sound speed unless you specify `c`.
+- `--resume` leaves existing free-field and SOFA files intact.
+
+### Fixed
+
+- `--exterior_only` detects intersections within a shell, including overlaps
+  beyond a shared edge or vertex.
+- Surface receivers require analytic integration and a positive evaluation height.
+- Automatic placement and `snap` reject requests for more receivers than elements.
+  `--receivers field` requires microphone coordinates outside the body.
+- `solve_table` and `write_free_field` reject negative or non-finite frequencies
+  and store frequencies and microphone coordinates in double precision.
+- `load_table` and `doa_error` include band endpoints at the precision of the
+  stored frequencies. `doa_error` rejects a flat direction score.
+- `solve_table` rejects field receivers and point sources on the mesh or inside sealed cavities.
+- `estimate_cost` accounts for the GMRES basis and its conjugate during the restart cycle.
+- `double_layer_apply` handles empty products and avoids overflow near quadrature nodes.
+- `load_table` and `--resume` check stored convergence flags and residuals.
+- `write_sofa` checks source distances, directions and pressure dimensions before export.
+- `clean_paths` copies stored adjoint rows with the pressure table.
+
 ## 0.7.1 - 2026-12-25
 
 ### Fixed

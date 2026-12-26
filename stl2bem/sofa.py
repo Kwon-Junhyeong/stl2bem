@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._inputs import check_source_distance, coordinates, directions, frequencies, source_positions
 from ._metadata import file_error, file_label, table_attribute
 from .analysis import Table, load_table
 
@@ -20,6 +21,34 @@ COMMENT = ("Transfer functions computed by the boundary element method (stl2bem)
            "signals (FFT kernel exp(-jwt)) are S(w) * Data. ")
 COMMENT_PLANE = "Sources are plane waves: the SourcePosition distance is nominal (1 m)."
 COMMENT_POINT = "Sources are point sources (near field) at SourcePosition."
+
+
+def _export_data(table):
+    """Check the pressure axes and return the table and source distances in metres."""
+    pos = coordinates(table.positions, "receiver positions")
+    doa = directions(table.doa)
+    freqs = frequencies(table.freqs)
+    p = np.asarray(table.p)
+    if p.shape != (len(pos), len(doa), len(freqs)):
+        raise ValueError("pressure shape must match receivers, directions and frequencies")
+    if p.dtype.kind not in "iufc" or not np.isfinite(p).all():
+        raise ValueError("pressures must be finite numbers")
+    dist = np.ones(len(doa))
+    sources = table.sources
+    incidence = table.attrs.get("incidence")
+    if ((incidence == "point" and sources is None)
+            or (incidence == "plane" and sources is not None)):
+        raise ValueError("source positions disagree with the incidence type")
+    if sources is not None:
+        sources, unit = source_positions(sources)
+        if len(sources) != len(doa):
+            raise ValueError("expected one source position per direction")
+        if not np.allclose(unit, doa, atol=1e-6, rtol=0):
+            raise ValueError("source positions disagree with the directions")
+        check_source_distance(sources, pos)
+        dist = np.linalg.norm(sources, axis=1)
+        doa = unit
+    return Table(p, doa, freqs, pos, table.attrs, sources), dist
 
 
 def to_sofa(table, title: str = "", author_contact: str = "", organization: str = "",
@@ -38,6 +67,11 @@ def to_sofa(table, title: str = "", author_contact: str = "", organization: str 
     Returns
     -------
     sofa : sofar.Sofa
+
+    Raises
+    ------
+    ValueError
+        If pressures, frequencies or coordinates are invalid or their dimensions do not match.
     """
     try:
         import sofar as sf
@@ -45,14 +79,12 @@ def to_sofa(table, title: str = "", author_contact: str = "", organization: str 
         raise ImportError("SOFA export needs the package sofar: pip install sofar") from e
     from . import __version__
 
-    t = table if isinstance(table, Table) else load_table(table)
+    t, dist = _export_data(table if isinstance(table, Table) else load_table(table))
     az, el = t.az_el
     s = sf.Sofa("GeneralTF", version="2.0")
     s.Data_Real = np.ascontiguousarray(t.p.real.transpose(1, 0, 2), dtype=np.float64)  # (M, R, N)
     s.Data_Imag = np.ascontiguousarray(t.p.imag.transpose(1, 0, 2), dtype=np.float64)
     s.N = np.asarray(t.freqs, np.float64)
-    # plane waves: nominal 1 m
-    dist = np.ones_like(az) if t.sources is None else np.linalg.norm(t.sources, axis=1)
     s.SourcePosition = np.column_stack([az, el, dist])
     s.ReceiverPosition = np.asarray(t.positions, np.float64)
     body = str(t.attrs.get("body_id", "stl2bem table"))
@@ -87,9 +119,10 @@ def write_sofa(table, path, compression: int = 4, **kwargs) -> Path:
     Returns
     -------
     path : Path
+        Output filename with the .sofa suffix.
     """
     import sofar as sf
-    path = Path(path)
+    path = Path(path).with_suffix(".sofa")
     sf.write_sofa(str(path), to_sofa(table, **kwargs), compression=compression)
     return path
 

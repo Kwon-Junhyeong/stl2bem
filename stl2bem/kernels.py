@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 
 import numpy as np
 
@@ -23,6 +24,10 @@ QUAD_RULES = {
                   [_C7, _D7, _D7], [_D7, _C7, _D7], [_D7, _D7, _C7]]),
         np.array([0.225] + [0.132394152788506] * 3 + [0.125939180544827] * 3)),
 }
+
+
+class _CollapsedTriangle(ValueError):
+    """Rounding the coordinates to single precision gives a zero-area triangle."""
 
 
 class Elements:
@@ -66,6 +71,13 @@ class Elements:
         if dyn_quad not in QUAD_RULES:
             raise ValueError(f"dyn_quad must be one of {sorted(QUAD_RULES)}")
         v = np.asarray(verts, np.float64)[np.asarray(tris)]  # (N, 3, 3)
+        if real_dtype == np.float32:
+            rounded = v.astype(np.float32).astype(np.float64)
+            edges = rounded[:, 1:] - rounded[:, :1]
+            cross = np.cross(edges[:, 0], edges[:, 1])
+            if np.any(np.all(cross == 0, axis=1)):
+                raise _CollapsedTriangle("triangle collapses in single precision. "
+                                         "Recenter the mesh or use double precision.")
         bary, w = QUAD_RULES[dyn_quad]
         qp = np.einsum("qa,nak->qnk", bary, v)  # (Q, N, 3)
         asr = lambda a: bk.asarray(np.ascontiguousarray(a), dtype=real_dtype)
@@ -75,6 +87,8 @@ class Elements:
         self.centroids, self.normals, self.areas = asr(centroids), asr(normals), asr(areas)
         self.qp, self.qw = asr(qp), [float(x) for x in w]
         self.real_dtype = real_dtype
+        self._near_self = None
+        self._near_extra = []
 
 
 def _dynamic_factor(xp, k, r, cdtype):
@@ -113,8 +127,9 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
         Elements of the surface.
     cdtype : dtype
         Complex type of the matrix.
-    integration : {"analytic", "centroid"}
+    integration : {"analytic", "near", "centroid"}
         ``"analytic"`` integrates the static part exactly and the dynamic part by quadrature.
+        ``"near"`` also integrates the leading dynamic term on nearby elements.
         ``"centroid"`` evaluates the whole kernel at the element centroid.
     exclude_self : bool
         The targets are the element centroids in element order. The diagonal is then the principal
@@ -135,8 +150,16 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
     -------
     M : array of complex, shape (T, N)
     """
+    if integration == "near":
+        matrix = double_layer(k, targets, el, cdtype, "analytic", exclude_self, tile,
+                              budget_mb, threads, out, fused)
+        if k:
+            x = el.bk.asarray(targets, dtype=el.real_dtype)
+            for rows, block in _near_blocks(x, el, el.n if exclude_self else 0):
+                block.add(matrix[rows], k)
+        return matrix
     if integration not in ("analytic", "centroid"):
-        raise ValueError(f"unknown integration {integration!r} (analytic or centroid)")
+        raise ValueError(f"unknown integration {integration!r} (analytic, near or centroid)")
     bk, xp = el.bk, el.bk.xp
     x_all = bk.asarray(targets, dtype=el.real_dtype)
     if x_all.ndim != 2 or x_all.shape[1] != 3:
@@ -207,7 +230,7 @@ def _fill_rows(k, x_all, el, M, t0, t1, cdtype, integration):
         blk += dyn * el.areas[None]
         del dyn
     else:
-        raise ValueError(f"unknown integration {integration!r} (analytic or centroid)")
+        raise ValueError(f"unknown integration {integration!r} (analytic, near or centroid)")
     M[t0:t1] = blk
 
 
@@ -365,6 +388,158 @@ def _triangle_inv_r(points, v0, v1, v2, normals):
         total += dist * (np.arcsinh(dot(v, tangent) / radius)
                          - np.arcsinh(dot(u, tangent) / radius))
     return total
+
+
+def _correction_coefficients(x, points, normals, areas, qp, weights):
+    """Coefficient of k squared in the quadrature error of each paired double layer."""
+    a, b, c = points.transpose(1, 0, 2)
+    height = np.einsum("ij,ij->i", x - a, normals)
+    exact = height * _triangle_inv_r(x, a, b, c, normals)
+    sampled = 0.
+    for q, weight in zip(qp, weights):
+        delta = x - q
+        radius = np.linalg.norm(delta, axis=1)
+        radius[radius == 0] = 1.
+        sampled += weight * np.einsum("ij,ij->i", delta, normals) / radius
+    return (sampled * areas - exact) / (8 * math.pi)
+
+
+def _correction_radii(vertices, centres):
+    return 4 * np.linalg.norm(vertices - centres[:, None], axis=2).max(1)
+
+
+def count_correction_pairs(mesh, receivers=None):
+    """Count candidate pairs for the double-layer correction, excluding the diagonal.
+
+    Parameters
+    ----------
+    mesh : Mesh
+        Surface mesh in metres.
+    receivers : array_like of shape (R, 3), optional
+        Receiver positions in metres, in the mesh frame. Omit for element receivers.
+
+    Returns
+    -------
+    int
+        Value for `correction_nnz` in `estimate_cost`. Interior points are counted separately.
+    """
+    from scipy.spatial import cKDTree
+
+    points = mesh.centroids
+    if receivers is not None:
+        positions = np.asarray(receivers, dtype=float)
+        if positions.ndim != 2 or positions.shape[1] != 3:
+            raise ValueError("receivers must have shape (R, 3)")
+        points = np.vstack((points, positions))
+    radii = _correction_radii(mesh.verts[mesh.tris], mesh.centroids)
+    counts = cKDTree(points).query_ball_point(mesh.centroids, radii, return_length=True)
+    return int(counts.sum()) - len(mesh.tris)
+
+
+def _near_matrix(x, el, n_self):
+    """Sparse geometric correction for the leading dynamic term of the double layer."""
+    from scipy.sparse import coo_matrix
+    from scipy.spatial import cKDTree
+
+    host = el.bk.asnumpy
+    vertices = np.stack([host(v) for v in (el.v0, el.v1, el.v2)], axis=1).astype(np.float64)
+    centres = host(el.centroids).astype(np.float64)
+    normals = host(el.normals).astype(np.float64)
+    areas = host(el.areas).astype(np.float64)
+    qp = host(el.qp).astype(np.float64)
+    radii = _correction_radii(vertices, centres)
+    tree = cKDTree(x)
+    counts = tree.query_ball_point(centres, radii, return_length=True)
+    ends = counts.cumsum()
+    rows, cols, values = [], [], []
+    start = 0
+    chunk = 16384
+    while start < el.n:
+        # Limit the neighbour lists as well as the arrays of paired coordinates.
+        offset = ends[start - 1] if start else 0
+        stop = max(start + 1, int(ends.searchsorted(offset + chunk, side="right")))
+        group = slice(start, stop)
+        start = stop
+        if ends[stop - 1] == offset:
+            continue
+        hits = tree.query_ball_point(centres[group], radii[group], return_sorted=False)
+        i = np.concatenate(hits).astype(np.intp, copy=False)
+        j = np.repeat(np.arange(group.start, stop), counts[group])
+        keep = (i != j) | (i >= n_self)
+        i, j = i[keep], j[keep]
+        for p in range(0, len(i), chunk):
+            r, s = i[p:p + chunk], j[p:p + chunk]
+            coeff = _correction_coefficients(x[r], vertices[s], normals[s], areas[s],
+                                             qp[:, s], el.qw)
+            # Taper the correction between three and four source radii.
+            u = np.clip(4 - 4 * np.linalg.norm(x[r] - centres[s], axis=1) / radii[s], 0, 1)
+            coeff *= u * u * (3 - 2 * u)
+            use = coeff != 0
+            rows.append(r[use].astype(np.int32))
+            cols.append(s[use].astype(np.int32))
+            values.append(coeff[use].astype(el.real_dtype))
+    shape = (len(x), el.n)
+    if not values:
+        return coo_matrix(shape, dtype=el.real_dtype)
+    return coo_matrix((np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))),
+                      shape=shape)
+
+
+class _NearCorrection:
+    """Frequency-independent entries shared by matrix assembly and products."""
+
+    def __init__(self, targets, el, n_self):
+        self.targets = targets
+        self.n_self = n_self
+        start = time.perf_counter()
+        self.host = _near_matrix(targets, el, n_self)
+        self.setup_seconds = time.perf_counter() - start
+        self.bk = el.bk
+        self.entries = self.operator = self.lookup = None
+
+    def add(self, block, k):
+        if self.entries is None:
+            a = self.host
+            self.entries = tuple(self.bk.asarray(t) for t in (a.row, a.col, a.data))
+        row, col, values = self.entries
+        block[row, col] += k ** 2 * values
+
+    def apply(self, x, adjoint):
+        if self.operator is None or self.operator.dtype != x.dtype:
+            matrix = self.host.tocsr().astype(x.dtype)
+            if self.bk.gpu:
+                from cupyx.scipy.sparse import csr_matrix
+                matrix = csr_matrix(matrix)
+            self.operator = matrix
+        # Entries are real, so the adjoint uses the transpose.
+        return (self.operator.T if adjoint else self.operator) @ x
+
+    def pairs(self, rows, cols):
+        if self.lookup is None:
+            self.lookup = self.host.tocsr()
+        return np.asarray(self.lookup[rows, cols]).ravel()
+
+
+def _near_blocks(x, el, n_self=0):
+    """Keep the centroid block separate from optional CHIEF and receiver rows."""
+    if n_self == el.n:
+        if el._near_self is None:
+            centres = el.bk.asnumpy(el.centroids).astype(np.float64)
+            el._near_self = _NearCorrection(centres, el, el.n)
+        yield slice(0, el.n), el._near_self
+    start = el.n if n_self == el.n else 0
+    if len(x) > start:
+        targets = el.bk.asnumpy(x[start:])
+        # Interior points and receivers alternate during a frequency sweep.
+        for block in el._near_extra:
+            if block.n_self == n_self - start and np.array_equal(block.targets, targets):
+                el._near_extra.remove(block)
+                break
+        else:
+            block = _NearCorrection(targets.astype(np.float64), el, n_self - start)
+        el._near_extra.insert(0, block)
+        del el._near_extra[2:]
+        yield slice(start, len(x)), block
 
 
 def _near_radii(el):

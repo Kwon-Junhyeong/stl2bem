@@ -18,7 +18,23 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".${{ matrix.extras }}" pytest sofar
+      - name: Install Gmsh
+        if: matrix.python == '3.11' && matrix.extras != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglu1-mesa
+          python -m pip install -e ".[step]"
+          python -c "import gmsh"
       - run: python -m pytest -q
+      - name: Test STEP input from the source distribution
+        if: matrix.python == '3.11' && matrix.extras != ''
+        run: |
+          python -m pip install build
+          python -m build --sdist
+          mkdir "$RUNNER_TEMP/sdist"
+          tar -xzf dist/*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/sdist"
+          cd "$RUNNER_TEMP/sdist"
+          python -m pytest -q tests/test_step.py tests/test_simulation.py::test_step_command
 
   python310:
     runs-on: ubuntu-24.04

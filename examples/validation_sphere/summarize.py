@@ -35,8 +35,8 @@ vals["ring_err_old"] = [float(np.abs(r["old"][:, i] - r["exact"][idx_old, i]).me
 
 c = json.load(open(os.path.join(D, "convergence.json")))
 vals["convergence"] = c
-json.dump(vals, open(os.path.join(HERE, "results.json"), "w"), indent=1)
-with open(os.path.join(HERE, "results.md"), "w") as fm:
+json.dump(vals, open(os.path.join(D, "results.json"), "w"), indent=1)
+with open(os.path.join(D, "results.md"), "w") as fm:
     fm.write("# Validation: rigid sphere\n\n"
              f"Field map ({vals['elements']} elements, ka = {vals['ka']:.2f}, "
              f"{vals['points']} points): median |p - p_exact| {vals['median_err']:.1e}, "

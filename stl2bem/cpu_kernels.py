@@ -30,6 +30,20 @@ def supported(el, integration: str) -> bool:
     return nb is not None and not el.bk.gpu and integration == "analytic"
 
 
+def phase_in_range(k, x, el) -> bool:
+    """Bound kr over all target and quadrature point pairs for Cephes range reduction."""
+    if not x.size or not el.n:
+        return True
+    if not hasattr(el, "_cpu_qp_bounds"):
+        q = el.qp.reshape(-1, 3)
+        el._cpu_qp_bounds = q.min(axis=0), q.max(axis=0)
+    lo, hi = el._cpu_qp_bounds
+    span = np.maximum(x.max(axis=0) - lo, hi - x.min(axis=0))
+    # Beyond these ranges the split multiples of pi/2 lose precision.
+    limit = 2**13 if el.real_dtype == np.float32 else 2**20
+    return abs(float(k)) * math.hypot(*span) <= limit
+
+
 def _sincos(u):
     raise NotImplementedError  # compiled only
 
@@ -148,16 +162,18 @@ if nb is not None:
         return (lambda x: _constants32(x)) if x == types.float32 else (lambda x: _constants64(x))
 
     @nb.njit(inline="always", **jit)
-    def _dynamic(u):
-        """(z - 1) e^z + 1 with z = -ju, as real and imaginary parts; a series for u < 0.1."""
+    def _dynamic(k, r):
+        """Numerator and denominator of ((z - 1) exp(z) + 1) / r^2 for z = -jkr."""
+        u = k * r
         one, zero, half, inv2pi, inv4pi, small, e8, e144, e3, e30 = _constants(u)
         sn, cs = _sincos(u)
         u2 = u * u
-        sr = u2 * (-half + u2 * (e8 - u2 * e144))
-        si = u * u2 * (e3 - u2 * e30)
+        # Cancel r^2 before division when the quadrature point is close to the target.
+        sr = (k * k) * (-half + u2 * (e8 - u2 * e144))
+        si = u * (k * k) * (e3 - u2 * e30)
         nr = sr if u < small else one - cs - u * sn
         ni = si if u < small else sn - u * cs
-        return nr, ni, sn, cs
+        return nr, ni, sn, cs, one if u < small else r * r
 
     @nb.njit(**jit)
     def _row(x0, x1, x2, k, V0, V1, V2, N2, NR, QP, wq, er, ei, v):
@@ -178,8 +194,8 @@ if nb is not None:
             r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
             rn = r0 * NR[0, j] + r1 * NR[1, j] + r2 * NR[2, j]
             rs = r if r > zero else one
-            nr, ni, sn, cs = _dynamic(k * r)
-            w = wq[0, j] * (rn / rs) * inv4pi / (rs * rs)
+            nr, ni, sn, cs, divisor = _dynamic(k, r)
+            w = wq[0, j] * (rn / rs) * inv4pi / divisor
             er[j] = _atan2(trip, den) * inv2pi + w * nr
             ei[j] = w * ni
             if v is not None:
@@ -190,8 +206,8 @@ if nb is not None:
                 r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
                 rn = r0 * NR[0, j] + r1 * NR[1, j] + r2 * NR[2, j]
                 rs = r if r > zero else one
-                nr, ni, sn, cs = _dynamic(k * r)
-                w = wq[q, j] * (rn / rs) * inv4pi / (rs * rs)
+                nr, ni, sn, cs, divisor = _dynamic(k, r)
+                w = wq[q, j] * (rn / rs) * inv4pi / divisor
                 er[j] += w * nr
                 ei[j] += w * ni
                 if v is not None:
@@ -223,8 +239,8 @@ if nb is not None:
             r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
             rn = r0 * m0 + r1 * m1 + r2 * m2
             rs = r if r > zero else one
-            nr, ni, sn, cs = _dynamic(k * r)
-            w = wj * (rn / rs) * inv4pi / (rs * rs)
+            nr, ni, sn, cs, divisor = _dynamic(k, r)
+            w = wj * (rn / rs) * inv4pi / divisor
             er[t] = _atan2(trip, den) * inv2pi + w * nr
             ei[t] = w * ni
             if v is not None:
@@ -236,8 +252,8 @@ if nb is not None:
                 r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
                 rn = r0 * m0 + r1 * m1 + r2 * m2
                 rs = r if r > zero else one
-                nr, ni, sn, cs = _dynamic(k * r)
-                w = wj * (rn / rs) * inv4pi / (rs * rs)
+                nr, ni, sn, cs, divisor = _dynamic(k, r)
+                w = wj * (rn / rs) * inv4pi / divisor
                 er[t] += w * nr
                 ei[t] += w * ni
                 if v is not None:

@@ -5,6 +5,25 @@ from pathlib import Path
 import h5py
 
 from ._metadata import file_error, file_label, table_attribute
+from ._table_io import new_output
+
+
+def _copy_group(source, dest, *, root=False):
+    for key, value in source.attrs.items():
+        dest.attrs[key] = table_attribute(key, value)
+    for name in source:
+        if not isinstance(source.get(name, getlink=True), h5py.HardLink):
+            raise ValueError("cannot copy linked objects")
+        obj = source[name]
+        if root and name == "adjoint" and isinstance(obj, h5py.Group):
+            _copy_group(obj, dest.create_group(name))
+            continue
+        if not isinstance(obj, h5py.Dataset) or obj.is_virtual or obj.external:
+            raise ValueError("expected self-contained datasets")
+        source.copy(name, dest, without_attrs=True)
+        dataset = dest[name]
+        for key, value in obj.attrs.items():
+            dataset.attrs[key] = table_attribute(key, value)
 
 
 def copy_table(source, destination):
@@ -21,25 +40,9 @@ def copy_table(source, destination):
     with h5py.File(source, "r") as src:
         if not {"p", "freqs", "doa_grid", "positions"}.issubset(src):
             raise ValueError("expected a stl2bem table")
-        for name in src:
-            if not isinstance(src.get(name, getlink=True), h5py.HardLink):
-                raise ValueError("cannot copy linked objects")
-            obj = src[name]
-            if not isinstance(obj, h5py.Dataset) or obj.is_virtual or obj.external:
-                raise ValueError("expected self-contained datasets")
-        out = h5py.File(destination, "x")
-        try:
-            with out:
-                for key, value in src.attrs.items():
-                    out.attrs[key] = table_attribute(key, value)
-                for name in src:
-                    src.copy(name, out, without_attrs=True)
-                    dataset = out[name]
-                    for key, value in src[name].attrs.items():
-                        dataset.attrs[key] = table_attribute(key, value)
-        except BaseException:
-            destination.unlink(missing_ok=True)
-            raise
+        with new_output(destination) as path:
+            with h5py.File(path, "x") as out:
+                _copy_group(src, out, root=True)
 
 
 def main(argv=None):

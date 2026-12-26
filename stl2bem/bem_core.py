@@ -9,20 +9,121 @@ from __future__ import annotations
 import math
 import os
 import time
+import warnings
 
 import h5py
 import numpy as np
 
-from ._metadata import file_label, table_attribute
+from .adjoint import _prepare_rows, _store_rows
+from ._cost import (PLANE_FIELD_BYTES, POINT_FIELD_BYTES, estimate_cost, forward_columns,
+                    incident_columns, iterations_estimate, use_adjoint)
+from ._field import check_field_points
+from ._inputs import (check_source_distance, coordinates, directions, frequencies,
+                      material_table, positive_count, source_positions)
+from ._metadata import file_label
+from ._table_io import (CONVENTION, create_table, resume_table, setup_fingerprint,
+                        table_axes, write_frequency)
 from .backend import Backend
-from .kernels import (Elements, add_single_layer, double_layer, hypersingular, plane_waves,
-                      plane_waves_dn, point_sources, point_sources_dn)
+from .panels import solid_angle
+from .kernels import (Elements, _CollapsedTriangle, add_single_layer, double_layer, hypersingular,
+                      plane_waves, plane_waves_dn, point_sources, point_sources_dn)
 
 C_SOUND = 343.0
-CONVENTION = ("engineering e^{+jwt}; p_inc = exp(+jk d.r), d = unit vector towards the source; "
-              "G = exp(-jkr)/(4 pi r); normals out of the body. Positive-frequency STFT bins "
-              "(e^{-jwt} kernel) have the same phase as this table. Point sources: "
-              "p_inc = (r0/r) exp(-jk(r - r0)), relative to the free field at the origin.")
+
+
+def _format_size(nbytes):
+    """Format a file or array size in binary units."""
+    if nbytes < 1024:
+        return f"{nbytes:.0f} B"
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        nbytes /= 1024
+        if nbytes < 1024 or unit == "TiB":
+            return f"{nbytes:.1f} {unit}"
+
+
+def _frequency_times(table, n):
+    """Return the optional vector of solve times, in seconds."""
+    times = table.get("frequency_seconds")
+    if isinstance(times, h5py.Dataset) and times.shape == (n,) and times.dtype.kind == "f":
+        return times
+    return None
+
+
+class TimeLimitReached(TimeoutError):
+    """A frequency sweep paused at a frequency boundary.
+
+    Attributes
+    ----------
+    completed, reused, failed, pending : int
+        Total complete frequencies, results reused from previous runs, failed
+        attempts in this run and frequencies still to attempt.
+    next_frequency : float
+        First pending frequency in Hz.
+    elapsed : float
+        Wall time in seconds, including preparation.
+    """
+
+    def __init__(self, freq, completed, reused, failed, pending, elapsed, *, opened=True):
+        self.completed = int(completed)
+        self.reused = int(reused)
+        self.failed = int(failed)
+        self.pending = int(pending)
+        self.next_frequency = float(freq)
+        self.elapsed = float(elapsed)
+        message = (f"Time limit reached after {elapsed:.3g} s. "
+                   f"{completed} complete ({reused} reused), {failed} failed, "
+                   f"{pending} pending. Paused before {freq:g} Hz.")
+        if completed == reused and not failed:
+            message += " Preparation used the entire time allowance. Increase the time limit."
+        if not opened:
+            message += " No output was written."
+        super().__init__(message)
+
+
+class FrequencyLimitReached(RuntimeError):
+    """A sweep paused after the requested number of new frequency solves.
+
+    Attributes
+    ----------
+    completed, reused, failed, pending : int
+        Total complete frequencies, results reused from previous runs, failed
+        attempts in this run and frequencies still to attempt.
+    next_frequency : float
+        First pending frequency in Hz.
+    """
+
+    def __init__(self, freq, completed, reused, failed, pending):
+        self.completed = int(completed)
+        self.reused = int(reused)
+        self.failed = int(failed)
+        self.pending = int(pending)
+        self.next_frequency = float(freq)
+        super().__init__(f"Frequency limit reached. {completed} complete ({reused} reused), "
+                         f"{failed} failed, {pending} pending. Paused before {freq:g} Hz.")
+
+
+class _SolveBudget:
+    """Wall-clock limit shared by the input processing and the frequency sweep."""
+
+    def __init__(self, seconds):
+        self.start = time.perf_counter()
+        value = np.asarray(seconds)
+        if (value.ndim or value.dtype.kind not in "iuf" or not np.isfinite(value)
+                or value <= 0):
+            raise ValueError("time_limit must be positive and finite in seconds")
+        self.seconds = float(seconds)
+
+    @classmethod
+    def begin(cls, seconds):
+        if seconds is None or isinstance(seconds, cls):
+            return seconds
+        return cls(seconds)
+
+    def elapsed(self):
+        return time.perf_counter() - self.start
+
+    def expired(self):
+        return self.elapsed() >= self.seconds
 
 
 def spherical_doa_grid(n_az: int = 360, n_el: int = 181):
@@ -33,7 +134,7 @@ def spherical_doa_grid(n_az: int = 360, n_el: int = 181):
     n_az : int
         Number of azimuths.
     n_el : int
-        Number of elevations, both poles included.
+        Number of elevations including both poles. One elevation selects the horizontal plane.
 
     Returns
     -------
@@ -45,347 +146,42 @@ def spherical_doa_grid(n_az: int = 360, n_el: int = 181):
     el : ndarray, shape (n_el,)
         Elevations [deg].
     """
+    n_az = positive_count(n_az, "n_az")
+    n_el = positive_count(n_el, "n_el")
     az = np.linspace(0, 360, n_az, endpoint=False)
-    el = np.linspace(-90, 90, n_el, endpoint=True)
+    el = np.linspace(-90, 90, n_el) if n_el > 1 else np.zeros(1)
+    return direction_grid(az, el), az, el
+
+
+def direction_grid(azimuths, elevations=0):
+    """Unit vectors towards sources at all combinations of the given angles.
+
+    Parameters
+    ----------
+    azimuths : float or array_like
+        Angles in degrees from +x towards +y.
+    elevations : float or array_like
+        Angles in degrees above the xy plane, from -90 to 90.
+
+    Returns
+    -------
+    ndarray of shape (n_az * n_el, 3)
+        Unit vectors in input order with elevation varying fastest.
+    """
+    axes = []
+    for name, values in (("azimuths", azimuths), ("elevations", elevations)):
+        angles = np.atleast_1d(values)
+        if (angles.ndim != 1 or not angles.size or angles.dtype.kind not in "iuf"
+                or not np.isfinite(angles).all()):
+            raise ValueError(f"{name} must contain finite angles in degrees")
+        axes.append(angles.astype(np.float64, copy=False))
+    az, el = axes
+    if np.any(abs(el) > 90):
+        raise ValueError("elevations must lie between -90 and 90 degrees")
     a, e = np.meshgrid(np.deg2rad(az), np.deg2rad(el), indexing="ij")
     a, e = a.ravel(), e.ravel()
     doa = np.column_stack([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
-    return doa, az, el
-
-
-_RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", "n_doa", "n_freq",
-                   "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention",
-                   "incidence", "formulation", "adjoint", "setup_sha256", "solve_seconds", "solver",
-                   "solver_method", "solver_tol", "solver_maxiter", "preconditioner",
-                   "nearfield_radius_m", "nearfield_nnz", "krylov", "thin_fraction",
-                   "solver_kernels",
-                   "check_pressure", "forward_tol", "adjoint_tol",
-                   "normalized_admittance", "rho", "impedance", "material_ids"}
-
-
-# GPU memory per (element, direction) of a block of incident fields with their temporaries: plane
-# waves in single precision, and point sources, whose differences, distances and phases are
-# computed in double precision
-PLANE_FIELD_BYTES = 24
-POINT_FIELD_BYTES = 104
-
-
-def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024,
-                  gpu=True, adjoint=None, formulation="chief", budget_mb=256.0, n_free=0,
-                  incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
-                  krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1, *,
-                  nearfield_nnz=None, check_pressure=False):
-    """Rough peak memory, solve time and file size of `solve_table`.
-
-    Parameters
-    ----------
-    n_elem : int
-        Number of elements N.
-    n_chief : int
-        Number of CHIEF points.
-    n_doa : int
-        Number of directions or sources D.
-    n_freq : int
-        Number of frequencies.
-    n_panel : int
-        Number of receivers R.
-    doa_chunk : int
-        Directions evaluated at once.
-    itemsize : int
-        Bytes of a complex number: 8 in single precision, 16 in double.
-    tile : int
-        Not used.
-    gpu : bool
-        Estimate for the GPU, or for the CPU.
-    adjoint : bool, optional
-        Solve per receiver. Default: as ``solve_table(adjoint="auto")`` chooses, per receiver when
-        R < D and the R x N receiver rows fit `budget_mb`.
-    formulation : {"chief", "burton-miller"}
-        Formulation of the direct solver.
-    budget_mb : float
-        Memory budget of `solve_table` [MB].
-    n_free : int
-        Number of the frequencies that cost nothing (plane waves at 0 Hz).
-    incidence : {"plane", "point"}
-        Plane waves or point sources.
-    solver : {"direct", "iterative"}
-        Solver of `solve_table`.
-    ka_max : float, optional
-        Largest ka of the band, for the iteration count of the iterative solver. Default: 10.
-    tol, maxiter : float, int
-        Tolerance and iteration limit of the iterative solver.
-    krylov : {"lsqr", "gmres"}
-        Krylov method that the iterative solver would use.
-    iterations : float, optional
-        Iteration count of the iterative solver, for example ``solver_iterations`` of an earlier
-        table of the same body. Default: `iterations_estimate`.
-    integration : {"analytic", "centroid"}
-        Integration of `solve_table`; the iterative solver on the CPU uses the compiled products
-        only with the analytic integration.
-    dyn_quad : {1, 3, 7}
-        Quadrature points for the dynamic term. Determines the GPU product pass count.
-    nearfield_nnz : int, optional
-        Entries including the diagonal before ILU. Defaults to 38 per element.
-    check_pressure : bool
-        Include both solves for the iterative pressure check in double precision.
-
-    Returns
-    -------
-    cost : dict
-        ``"memory_gb"`` (peak memory, GB = 10^9 bytes), ``"gpu_gb"``, ``"seconds"``, ``"file_mb"``
-        and ``"adjoint"`` (whether the solve is per receiver). The iterative solver adds
-        ``"solver"``, ``"iterations"``, ``"iterations_estimated"``, ``"nearfield_gb"``,
-        ``"nearfield_nnz"``, ``"columns"`` and ``"krylov"``.
-
-    Notes
-    -----
-    Memory of the direct solver in bytes, in single precision (double precision doubles the
-    single-precision arrays), with B = min(doa_chunk, D) directions at a time and M = N + n_chief
-    rows. Per receiver `solve_table` frees the factorization before it evaluates the directions, so
-    the peak is the larger of the two phases; per direction both are held together.
-
-    GPU: 0.7 GB for the context, the libraries and the workspace of the solver, plus
-
-    - per receiver, the larger of the matrix phase (the system matrix 8 M N, factorized in place,
-      to which Burton-Miller adds 8 N^2; the QR workspace 4096 M; the receiver rows 16 R N) and
-      the direction phase (W, 8 R M, and a block of incident fields with their temporaries,
-      ``PLANE_FIELD_BYTES`` N B or ``POINT_FIELD_BYTES`` N B, twice with Burton-Miller);
-    - per direction, the matrix, the QR workspace, the right-hand sides 24 M B, the receiver rows
-      8 R N and the point-source fields.
-
-    CPU: 0.5 GB and the table of one frequency 8 R D, plus
-
-    - per receiver, the larger of the matrices with the receiver rows 16 R N and of W in double
-      precision 16 R M with the right-hand sides 12 N B and the point-source fields 32 N B. The
-      matrices take 8 M N + 32 N^2 with CHIEF points (A, and A^H A in double precision) and
-      16 N^2 without;
-    - per direction, the matrices, the right-hand sides (40 M B with CHIEF points, 16 N B
-      without), the receiver rows and the point-source fields 32 N B.
-
-    Small temporaries are not counted. The time per frequency is that of the assembly and the
-    factorization plus a part per direction: a product of N terms per receiver when solving per
-    receiver, a solve when solving per direction. Point sources add their fields and, once per
-    table, the check that no source lies inside the body. The constants of the time were fitted to
-    timing runs on one machine, and other machines scale accordingly; the runs and the accuracy of
-    the estimate are given in docs/validation.md, "Accuracy of the resource estimate".
-    """
-    N, R, D = n_elem, n_panel, n_doa
-    scale = itemsize / 8  # double precision: twice the single-precision arrays
-    if adjoint is None:
-        adjoint = R < D and R * N * itemsize <= budget_mb * 2 ** 20
-    if check_pressure and (solver != "iterative" or itemsize != 16):
-        raise ValueError("check_pressure requires the double-precision iterative solver")
-    if solver == "iterative":
-        if nearfield_nnz is not None and (not isinstance(nearfield_nnz, (int, np.integer))
-                                          or not N <= nearfield_nnz <= N * N):
-            raise ValueError("nearfield_nnz must include the diagonal and fit the matrix")
-
-        def estimate(dual, target):
-            return _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu,
-                                       dual, budget_mb, n_free, incidence, ka_max, target,
-                                       maxiter, krylov, iterations, integration, dyn_quad,
-                                       nearfield_nnz, shared=check_pressure and dual)
-
-        if not check_pressure:
-            return estimate(adjoint, tol)
-        costs = [estimate(False, min(tol, 1e-10)), estimate(True, min(tol, 1e-8))]
-        cost = costs[bool(adjoint)].copy()
-        for key in ("memory_gb", "gpu_gb", "iterations", "columns"):
-            cost[key] = max(row[key] for row in costs)
-        cost["seconds"] = sum(row["seconds"] for row in costs)
-        return cost
-    if solver != "direct":
-        raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
-    bm = formulation == "burton-miller"
-    lsq = n_chief > 0 and not bm
-    M = N + (n_chief if lsq else 0)
-    B = min(doa_chunk, D)
-    rec = (16 if adjoint else 8) * R * N
-    fields = ((2 if bm else 1) if incidence == "point" else 0) * N * B  # point-source fields
-    if gpu:
-        mat = 8 * M * N + (8 * N * N if bm else 0)
-        work = 4096 * M if lsq else 0
-        if adjoint:
-            # the factorization is freed, and returned to the device, before the directions are
-            # evaluated, so the peak is the larger of the two phases. The direction phase holds W
-            # and the incident fields of a block with their temporaries: 24 bytes per entry for
-            # plane waves in single precision and 104 for point sources (88 bytes of arrays, the
-            # rest pieces of the memory pool of CuPy)
-            factor_phase = scale * (mat + work + rec)
-            per_entry = POINT_FIELD_BYTES if incidence == "point" else PLANE_FIELD_BYTES * scale
-            direction_phase = scale * 8 * R * M + (2 if bm else 1) * per_entry * N * B
-            mem = 0.7e9 + max(factor_phase, direction_phase)
-        else:
-            mem = 0.7e9 + scale * (mat + 24 * M * B + rec + work) + POINT_FIELD_BYTES * fields
-        per_freq = (3.6e-11 * N ** 2.57 * (20.0 if scale > 1 else 1.0)  # assembly and QR
-                    + (2e-10 * N * D if adjoint else 1.2e-12 * N ** 2 * D))
-    else:
-        mat = scale * 8 * M * N + 32 * N * N if lsq else scale * 16 * N * N
-        if adjoint:
-            factor_phase = mat + scale * rec
-            # W in double precision
-            direction_phase = 16 * R * M + scale * 12 * N * B + 32 * fields
-            mem = 0.5e9 + max(factor_phase, direction_phase) + 8 * R * D
-        else:
-            rhs = (scale * 8 + 32) * M * B if lsq else scale * 16 * N * B
-            mem = 0.5e9 + mat + rhs + scale * rec + 8 * R * D + 32 * fields
-        per_freq = 4.9e-11 * N ** 2.89 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
-    per_freq += _point_field_seconds(N, D, gpu) if incidence == "point" else 0.0
-    once = _inside_check_seconds(N, D, gpu) if incidence == "point" else 0.0
-    return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9,
-            "seconds": per_freq * max(n_freq - n_free, 0) + once,
-            "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint)}
-
-
-def _point_field_seconds(N, D, gpu):
-    """Time of the incident fields of D point sources at N elements, once per frequency."""
-    return (1.2e-8 if gpu else 1.1e-8) * N * D
-
-
-def _inside_check_seconds(N, D, gpu):
-    """Time of the check that no point source lies inside the body, once per table.
-
-    The check casts a ray per source against the N triangles.
-    """
-    return (1.0e-8 if gpu else 1.7e-7) * N * D
-
-
-def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
-    """Rough number of LSQR iterations of one solve with the near-field preconditioner.
-
-    The count is 12 + 3 ka at ``tol = 1e-5`` and proportional to log(1 / tol). It is a guide only:
-    a sphere needs about half, and bodies with thin walls need several times more (docs/method.md,
-    "Iterative solver").
-
-    Parameters
-    ----------
-    ka : float
-        Wavenumber times half the largest dimension of the body.
-    tol : float
-        Tolerance of the solve.
-
-    Returns
-    -------
-    iterations : float
-    """
-    return (12.0 + 3.0 * max(float(ka), 0.0)) * math.log10(1.0 / tol) / 5.0
-
-
-def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjoint, budget_mb,
-                        n_free, incidence, ka_max, tol, maxiter, krylov="lsqr", iterations=None,
-                        integration="analytic", dyn_quad=1, nearfield_nnz=None, shared=False):
-    """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
-
-    Memory in bytes, with M = N + n_chief rows, K columns per solve (R per receiver; per direction
-    the block that fits `budget_mb`, as `solve_table` chooses it, at most D) and s = 1 in single
-    and 2 in double precision:
-
-    - Krylov vectors and products: 16 (3 M + 5 N) K + 16 s (M + N + R) K, and 176 N K more for
-      GMRES;
-    - partial sums on the GPU: 8 s times the pass width (16 or 17) times max(M, 3 * 10^5);
-      on the CPU, tiles of rows of `budget_mb`;
-    - per receiver, the receiver rows and W = t A^+: 8 s R (N + M);
-    - per receiver, the directions at once: B (field + 8 s (n_chief + 2 R)), with B as
-      `solve_table` sizes it and field = ``PLANE_FIELD_BYTES`` s N or ``POINT_FIELD_BYTES`` N;
-    - 0.3 GB (GPU) or 0.5 GB (CPU) for the libraries.
-
-    The near-field preconditioner is held in RAM on the CPU, about 2 kB per 38 entries
-    (``"nearfield_gb"``). No N x N array is formed.
-
-    The time per frequency is that of the setup (the near-field entries and their ILU), of the
-    iterations (two products per iteration for LSQR; one for GMRES, with a probe solve of one
-    column), each with an application of the preconditioner, summed over the blocks of directions,
-    and of the products W b per direction as in the direct solve per receiver. The iterations are
-    estimated by `iterations_estimate` at the mean ka of a band from 0 to `ka_max`, at most
-    `maxiter`, unless `iterations` gives a count. The real count depends on the body and on the
-    interior resonances; `solve_table` stores it (``solver_iterations``). The constants were
-    fitted to timing runs on one machine (docs/validation.md, "Accuracy of the resource
-    estimate"); those of the compiled CPU products (Numba installed, analytic integration) to
-    runs on 20 threads.
-    """
-    from .cpu_kernels import available as compiled_cpu
-    from .cuda_kernels import MF_COLUMNS, fixed_product_width
-    s = itemsize / 8
-    M = N + n_chief
-    ka = 10.0 if ka_max is None else float(ka_max)
-    estimated = iterations is None
-    its = min(float(maxiter), iterations_estimate(ka / 2, tol) if estimated else float(iterations))
-    per_column = 16 * (3 * M + 5 * N) + 16 * s * (M + N + R)
-    if krylov == "gmres":
-        # Krylov basis of at least 10 vectors, as solve_table sizes it
-        per_column += 16 * 11 * N
-    if adjoint:
-        K, blocks = max(R, 1), [max(R, 1)]
-    else:  # blocks of directions, never more columns than directions
-        K = int(max(1, min(doa_chunk, D, budget_mb * 2 ** 20 // per_column)))
-        blocks = [K] * (D // K) + ([D % K] if D % K else [])
-    solves = len(blocks)
-    # solve_table sizes the blocks of directions by the inputs of W b (and 88 N for point sources).
-    # A block really holds the incident fields with their temporaries (PLANE_FIELD_BYTES s N per
-    # plane wave, POINT_FIELD_BYTES N per point source), plus the CHIEF and receiver values.
-    per_direction = 8 * s * (M + 2 * R) + (88 * N if incidence == "point" else 0)
-    B = max(1, min(doa_chunk, D, budget_mb * 2 ** 20 // per_direction))
-    held = ((POINT_FIELD_BYTES * N if incidence == "point" else PLANE_FIELD_BYTES * s * N)
-            + 8 * s * (M - N + 2 * R))
-    nnz = 38 * N if nearfield_nnz is None else int(nearfield_nnz)
-    mem = per_column * K
-    if adjoint:
-        mem += 8 * s * R * (N + M) + held * B
-    if gpu:
-        # A wider solve may have 17 active columns after some columns converge.
-        wide = K >= 17 and fixed_product_width(17, itemsize, integration, dyn_quad)
-        mem += 0.3e9 + itemsize * (wide or MF_COLUMNS) * max(M, 3e5) + 100 * s * N
-    else:
-        mem += 0.5e9 + budget_mb * 2 ** 20
-
-    compiled = not gpu and integration == "analytic" and compiled_cpu()
-
-    def product(k):  # one product with k columns
-        if compiled:  # Numba kernels, all cores
-            return M * N * (8e-10 + 1e-11 * k) * (2.7 if s > 1 else 1.0)
-        if not gpu:
-            return M * N * (6e-8 + 1e-10 * k) * s
-        width = fixed_product_width(k, itemsize, integration, dyn_quad) or MF_COLUMNS
-        passes = [min(width, k - c) for c in range(0, k, width)]
-        return M * N * sum(2.4e-11 + 3.6e-12 * kc for kc in passes) * (4.0 if s > 1 else 1.0)
-
-    precond = lambda k: 1.1e-9 * nnz * k + 4e-4  # ILU solve, transfers
-    setup = 0.0 if shared else 2.5e-7 * nnz
-    if krylov == "gmres":  # one product per iteration, a probe solve of one column
-        per_freq = (setup + sum(its * (product(k) + precond(k)) for k in blocks)
-                    + (0.0 if shared or not n_chief else its * (product(1) + precond(1))))
-    else:  # LSQR: two products per iteration
-        per_freq = setup + sum(2 * its * (product(k) + precond(k)) for k in blocks)
-    per_freq += (2e-10 if gpu else 9e-9) * N * D if adjoint else solves * R * N * 1e-10
-    per_freq += _point_field_seconds(N, D, gpu) if incidence == "point" else 0.0
-    once = _inside_check_seconds(N, D, gpu) if incidence == "point" and not shared else 0.0
-    return {"memory_gb": mem / 1e9, "gpu_gb": mem / 1e9 if gpu else 0.0,
-            "seconds": per_freq * max(n_freq - n_free, 0) + once,
-            "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint),
-            "solver": "iterative", "iterations": its, "iterations_estimated": estimated,
-            "nearfield_gb": 2e3 * nnz / 38 / 1e9, "nearfield_nnz": nnz,
-            "columns": K, "krylov": krylov}
-
-
-def _source_positions(sources):
-    """Return point-source positions and unit directions, both of shape (S, 3)."""
-    sources = np.atleast_2d(np.asarray(sources, np.float64))
-    if sources.ndim != 2 or sources.shape[1] != 3 or not np.isfinite(sources).all():
-        raise ValueError("point sources must have three finite coordinates")
-    r0 = np.linalg.norm(sources, axis=1)
-    if (r0 <= 0).any():
-        raise ValueError("a point source at the origin cannot be normalized (move the origin "
-                         "or the source)")
-    return sources, sources / r0[:, None]
-
-
-def _check_source_distance(sources, positions):
-    """Reject singular receiver pressures without forming the full distance matrix."""
-    from scipy.spatial import cKDTree
-
-    distances, _ = cKDTree(positions).query(sources)
-    if (distances == 0).any():
-        raise ValueError("point sources must not coincide with receivers")
+    return doa
 
 
 def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
@@ -399,7 +195,7 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
     doa_grid : array_like, shape (D, 3)
         Unit vectors towards the sources of plane waves, or None with `sources`.
     freqs : array_like, shape (F,)
-        Frequencies [Hz].
+        Nonnegative frequencies [Hz].
     out_h5_path : str or Path
         HDF5 file to write, in the layout of `solve_table`.
     c : float
@@ -417,80 +213,38 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
     -------
     None
     """
-    panel_pos = np.asarray(panel_pos, dtype=np.float64)
-    if not np.isfinite(panel_pos).all():
-        raise ValueError("receiver coordinates must be finite")
+    freqs = frequencies(freqs, c)
+    panel_pos = coordinates(panel_pos, "receivers")
+    freq_chunk = positive_count(freq_chunk, "freq_chunk")
     if sources is not None:
-        sources, doa_grid = _source_positions(sources)
-        _check_source_distance(sources, panel_pos)
-    doa_grid = np.asarray(doa_grid, np.float64)
+        sources, doa_grid = source_positions(sources)
+        check_source_distance(sources, panel_pos)
+    doa_grid = directions(doa_grid)
     N, G, F = len(panel_pos), len(doa_grid), len(freqs)
-    kk = 2.0 * np.pi * np.asarray(freqs, np.float64) / c
+    kk = 2.0 * np.pi * freqs / c
     with h5py.File(out_h5_path, "w") as f:
-        p = f.create_dataset("p", shape=(N, G, F), dtype="complex64")
+        data = table_axes(freqs, doa_grid, panel_pos, sources)
+        data.update(areas=np.ones(N, "float32"),
+                    panel_indices_in_full_mesh=np.arange(N, dtype=np.int64))
+        attrs = dict(mesh_type="free_field", use_chief=False, c_sound=c,
+                     incidence="plane" if sources is None else "point",
+                     convention=CONVENTION + " Free field: p = p_inc (no body).")
+        p = create_table(f, data, attrs, extra_metadata)
         for f0 in range(0, F, freq_chunk):
             f1 = min(f0 + freq_chunk, F)
             if sources is None:
-                p[:, :, f0:f1] = np.exp(1j * (panel_pos @ doa_grid.T)[:, :, None]
-                                        * kk[None, None, f0:f1]).astype(np.complex64)
+                block = np.exp(1j * (panel_pos @ doa_grid.T)[:, :, None] * kk[None, None, f0:f1])
             else:
-                p[:, :, f0:f1] = np.stack([point_sources(k, sources, panel_pos, np.complex128, np)
-                                           for k in kk[f0:f1]], axis=2).astype(np.complex64)
-        f.create_dataset("doa_grid", data=doa_grid.astype("float32"))
-        if sources is not None:
-            f.create_dataset("source_positions", data=sources)
-        f.create_dataset("freqs", data=np.asarray(freqs, "float32"))
-        f.create_dataset("positions", data=panel_pos.astype("float32"))
-        f.create_dataset("centroids", data=panel_pos.astype("float32"))
-        f.create_dataset("areas", data=np.ones(N, "float32"))
-        f.create_dataset("panel_indices_in_full_mesh", data=np.arange(N, dtype=np.int64))
-        f.attrs.update({"mesh_type": "free_field", "layout": "panel_major", "use_chief": False,
-                        "incidence": "plane" if sources is None else "point",
-                        "n_panels": N, "n_doa": G, "n_freq": F, "c_sound": c,
-                        "convention": CONVENTION + " Free field: p = p_inc (no body)."})
-        for key, val in (extra_metadata or {}).items():
-            f.attrs[key] = table_attribute(key, val)
+                block = np.stack([point_sources(k, sources, panel_pos, np.complex128, np)
+                                  for k in kk[f0:f1]], axis=2)
+            block = block.astype(np.complex64)
+            if not np.isfinite(block).all():
+                raise FloatingPointError("non-finite free-field pressure")
+            p[:, :, f0:f1] = block
+            f["freq_done"][f0:f1] = 1
     if verbose:
         print(f"[FF ] saved free-field table: {file_label(out_h5_path)} "
-              f"({os.path.getsize(out_h5_path) / 1024 ** 2:.1f} MB)")
-
-
-def _material_table(impedance, material_ids, rho, c, freqs, n):
-    """Validate Z (M, F) and element IDs (N,), and tabulate jk beta (F, M+1) including rigid."""
-    for name, value in (("rho", rho), ("c", c)):
-        value = np.asarray(value)
-        if (value.ndim or value.dtype.kind not in "iuf" or not np.isfinite(value)
-                or value <= 0):
-            raise ValueError(f"{name} must be a positive finite scalar")
-    if (freqs.ndim != 1 or not freqs.size or not np.all(np.isfinite(freqs))
-            or np.any(freqs < 0)):
-        raise ValueError("impedance requires finite nonnegative frequencies")
-    z = np.asarray(impedance)
-    if z.dtype.kind not in "iufc":
-        raise ValueError("impedance must contain numeric values in Pa s/m")
-    if z.ndim == 0:
-        z = np.full((1, len(freqs)), z, np.complex128)
-    elif z.ndim == 1:
-        z = z[None, :]
-    if z.ndim != 2 or not len(z) or z.shape[1] != len(freqs):
-        raise ValueError("impedance must be a scalar or have shape (F,) or (M, F)")
-    z = np.asarray(z, np.complex128)
-    if not np.isfinite(z).all() or (z.real < 0).any() or (z == 0).any():
-        raise ValueError("impedance must be finite and nonzero with nonnegative real part")
-    ids = np.ones(n, np.int64) if material_ids is None else np.asarray(material_ids)
-    if ids.shape != (n,) or ids.dtype.kind not in "iu":
-        raise ValueError("material_ids must give one integer per final triangle")
-    if (ids < 0).any() or (ids > len(z)).any():
-        raise ValueError(f"material_ids must be in [0, {len(z)}] (0 is rigid)")
-    ids = np.array(ids, np.int64, copy=True)
-    if not np.bincount(ids, minlength=len(z) + 1)[1:].all():
-        raise ValueError("material_ids must use every row of impedance")
-    coeff = np.zeros((len(freqs), len(z) + 1), np.complex128)
-    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        coeff[:, 1:] = (2j * np.pi * freqs[:, None] * float(rho)) / z.T
-    if not np.isfinite(coeff).all():
-        raise ValueError("impedance gives a nonfinite boundary coefficient")
-    return z, ids, coeff
+              f"({_format_size(os.path.getsize(out_h5_path))})")
 
 
 def _pressure_ratio(forward, adjoint):
@@ -506,6 +260,16 @@ def _pressure_ratio(forward, adjoint):
     return worst
 
 
+def _surface_entries(positions, indices, verts, tris):
+    """Signed solid angles divided by 4 pi for distinct receiver and triangle pairs."""
+    ordered = np.sort(indices, axis=1)
+    rows, slots = np.nonzero(np.diff(ordered, axis=1, prepend=-1))
+    cols = ordered[rows, slots]
+    vertices = np.asarray(verts, np.float64)[np.asarray(tris)[cols]]
+    angles = solid_angle(positions[rows], *vertices.transpose(1, 0, 2))
+    return rows, cols, angles / (4 * math.pi)
+
+
 def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_path,
                 receivers=None, panel_indices=None, receiver_elements=None,
                 chief_points=None, use_chief=True,
@@ -514,7 +278,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 extra_metadata=None, resume=False, verbose=True, sources=None, formulation="chief",
                 adjoint="auto", solver="direct", tol=1e-5, maxiter=None, krylov="auto",
                 chief_rule="depth", normalized_admittance=0.0, *, impedance=None,
-                material_ids=None, rho=None, nearfield=None, check_pressure=False):
+                material_ids=None, rho=None, nearfield=None, check_pressure=False,
+                time_limit=None, chief_band=False, max_frequencies=None,
+                save_adjoint=False):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -528,7 +294,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     areas : array_like, shape (N,)
         Element areas [m^2].
     freqs : array_like, shape (F,)
-        Frequencies [Hz].
+        Nonnegative frequencies [Hz].
     doa_grid : array_like, shape (D, 3)
         Unit vectors towards the sources of plane waves (far field), or None with `sources`.
     out_h5_path : str or Path
@@ -548,16 +314,26 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     use_chief : bool
         Add the CHIEF rows. A thin-walled body that has no admissible interior point is solved
         with the CBIE alone.
+    chief_band : bool
+        For closed rigid meshes, increase the weight of the interior equations from zero
+        to one between half and three quarters of the first Dirichlet frequency of the
+        axis-aligned bounding box. Applies to supplied points too. The default uses
+        unit weights at every frequency. GMRES uses interior points only for a check.
     c : float
         Speed of sound [m/s].
     doa_chunk : int
         Directions evaluated at once. It changes the memory, not the table.
-    precision : {"single", "double"}
-        Floating-point precision.
+    precision : {"single", "double", "mixed"}
+        Mixed precision refines rigid adjoint solves with single precision LU
+        factors or, on the GPU with interior equations, QR factors. Residuals
+        and other direct solves use double precision. In iterative solves only
+        GMRES Arnoldi products use single precision. LSQR and the CHIEF probe
+        use double precision. Stored pressures are complex64.
     backend : {"auto", "cupy", "numpy"}
         GPU if one can be used, GPU, or CPU.
-    integration : {"analytic", "centroid"}
-        Integration of the kernel (see kernels.py).
+    integration : {"analytic", "near", "centroid"}
+        ``"near"`` adds a correction for close triangles to analytic integration.
+        Surface receivers accept ``"analytic"`` and ``"near"``.
     dyn_quad : {1, 3, 7}
         Points of the triangle rule for the dynamic part of the kernel.
     budget_mb : float
@@ -596,8 +372,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Rule for the number of automatic CHIEF points (see `stl2bem.chief_points`).
     normalized_admittance : complex
         Uniform, frequency-independent beta = rho*c/Z, with Z defined using velocity into
-        the body. Zero gives the rigid boundary. Nonzero beta requires analytic integration
-        and either double precision on NumPy or single or double precision on CuPy.
+        the body. Zero gives the rigid boundary. Nonzero beta requires ``"analytic"``
+        or ``"near"`` integration and double precision on NumPy. CuPy also accepts single
+        precision with either integration rule.
     impedance : complex or array_like, shape (F,) or (M, F), optional
         Surface impedance Z [Pa s/m] for velocity into the body. A scalar applies at all
         frequencies. Each row gives one material in the exact order of `freqs`, without
@@ -617,6 +394,15 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         are at most 1e-10 for the forward solve and 1e-8 for the adjoint solve.
         A frequency stays incomplete if either solve fails or any pressure differs
         by more than 1e-5 plus 0.001 times the adjoint pressure magnitude.
+    time_limit : float, optional
+        Wall time in seconds, including preparation. The solver finishes the current
+        frequency and checks the limit before starting the next incomplete one.
+    max_frequencies : int, optional
+        Attempt at most this many new frequency solves. Reused results and the
+        uniform plane wave at 0 Hz do not count. A failed iteration counts as an attempt.
+    save_adjoint : bool, optional
+        Store receiver rows for ``evaluate_directions``. Requires plane waves and
+        selects an adjoint solve when ``adjoint="auto"``.
 
     Returns
     -------
@@ -625,8 +411,12 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         and ``positions``, and ``source_positions`` for point sources. The settings are stored
         as attributes. The iterative solver adds, for every frequency, ``solver_krylov``,
         ``solver_iterations``, ``solver_residual``, ``solver_products``, ``solver_converged``
-        and ``solver_chief_residual``. With `check_pressure`, ``solver_pressure_ratio``
+        and ``solver_chief_residual``. In mixed precision, ``solver_single_products`` counts
+        the single precision subset of ``solver_products``. With `check_pressure`,
+        ``solver_pressure_ratio``
         gives the largest difference divided by its allowed value at each frequency.
+        ``frequency_seconds`` records the latest solve at each frequency in seconds,
+        excluding file writes. Untimed entries and plane waves at 0 Hz have NaN.
 
     Raises
     ------
@@ -635,6 +425,12 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         A point source cannot lie inside the body, at the origin or at a receiver.
     FloatingPointError
         If a direct solve produces a non-finite pressure.
+    TimeLimitReached
+        If frequencies remain when the limit is reached. Use resume=True with
+        the same inputs and a new time allowance to continue.
+    FrequencyLimitReached
+        If more frequencies remain after `max_frequencies` solves. The file retains
+        the full frequency grid and all completed results.
 
     Notes
     -----
@@ -658,6 +454,16 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
 
     See docs/method.md for the formulation, the CHIEF points and the iterative solver.
     """
+    budget = _SolveBudget.begin(time_limit)
+    if not isinstance(save_adjoint, (bool, np.bool_)):
+        raise ValueError("save_adjoint must be a boolean")
+    if save_adjoint:
+        if sources is not None or adjoint is False:
+            raise ValueError("save_adjoint requires plane waves and receiver solves")
+        if adjoint == "auto":
+            adjoint = True
+    if max_frequencies is not None:
+        max_frequencies = positive_count(max_frequencies, "max_frequencies")
     if np.ndim(normalized_admittance) != 0:
         raise ValueError("normalized_admittance must be a scalar")
     try:
@@ -666,26 +472,30 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         raise ValueError("normalized_admittance must be a complex scalar") from exc
     if not np.isfinite(beta) or beta.real < 0:
         raise ValueError("normalized_admittance must be finite with nonnegative real part")
-    if impedance is not None and np.iscomplexobj(freqs):
-        raise ValueError("impedance requires real frequencies")
-    freqs = np.asarray(freqs, np.float64)
+    freqs = frequencies(freqs, c)
     if impedance is not None:
         if beta:
             raise ValueError("give impedance or normalized_admittance, not both")
-        z, ids, coeff = _material_table(impedance, material_ids, rho, c, freqs, len(tris))
+        z, ids, coeff = material_table(impedance, material_ids, rho, c, freqs, len(tris))
         uniform = np.all(ids == 1)
     elif material_ids is not None or rho is not None:
         raise ValueError("material_ids and rho require impedance")
     if beta or impedance is not None:
         if (backend not in ("numpy", "auto", "cupy") or precision not in ("single", "double")
                 or (precision != "double" and backend != "cupy")
-                or formulation != "chief" or integration != "analytic"):
-            raise ValueError("impedance or normalized_admittance requires CBIE, analytic "
-                             "integration and double precision unless backend='cupy'")
+                or formulation != "chief" or integration not in ("analytic", "near")):
+            raise ValueError("impedance or normalized_admittance requires CBIE, 'analytic' or "
+                             "'near' integration and double precision unless backend='cupy'")
         if backend == "auto":
             backend = "numpy"
-    if int(doa_chunk) < 1:
-        raise ValueError(f"doa_chunk must be a positive integer, not {doa_chunk!r}")
+    if precision not in ("single", "double", "mixed"):
+        raise ValueError("precision must be 'single', 'double' or 'mixed'")
+    refine = precision == "mixed" and solver == "direct"
+    if precision == "mixed" and (beta or impedance is not None or formulation != "chief"):
+        raise ValueError("mixed precision requires rigid boundaries and CBIE")
+    if integration not in ("analytic", "near", "centroid"):
+        raise ValueError("integration must be 'analytic', 'near' or 'centroid'")
+    doa_chunk = positive_count(doa_chunk, "doa_chunk")
     if (receivers is None) == (panel_indices is None):
         raise ValueError("give exactly one of receivers= or panel_indices=")
     if receiver_elements is not None and receivers is None:
@@ -700,6 +510,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if nearfield is not None and not iterative:
         raise ValueError("nearfield requires solver='iterative'")
     if iterative:
+        if precision == "mixed" and krylov == "lsqr":
+            raise ValueError("mixed precision requires krylov='auto' or 'gmres'")
         if formulation != "chief":
             raise ValueError("solver='iterative' solves the CHIEF formulation (or the CBIE alone), "
                              "not Burton-Miller")
@@ -712,6 +524,19 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     bm = formulation == "burton-miller"
     if bm:
         use_chief = False  # Burton-Miller needs no interior points
+    if not isinstance(chief_band, (bool, np.bool_)):
+        raise ValueError("chief_band must be a boolean")
+    if chief_band:
+        from .chief import _chief_cutoff, _chief_weights
+        from .stl_io import _edge_report
+        if not use_chief or beta or impedance is not None:
+            raise ValueError("chief_band requires CHIEF and a rigid boundary")
+        defects, consistent, _ = _edge_report(np.asarray(tris))
+        if defects or not consistent or not len(tris):
+            raise ValueError("chief_band requires a closed, consistently oriented mesh")
+        cutoff = _chief_cutoff(verts, c)
+        row_weights = _chief_weights(freqs, cutoff)
+        use_chief = bool(row_weights.any())
     if use_chief and chief_points is None:  # automatic, as on the command line
         from .chief import chief_points as _find_chief_points
         from .stl_io import mesh_from_arrays
@@ -727,26 +552,21 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     xp = bk.xp
     rdt, cdt = (np.float32, np.complex64) if precision == "single" else (np.float64, np.complex128)
     if sources is not None:
-        sources, doa_grid = _source_positions(sources)
-        from .chief import points_inside
-        inside = points_inside(sources, np.asarray(verts, np.float64), np.asarray(tris),
-                               use_gpu=bk.gpu)
-        if inside.any():
-            raise ValueError("point sources inside the body: indices "
-                             f"{np.nonzero(inside)[0][:10].tolist()}")
+        sources, doa_grid = source_positions(sources)
+        check_field_points(sources, verts, tris, use_gpu=bk.gpu, name="point source")
         incidence = "point"
     elif doa_grid is None:
         raise ValueError("give doa_grid (plane waves) or sources (point sources)")
     else:
         incidence = "plane"
-    doa_grid = np.asarray(doa_grid, np.float64)
+    doa_grid = directions(doa_grid)
     N, n_doa, n_freq = len(tris), len(doa_grid), len(freqs)
     if receivers is not None:
-        positions = np.asarray(receivers, np.float64)
-        if not np.isfinite(positions).all():
-            raise ValueError("receiver coordinates must be finite")
+        positions = coordinates(receivers, "receivers")
         if receiver_elements is not None:
-            mode = "surface"  # corrected representation, see the Notes of the docstring
+            if integration == "centroid":
+                raise ValueError("surface receivers require 'analytic' or 'near' integration")
+            mode = "surface"
             if isinstance(receiver_elements, tuple):
                 # (index (R, K), weight (R, K)) of panels.surface_receivers
                 r_idx = np.asarray(receiver_elements[0])
@@ -767,25 +587,36 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 raise ValueError("receiver_elements: the weights of a receiver must be finite with "
                                  "a non-negative sum")
         else:
+            check_field_points(positions, verts, tris, use_gpu=bk.gpu)
             mode = "representation"
     else:
-        panel_indices = np.asarray(panel_indices, np.int64)
+        panel_indices = np.asarray(panel_indices)
+        if (panel_indices.ndim != 1 or panel_indices.size == 0
+                or panel_indices.dtype.kind not in "iu"):
+            raise ValueError("panel_indices must be a nonempty vector of integer indices")
         if (panel_indices < 0).any() or (panel_indices >= N).any():
             raise ValueError(f"panel_indices out of range [0, {N})")
+        panel_indices = panel_indices.astype(np.int64, copy=False)
         positions = np.asarray(centroids, np.float64)[panel_indices]
         mode = "element"
     R = len(positions)
     if incidence == "point":
-        _check_source_distance(sources, positions)
+        check_source_distance(sources, positions)
         if rdt == np.float32:
-            _check_source_distance(sources, positions.astype(rdt))
+            check_source_distance(sources, positions.astype(rdt))
     if adjoint == "auto":
-        adjoint = R < n_doa and R * N * np.dtype(cdt).itemsize <= budget_mb * 2 ** 20
+        adjoint = use_adjoint(N, R, n_doa, np.dtype(cdt).itemsize, budget_mb)
     elif not isinstance(adjoint, bool):
         raise ValueError(f"adjoint must be 'auto', True or False, not {adjoint!r}")
     c_inc = {"element": 0, "representation": 1, "surface": 2}[mode]
 
+    if chief_band and not use_chief:
+        row_weights.fill(0.)
+    active = row_weights > 0 if chief_band else None
     scheme = "BM" if bm else ("CHIEF" if use_chief else "CBIE")
+    if chief_band and verbose:
+        print(f"  CHIEF threshold: {cutoff:.6g} Hz, interior points enabled at "
+              f"{active.sum()} of {n_freq} frequencies")
     if verbose:
         print(f"[BEM-{scheme}] {n_freq} freq x {n_doa} "
               f"{'point sources' if incidence == 'point' else 'DOA'}, "
@@ -794,9 +625,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if bk.fallback_reason:
             print(f"          GPU not used: {bk.fallback_reason}")
         print(f"          backend={bk.name}, precision={precision}, integration={integration}"
-              f"{f' (dynamic part {dyn_quad}-point)' if integration == 'analytic' else ''}, "
+              f"{f' (dynamic part {dyn_quad}-point)' if integration != 'centroid' else ''}, "
               f"solves per {'receiver' if adjoint else 'direction'}, "
-              f"file ~ {R * n_doa * n_freq * 8 / 1024 ** 2:.0f} MB")
+              f"pressure array {_format_size(R * n_doa * n_freq * 8)}")
         if iterative:
             print(f"          solver=iterative (near-field ILU), tol={tol:g}, "
                   f"maxiter={maxiter}")
@@ -805,6 +636,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                       "1e-6; use precision='double' for smaller tolerances")
 
     el = Elements(bk, verts, tris, centroids, normals, areas, dyn_quad=dyn_quad, real_dtype=rdt)
+    inner = None
+    prepare_inner = iterative and precision == "mixed"
     if iterative:  # element pairs of the near-field preconditioner (geometry only)
         from .iterative import (CHIEF_RESIDUAL_MAX, NEARFIELD_RADIUS, PROBE_MAXITER, THIN_FRACTION,
                                 IterativeSystem, double_layer_apply, mean_edge, nearfield_pairs,
@@ -849,7 +682,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         return point_sources_dn(k, src_g[d0:d1], el.centroids, el.normals, cdt, xp)
     cen_g = el.centroids
     rec_g = bk.asarray(positions, dtype=rdt)
-    chief_g = bk.asarray(chief_points, dtype=rdt) if use_chief else None
+    interior = bk.asarray(chief_points, dtype=rdt) if use_chief else None
     pidx_g = bk.asarray(panel_indices) if mode == "element" else None
     ridx_g = bk.asarray(r_idx) if mode == "surface" else None
     rw_g = bk.asarray(r_w, dtype=rdt) if mode == "surface" else None
@@ -867,24 +700,25 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     else:
         el_rec = el
     rec64 = bk.asarray(positions, dtype=np.float64)
+    if mode == "surface":
+        touch_r, touch_j, angles = _surface_entries(positions, r_idx, verts, tris)
+        touch_rows, touch_cols = bk.asarray(touch_r), bk.asarray(touch_j)
+        static = bk.asarray(angles)
 
     def receiver_matrix(k, coefficient, r0=0, r1=None):
         """Rows r0:r1 of the boundary operator at the receivers."""
         rows = double_layer(k, rec64[r0:r1], el_rec, np.complex128 if el_rec is not el else cdt,
                             integration, budget_mb=budget_mb)
+        if mode == "surface":
+            # The dynamic double layer vanishes on each touching triangle in the limit.
+            start, stop = np.searchsorted(touch_r, [r0, r0 + len(rows)])
+            part = slice(start, stop)
+            rows[touch_rows[part] - r0, touch_cols[part]] = static[part]
         if coefficient is not None:
             add_single_layer(rows, k, rec64[r0:r1], el_rec, coefficient, budget_mb)
         return rows.astype(cdt, copy=False)
 
     buf = np.empty((R, n_doa), dtype=np.complex64)
-
-    def save_direct(index):
-        """Mark a frequency complete only after writing finite pressures."""
-        if not np.isfinite(buf).all():
-            raise FloatingPointError(f"non-finite pressure at {freqs[index]:g} Hz")
-        p_dset[:, :, index] = buf
-        f["freq_done"][index] = 1
-        f.flush()
 
     def receiver_rows(k, coefficient=None):
         """Rows t (R, N): the receiver values are c_inc * p_inc(receivers) + t @ solution."""
@@ -899,12 +733,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                     t[xp.arange(R), ridx_g[:, kk]] -= rw_g[:, kk]
         return t
 
-    def directions_from_rows(k, W, alpha, chunk=doa_chunk):
+    def directions_from_rows(k, W, alpha, chief_g, weight, chunk=doa_chunk):
         """Fill buf with c_inc * p_inc(receivers) + W b for every direction.
 
         W = t A^+ has the shape (R, rows of the system). `chunk` directions are evaluated at a
         time.
         """
+        if save_adjoint:
+            _store_rows(saved, i, bk.asnumpy(W), N, weight)
         for d0 in range(0, n_doa, chunk):
             d1 = min(d0 + chunk, n_doa)
             b = incident(k, cen_g, d0, d1)
@@ -912,8 +748,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 b = b + alpha * incident_dn(k, d0, d1)
             out = W[:, :N] @ b
             del b
-            if use_chief:
-                out += W[:, N:] @ incident(k, chief_g, d0, d1)
+            if chief_g is not None:
+                rhs = incident(k, chief_g, d0, d1)
+                if weight != 1.:
+                    rhs *= weight
+                out += W[:, N:] @ rhs
             if mode == "surface":
                 out += scale_g[:, None] * incident(k, rec_g, d0, d1)
             elif c_inc:
@@ -921,7 +760,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             buf[:, d0:d1] = bk.asnumpy(out).astype(np.complex64)
             del out
 
-    def solve_iterative(k, coefficient):
+    def solve_iterative(k, coefficient, chief_g, weight):
         """Solve one frequency with the matrix-free solver, fill buf and return the statistics.
 
         GMRES solves the square CBIE rows. With CHIEF points it first solves a probe field and
@@ -929,12 +768,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         whose probe misses them by more than CHIEF_RESIDUAL_MAX, which indicates an interior
         resonance close by, is solved by LSQR with the CHIEF rows.
         """
-        method = krylov_used
-        system = IterativeSystem(k, el, chief_g if use_chief else None, cdt, integration,
+        nonlocal inner, prepare_inner
+        method = "gmres" if krylov == "auto" and chief_g is None else krylov_used
+        system = IterativeSystem(k, el, chief_g, cdt, integration,
                                  pairs=nf_pairs, tol=tol, maxiter=maxiter, budget_mb=budget_mb,
-                                 krylov=method, coefficient=coefficient)
+                                 krylov=method, coefficient=coefficient, chief_weight=weight)
         chief_res = float("nan")
-        if method == "gmres" and use_chief:
+        if method == "gmres" and chief_g is not None:
             bp = probe_field(k, el.centroids, chief_g, cdt, xp)
             system.maxiter = min(maxiter, PROBE_MAXITER)  # GMRES slows down close to a resonance
             chief_res = system.chief_residual(system.solve(bp), bp)
@@ -944,51 +784,61 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             system.stats.update(iterations=0, residual=0.0, converged=True)
             if krylov == "auto" and (chief_res > CHIEF_RESIDUAL_MAX or not probe_ok):
                 method = system.krylov = "lsqr"
+        if method == "gmres":
+            if prepare_inner:
+                prepare_inner = False
+                try:
+                    inner = Elements(bk, verts, tris, centroids, normals, areas,
+                                     dyn_quad=dyn_quad, real_dtype=np.float32)
+                except _CollapsedTriangle:
+                    warnings.warn("A triangle collapses in single precision. "
+                                  "GMRES will use double precision for this mesh.",
+                                  RuntimeWarning, stacklevel=2)
+            system.inner_elements = inner
         system.stats.update(krylov=method, chief_residual=chief_res)
         if adjoint or check_pressure:
             system.tol = adjoint_tol
             W = system.adjoint(receiver_rows(k, coefficient)).astype(cdt, copy=False)
-            # directions at a time: their incident fields (N + N_c + R values each, and 88 bytes per
-            # element for the double-precision differences of point sources) fit budget_mb, so that
-            # the memory stays O(N)
-            per_direction = (np.dtype(cdt).itemsize * (system.M + 2 * R)
-                             + (88 * N if incidence == "point" else 0))
-            directions_from_rows(
-                k, W, None, int(max(1, min(doa_chunk, budget_mb * 2 ** 20 // per_direction))))
+            step = incident_columns(N, system.M, R, np.dtype(cdt).itemsize, budget_mb,
+                                    min(doa_chunk, n_doa), incidence)
+            directions_from_rows(k, W, None, chief_g, weight, step)
             del W
             if not check_pressure:
                 return system.stats
             witness = buf.copy()
         system.tol = forward_tol
-        # per direction: blocks of directions whose Krylov vectors (complex128) and products fit
-        # budget_mb
-        per_column = 16 * (3 * system.M + 5 * N) + 2 * np.dtype(cdt).itemsize * (system.M + N + R)
-        if method == "gmres":
-            per_column += 16 * 11 * N  # Krylov basis of at least 10 vectors
-        step = int(max(1, min(doa_chunk, budget_mb * 2 ** 20 // per_column)))
+        step = forward_columns(N, system.M, R, np.dtype(cdt).itemsize, budget_mb,
+                               min(doa_chunk, n_doa), method)
         for d0 in range(0, n_doa, step):
             d1 = min(d0 + step, n_doa)
             b = incident(k, cen_g, d0, d1)
-            if use_chief:
-                b = xp.vstack([b, incident(k, chief_g, d0, d1)])
+            if chief_g is not None:
+                rhs = incident(k, chief_g, d0, d1)
+                if method == "lsqr" and weight != 1.:
+                    rhs *= weight
+                b = xp.vstack([b, rhs])
             sol = system.solve(b)
-            if method == "gmres" and use_chief:
+            if method == "gmres" and chief_g is not None:
                 system.stats["chief_residual"] = max(system.stats["chief_residual"],
                                                      system.chief_residual(sol, b))
             del b
             if mode == "element":
                 out = sol[pidx_g, :]
             else:
-                # the receiver rows from double-precision geometry, as for the direct solver
-                rdl = double_layer_apply(k, rec64, el_rec, sol,
-                                         np.complex128 if el_rec is not el else cdt, integration,
-                                         budget_mb=budget_mb, coefficient=coefficient)
-                out = incident(k, rec_g, d0, d1) - rdl.astype(cdt, copy=False)
-                del rdl
+                out = incident(k, rec_g, d0, d1)
                 if mode == "surface":
-                    out = scale_g[:, None] * out
+                    r_step = max(1, int(budget_mb * 2 ** 20 // (N * 16)))
+                    for r0 in range(0, R, r_step):
+                        r1 = min(r0 + r_step, R)
+                        out[r0:r1] -= receiver_matrix(k, coefficient, r0, r1) @ sol
+                    out *= scale_g[:, None]
                     for kk in range(ridx_g.shape[1]):
                         out -= rw_g[:, kk, None] * sol[ridx_g[:, kk], :]
+                else:
+                    rdl = double_layer_apply(k, rec64, el_rec, sol, np.complex128, integration,
+                                             budget_mb=budget_mb, coefficient=coefficient)
+                    out = out - rdl.astype(cdt, copy=False)
+                    del rdl
             buf[:, d0:d1] = bk.asnumpy(out).astype(np.complex64)
             del sol, out
         if check_pressure:
@@ -998,11 +848,6 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 buf[:] = witness
         return system.stats
 
-    # fingerprint of everything that decides the table, each array in the precision in which the
-    # solver uses it, with its name, dtype and shape: a resumed file must come from exactly the same
-    # problem
-    import hashlib
-    sha = hashlib.sha256()
     geom = rdt if mode == "element" else np.float64
     arrays = [("verts", verts, np.float64), ("tris", tris, np.int64),
               ("centroids", centroids, geom), ("normals", normals, geom), ("areas", areas, geom),
@@ -1018,193 +863,132 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if impedance is not None:
         arrays += [("rho", rho, np.float64), ("impedance", z, np.complex128),
                    ("material_ids", ids, np.int64)]
-    for name, a, dt in arrays:
-        a = np.ascontiguousarray(np.asarray(a, dtype=dt), dtype=np.dtype(dt).newbyteorder("<"))
-        sha.update(f"{name}:{a.dtype.str}:{a.shape};".encode())
-        sha.update(a.tobytes())
-    sha.update(repr((float(c), bool(use_chief),
-                     int(dyn_quad) if integration == "analytic" else None, integration,
-                     formulation, precision, mode, incidence, bool(adjoint))).encode())
-
-    if check_pressure:
-        sha.update(b"check_pressure:1")
-
-    def fingerprint(limit):
-        digest = sha.copy()
-        if iterative:
-            digest.update(repr(("iterative", float(tol), int(limit), krylov)).encode())
-        if beta:
-            digest.update(b"normalized_admittance:" + np.asarray(beta, dtype="<c16").tobytes())
-        return digest.hexdigest()
-
-    setup_sha = fingerprint(maxiter)
-
-    fmode = "a" if (resume and os.path.exists(out_h5_path)) else "w"
-    t_start = time.time()
+    data = table_axes(freqs, doa_grid, positions, sources)
+    attrs = dict(c_sound=c, use_chief=use_chief, n_full_mesh=N, receiver_mode=mode,
+                 integration=integration, dyn_quad=dyn_quad, precision=precision, backend=bk.name,
+                 convention=CONVENTION, incidence=incidence, formulation=formulation,
+                 adjoint=bool(adjoint))
+    if mode == "element":
+        data.update(normals=np.asarray(normals)[panel_indices].astype("float32"),
+                    areas=np.asarray(areas)[panel_indices].astype("float32"),
+                    panel_indices_in_full_mesh=panel_indices)
+    if use_chief:
+        data["chief_points"] = np.asarray(chief_points, "float32")
+    elif not bm and not beta and impedance is None:
+        from .chief import _interior_bound
+        bound = _interior_bound(verts, c)
+        if bound is not None:
+            attrs["interior_bound_hz"] = bound
+    if chief_band:
+        attrs["chief_cutoff_hz"] = cutoff
+        data["chief_active"] = active.astype(np.uint8)
+        data["chief_weight"] = row_weights
+        arrays.extend([("chief_active", active, np.uint8),
+                       ("chief_weight", row_weights, np.float64)])
+    if beta:
+        attrs["normalized_admittance"] = beta
+    if impedance is not None:
+        attrs["rho"] = float(rho)
+        data.update(impedance=z, material_ids=ids)
+    if iterative:
+        mixed = (chief_band and use_chief and krylov == "auto" and krylov_used == "lsqr"
+                 and np.any(~active & ((freqs > 0) | (incidence == "point"))))
+        attrs.update(solver="iterative", solver_method="AUTO" if mixed else krylov_used.upper(),
+                     solver_tol=float(tol), solver_maxiter=maxiter, preconditioner="near-field ILU",
+                     nearfield_radius_m=nf_radius, krylov=krylov, thin_fraction=thin,
+                     solver_kernels=product_kernels(el, integration),
+                     nearfield_nnz=N + len(nf_pairs[0]))
+        if check_pressure:
+            attrs.update(check_pressure=True, forward_tol=forward_tol, adjoint_tol=adjoint_tol)
+    if save_adjoint:
+        attrs["save_adjoint"] = True
+    fingerprint = setup_fingerprint(arrays, attrs)
+    attrs["setup_sha256"] = fingerprint(maxiter)
+    fmode = "r+" if resume and os.path.exists(out_h5_path) else "w"
+    t_start = time.perf_counter()
+    if budget and fmode == "w" and budget.expired():
+        raise TimeLimitReached(freqs[0], 0, 0, 0, n_freq, budget.elapsed(), opened=False)
+    paused = None
     with h5py.File(out_h5_path, fmode) as f:
         if fmode == "w":
-            # Each flush commits one frequency. Keep large slices contiguous on disk
-            # in blocks of at most 512 KiB, balancing the last block to limit padding.
-            chunks = None
-            if n_freq > 1 and R * n_doa >= 4096:
-                groups = (n_doa + 65535) // 65536
-                width = (n_doa + groups - 1) // groups
-                rows = 65536 // width
-                blocks = (R + rows - 1) // rows
-                chunks = ((R + blocks - 1) // blocks, width, 1)
-            f.create_dataset("p", shape=(R, n_doa, n_freq), dtype="complex64", chunks=chunks)
-            f.create_dataset("freq_done", data=np.zeros(n_freq, dtype="u1"))
-            f.create_dataset("doa_grid", data=doa_grid.astype("float32"))
-            if incidence == "point":
-                f.create_dataset("source_positions", data=sources)
-            f.create_dataset("freqs", data=freqs if impedance is not None else freqs.astype("f4"))
-            f.create_dataset("positions", data=positions.astype("float32"))
-            # older name of "positions"
-            f.create_dataset("centroids", data=positions.astype("float32"))
-            if mode == "element":
-                f.create_dataset("normals",
-                                 data=np.asarray(normals)[panel_indices].astype("float32"))
-                f.create_dataset("areas", data=np.asarray(areas)[panel_indices].astype("float32"))
-                f.create_dataset("panel_indices_in_full_mesh", data=panel_indices)
-            if use_chief:
-                f.create_dataset("chief_points", data=np.asarray(chief_points, "float32"))
-            for key, val in (extra_metadata or {}).items():
-                if key not in _RESERVED_ATTRS:  # the attributes of the solver are never replaced
-                    f.attrs[key] = table_attribute(key, val)
-            f.attrs.update({
-                "c_sound": c, "use_chief": use_chief, "layout": "panel_major",
-                "n_panels": R, "n_full_mesh": N, "n_doa": n_doa, "n_freq": n_freq,
-                "receiver_mode": mode, "integration": integration, "dyn_quad": dyn_quad,
-                "precision": precision, "backend": bk.name, "convention": CONVENTION,
-                "incidence": incidence, "formulation": formulation, "adjoint": bool(adjoint),
-                "setup_sha256": setup_sha,
-            })
-            if beta:
-                f.attrs["normalized_admittance"] = beta
-            if impedance is not None:
-                f.attrs["rho"] = float(rho)
-                f.create_dataset("impedance", data=z).attrs["units"] = "Pa s/m"
-                f.create_dataset("material_ids", data=ids)
-            if iterative:
-                f.attrs.update({"solver": "iterative", "solver_method": krylov_used.upper(),
-                                "solver_tol": float(tol), "solver_maxiter": maxiter,
-                                "preconditioner": "near-field ILU", "nearfield_radius_m": nf_radius,
-                                "krylov": krylov, "thin_fraction": thin,
-                                "solver_kernels": product_kernels(el, integration)})
-                f.attrs["nearfield_nnz"] = N + len(nf_pairs[0])
-                if check_pressure:
-                    f.attrs.update(check_pressure=True, forward_tol=forward_tol,
-                                   adjoint_tol=adjoint_tol)
-                    f.create_dataset("solver_pressure_ratio", data=np.full(n_freq, np.nan))
-                f.create_dataset("solver_iterations", data=np.full(n_freq, -1, dtype=np.int32))
-                f.create_dataset("solver_residual", data=np.full(n_freq, np.nan))
-                f.create_dataset("solver_products", data=np.zeros(n_freq, dtype=np.int64))
-                f.create_dataset("solver_converged", data=np.zeros(n_freq, dtype="u1"))
-                f.create_dataset("solver_krylov", data=np.zeros(n_freq, dtype="S5"))
-                f.create_dataset("solver_chief_residual", data=np.full(n_freq, np.nan))
-        else:  # resume only the same problem, never mix two tables
-            if f["p"].shape != (R, n_doa, n_freq):
-                raise ValueError(f"cannot resume: existing table has shape {f['p'].shape}")
-            same = [("freqs", freqs), ("doa_grid", doa_grid), ("positions", positions)]
-            if incidence == "point":
-                same.append(("source_positions", sources))
-            for key, val in same:
-                if key not in f or not np.allclose(f[key][:], val, rtol=1e-5, atol=1e-7):
-                    raise ValueError(f"cannot resume: {key} differs from the existing table")
-            for key, val in (("formulation", formulation), ("integration", integration),
-                             ("precision", precision), ("receiver_mode", mode),
-                             ("incidence", incidence), ("n_full_mesh", N)):
-                old = f.attrs.get(key)
-                old = old.decode() if isinstance(old, bytes) else old
-                if old is not None and old != val:
-                    raise ValueError(f"cannot resume: {key} is {old!r} in the existing table, "
-                                     f"{val!r} now")
-            old = f.attrs.get("setup_sha256")
-            old = old.decode() if isinstance(old, bytes) else old
-            if old is None:
-                raise ValueError("cannot resume: the existing table has no setup fingerprint "
-                                 "(written by an earlier version), so its mesh, CHIEF points and "
-                                 "receivers cannot be checked; start a new file")
-            if check_pressure and "solver_pressure_ratio" not in f:
-                raise ValueError("cannot resume: missing pressure check results")
-            previous = f.attrs.get("solver_maxiter", maxiter) if iterative else maxiter
-            if iterative and maxiter < previous:
-                raise ValueError(f"cannot resume: maxiter must be at least {previous}")
-            if old != fingerprint(previous):
-                raise ValueError("cannot resume: the mesh, CHIEF points, receivers, frequencies, "
-                                 "directions or sources, speed of sound, materials or settings "
-                                 "(dyn_quad, solves per receiver or direction, direct or iterative "
-                                 "solver and its tolerance) differ from the existing table")
-            if iterative and maxiter > previous:
-                f.attrs["solver_maxiter"] = maxiter
-                f.attrs["setup_sha256"] = setup_sha
-            if verbose and any(isinstance(v, (str, bytes)) and table_attribute(k, v) != v
-                               for k, v in f.attrs.items()):
-                print("  [WARN] existing table contains directory names. Before sharing, "
-                      "make a copy with python -m stl2bem.clean_paths INPUT OUTPUT")
-            backends = str(f.attrs.get("backend", ""))
-            if bk.name not in backends.split("+"):
-                # record that the table was finished on another backend
-                f.attrs["backend"] = f"{backends}+{bk.name}" if backends else bk.name
-            if iterative and "solver_kernels" in f.attrs:
-                kernels, now = f.attrs["solver_kernels"], product_kernels(el, integration)
-                kernels = kernels.decode() if isinstance(kernels, bytes) else str(kernels)
-                if now not in kernels.split("+"):
-                    f.attrs["solver_kernels"] = f"{kernels}+{now}"
+            create_table(f, data, attrs, extra_metadata)
+        if save_adjoint:
+            direct = r_scale if mode == "surface" else np.full(R, c_inc)
+            saved = _prepare_rows(f, fmode == "w", centroids, normals if bm else None,
+                                  chief_points if use_chief else None, positions, direct,
+                                  rdt, cdt)
+        if fmode == "w":
+            done = np.zeros(n_freq, dtype=bool)
+        else:
+            done = resume_table(f, data, attrs, fingerprint, buf, verbose)
+        previous_seconds = float(f.attrs.get("solve_seconds", 0.))
+        work = np.flatnonzero(~done)
+        if work.size and "frequency_seconds" not in f:
+            timing = f.create_dataset("frequency_seconds", (n_freq,), dtype="f8", fillvalue=np.nan)
+        else:
+            timing = _frequency_times(f, n_freq)
 
-        p_dset, done = f["p"], f["freq_done"][:]
-        if iterative and fmode == "a":
-            # Plane-wave DC has no iterations and no convergence flag.
-            failed = (f["solver_iterations"][:] >= 0) & (f["solver_converged"][:] == 0)
-            if check_pressure:
-                ratio = f["solver_pressure_ratio"][:]
-                failed |= ~np.isfinite(ratio) | (ratio < 0) | (ratio > 1)
-            if failed.any():
-                done[failed] = 0
-                f["freq_done"][:] = done
-                f.flush()
-        if fmode == "a":
-            for i in np.flatnonzero(done):
-                p_dset.read_direct(buf, source_sel=np.s_[:, :, i])
-                if not np.isfinite(buf).all():
-                    done[i] = 0
-                    f["freq_done"][i] = 0
-            f.flush()
+        near_timing = None
+        if integration == "near" and work.size:
+            near_timing = f.require_dataset("near_setup_seconds", (n_freq,), dtype="f8",
+                                            fillvalue=np.nan)
+        setup_recorded = False
+
+        def record(index, pressure, stats=None, *, method="double", steps=-1, ratio=np.nan):
+            nonlocal setup_recorded
+            if refine:
+                f["direct_method"][index] = method.encode()
+                f["refinement_steps"][index] = steps
+                f["refinement_residual"][index] = ratio
+            now = time.perf_counter()
+            if timing is not None:
+                timing[index] = now - started if started is not None else np.nan
+            if near_timing is not None:
+                correction = el._near_self
+                if correction is not None and not setup_recorded:
+                    near_timing[index] = correction.setup_seconds
+                    setup_recorded = True
+                else:
+                    near_timing[index] = 0.
+            f.attrs["solve_seconds"] = previous_seconds + (now - t_start)
+            write_frequency(f, index, pressure, stats)
+
         if verbose and done.sum():
             print(f"          resume: {int(done.sum())}/{n_freq} frequencies already done")
-        it = enumerate(freqs)
-        if verbose:
-            it = tqdm(it, total=n_freq, desc=f"[{scheme}] p_total")
+        it = tqdm(work, desc=f"[{scheme}] p_total", unit="freq") if verbose and work.size else work
 
-        for i, freq in it:
-            if done[i]:
+        attempted = 0
+        for i in it:
+            freq = freqs[i]
+            dc = freq == 0 and incidence == "plane"
+            expired = budget and budget.expired()
+            if expired or (not dc and attempted == max_frequencies):
+                if verbose:
+                    it.close()
+                complete = f["freq_done"][:] == 1
+                state = (freq, complete.sum(), done.sum(), (~complete[:i]).sum(),
+                         (~done[i:]).sum())
+                paused = (TimeLimitReached(*state, budget.elapsed()) if expired
+                          else FrequencyLimitReached(*state))
+                break
+            if dc:
+                started = None
+                record(i, 1.0 + 0j, method="dc")
                 continue
-            if freq < 1e-10 and incidence == "plane":  # DC plane wave: uniform field, p = 1
-                p_dset[:, :, i] = 1.0 + 0j
-                if check_pressure:
-                    f["solver_pressure_ratio"][i] = 0.
-                f["freq_done"][i] = 1
-                continue
+            attempted += 1
+            started = time.perf_counter()
             k = 2.0 * np.pi * freq / c
             coefficient = 1j * k * beta if beta else None
             if impedance is not None:
                 coefficient = coeff[i, 1] if uniform else coeff[i, ids]
+            weight = float(row_weights[i]) if chief_band else 1.
+            chief_g = interior if weight else None
             if iterative:
-                stats = solve_iterative(k, coefficient)
-                p_dset[:, :, i] = buf
-                for key in ("iterations", "residual", "products", "converged", "krylov",
-                            "chief_residual"):
-                    f[f"solver_{key}"][i] = stats[key].encode() if key == "krylov" else stats[key]
-                complete = stats["converged"] and np.isfinite(buf).all()
-                if check_pressure:
-                    ratio = stats["pressure_ratio"]
-                    f["solver_pressure_ratio"][i] = ratio
-                    complete = complete and 0 <= ratio <= 1
-                    if verbose and ratio > 1:
-                        tqdm.write(f"          {freq:.1f} Hz failed the pressure check "
-                                   f"(maximum ratio {ratio:.3g})")
-                f["freq_done"][i] = int(complete)
-                f.flush()
+                stats = solve_iterative(k, coefficient, chief_g, weight)
+                record(i, buf, stats)
+                if check_pressure and verbose and stats["pressure_ratio"] > 1:
+                    tqdm.write(f"          {freq:.1f} Hz failed the pressure check "
+                               f"(maximum ratio {stats['pressure_ratio']:.3g})")
                 bk.free()
                 if verbose:
                     it.set_postfix(krylov=stats["krylov"], iterations=stats["iterations"],
@@ -1215,7 +999,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 continue
             # system matrix [1/2 I + M; CHIEF rows], assembled in place (column-major on the GPU,
             # where it is factorized)
-            A = bk.matrix(N + (len(chief_g) if use_chief else 0), N, cdt)
+            A = bk.matrix(N + (len(chief_g) if chief_g is not None else 0), N, cdt)
             double_layer(k, cen_g, el, cdt, integration, exclude_self=True, budget_mb=budget_mb,
                          out=A[:N])
             A[xp.arange(N), xp.arange(N)] += 0.5
@@ -1228,13 +1012,17 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 H *= alpha
                 A += H
                 del H
-            if use_chief:
+            refine_here = refine and adjoint and (chief_g is None or bk.gpu)
+            if chief_g is not None:
                 double_layer(k, chief_g, el, cdt, integration, budget_mb=budget_mb, out=A[N:])
                 if coefficient is not None:
                     add_single_layer(A[N:], k, chief_g, el, coefficient, budget_mb)
-                fac = bk.lstsq_factor(A)
-                del A
-            else:
+                if weight != 1.:
+                    A[N:] *= weight
+                if not refine_here:
+                    fac = bk.lstsq_factor(A)
+                    del A
+            elif not refine_here:
                 lu = bk.lu_factor(A)
                 del A
             if adjoint:
@@ -1242,7 +1030,20 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 # W = t A^+ (t A^-1 for the square system) every direction costs a product W b and
                 # not a solve
                 t = receiver_rows(k, coefficient)
-                if use_chief:
+                method, steps, ratio = "double", -1, np.nan
+                if refine_here:
+                    W, steps, ratio = bk._refine_adjoint(A, t)
+                    method = "refined" if chief_g is None else "qr"
+                    if W is None:
+                        bk.free()
+                        if chief_g is None:
+                            method = "fallback"
+                            W = bk.lu_adjoint(bk.lu_factor(A), t)
+                        else:
+                            method = "qr_retry"
+                            W = bk.lstsq_adjoint(bk.lstsq_factor(A), t)
+                    del A
+                elif chief_g is not None:
                     W = bk.lstsq_adjoint(fac, t).astype(cdt, copy=False)
                     del fac
                 else:
@@ -1253,9 +1054,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 # block, and the incident fields of the directions could reuse it only in pieces
                 # that fit, so that both would add up
                 bk.free()
-                directions_from_rows(k, W, alpha)
+                directions_from_rows(k, W, alpha, chief_g, weight)
                 del W
-                save_direct(i)
+                record(i, buf, method=method, steps=steps, ratio=ratio)
                 bk.free()
                 continue
             # receiver rows of M: all at once if they fit the budget, else in chunks (field maps
@@ -1271,8 +1072,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 b = incident(k, cen_g, d0, d1)
                 if alpha is not None:
                     b = b + alpha * incident_dn(k, d0, d1)
-                if use_chief:
-                    b = xp.vstack([b, incident(k, chief_g, d0, d1)])
+                if chief_g is not None:
+                    rhs = incident(k, chief_g, d0, d1)
+                    if weight != 1.:
+                        rhs *= weight
+                    b = xp.vstack([b, rhs])
                     sol = bk.lstsq_solve(fac, b)
                 else:
                     sol = bk.lu_solve(lu, b)
@@ -1292,19 +1096,21 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                         del Mc
                 del sol
 
-            save_direct(i)
-            if use_chief:
+            record(i, buf)
+            if chief_g is not None:
                 del fac
             else:
                 del lu
             del Mrec
             bk.free()
-        f.attrs["solve_seconds"] = (float(f.attrs.get("solve_seconds", 0.0))
-                                    + (time.time() - t_start))
+        f.attrs["solve_seconds"] = previous_seconds + (time.perf_counter() - t_start)
+
+    if paused is not None:
+        raise paused
 
     if verbose:
         print(f"[BEM] saved table: {file_label(out_h5_path)} "
-              f"({os.path.getsize(out_h5_path) / 1024 ** 2:.1f} MB)")
+              f"({_format_size(os.path.getsize(out_h5_path))})")
     return out_h5_path
 
 
@@ -1326,7 +1132,7 @@ def compute_p_total_panel_major(freqs, doa_grid, centroids, normals, areas, pane
     verts, tris : array_like, optional
         Vertices and triangles. Without them only the one-point centroid rule is possible,
         because the analytic static part needs the vertices of the triangles.
-    integration : {"analytic", "centroid"}, optional
+    integration : {"analytic", "near", "centroid"}, optional
         Default: ``"analytic"`` with `verts` and `tris`, ``"centroid"`` without.
 
     Returns

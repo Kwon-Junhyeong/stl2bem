@@ -63,7 +63,7 @@ def main():
                              seconds=time.time() - t0)
         out[name] = rec
         print(name, json.dumps(rec), flush=True)
-    res = json.load(open(os.path.join(HERE, "results.json")))
+    res = json.load(open(os.path.join(HERE, "data", "results.json")))
     for name, lo, hi, n in (("bottle", 144.3, 145.6, 27), ("pipe", 1420.0, 1475.0, 23)):
         o = np.load(os.path.join(HERE, "data", f"ours_{name}.npz"))
         mesh = build_mesh(os.path.join(GAL, "models", f"{name}.stl"),
@@ -78,7 +78,7 @@ def main():
                                         bm_peak_db=float(20 * np.log10(abs(b / z.imag))),
                                         chief_or_cbie_f0=q["ours_f0"], bempp_f0=q["bempp_f0"])
         print(name, json.dumps(out[f"{name}_resonance"]), flush=True)
-    json.dump(out, open(os.path.join(HERE, "results_formulations.json"), "w"), indent=1)
+    json.dump(out, open(os.path.join(HERE, "data", "results_formulations.json"), "w"), indent=1)
 
 
 if __name__ == "__main__":

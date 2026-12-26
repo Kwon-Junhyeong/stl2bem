@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
+from ._inputs import coordinates
 from ._metadata import file_label
 
 
@@ -95,6 +97,8 @@ def auto_panel_targets(mesh, n: int = 24) -> np.ndarray:
     positions : ndarray, shape (n, 3)
     """
     c = mesh.centroids
+    if not 1 <= n <= len(c):
+        raise ValueError(f"choose between 1 and {len(c)} automatic receivers for this mesh")
     start = int(np.argmax(np.linalg.norm(c - c.mean(0), axis=1)))
     idx = [start]
     d = np.linalg.norm(c - c[start], axis=1)
@@ -131,6 +135,8 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
         If a position is farther than `max_dist` from the closest free centroid.
     """
     targets = np.atleast_2d(targets)
+    if len(targets) > len(mesh.centroids):
+        raise ValueError("snap needs a distinct element for each receiver")
     d = np.linalg.norm(targets[:, None, :] - mesh.centroids[None, :, :], axis=2)
     used, out = set(), np.zeros(len(targets), dtype=np.int64)
     for t in range(len(targets)):
@@ -156,8 +162,8 @@ def closest_points_on_triangles(p: np.ndarray, a: np.ndarray, b: np.ndarray,
                                 c: np.ndarray) -> np.ndarray:
     """Closest point to p on each of T triangles.
 
-    `p` has the shape (3,) and the vertices `a`, `b` and `c` the shape (T, 3). Returns an array of
-    shape (T, 3). The method is that of Ericson, Real-Time Collision Detection, section 5.1.5.
+    `p` is a single point (3,) or one point per triangle (T, 3). The vertices `a`, `b` and `c` and
+    the result have shape (T, 3). See Ericson, Real-Time Collision Detection, section 5.1.5.
     """
     ab, ac, ap = b - a, c - a, p - a
     d1, d2 = (ab * ap).sum(1), (ac * ap).sum(1)
@@ -186,10 +192,89 @@ def closest_points_on_triangles(p: np.ndarray, a: np.ndarray, b: np.ndarray,
         put((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + w[:, None] * ac)  # edge ac
         w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
         put((va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0), b + w[:, None] * (c - b))  # edge bc
-        den = 1.0 / (va + vb + vc)
-        v, w = vb * den, vc * den
-        put(np.ones(len(a), bool), a + v[:, None] * ab + w[:, None] * ac)  # face interior
+        # Direct normal projection avoids cancellation on narrow faces.
+        n = np.cross(ab, ac)
+        height = (ap * n).sum(1) / (n * n).sum(1)
+        put(~done, p - height[:, None] * n)
     return out
+
+
+class ReceiverProjection(NamedTuple):
+    """Nearest surface point and displacement from the requested position [m]."""
+
+    point: np.ndarray
+    delta: np.ndarray
+    distance: float
+    element: int
+    location: str
+    ambiguous: bool
+
+
+def receiver_projections(points, mesh) -> list[ReceiverProjection]:
+    """Return one surface projection per input microphone, in input order.
+
+    Parameters
+    ----------
+    points : array_like, shape (3,) or (R, 3)
+        Microphone coordinates in metres in the mesh frame.
+    mesh : Mesh
+        Surface of the body.
+
+    Returns
+    -------
+    list of ReceiverProjection
+        Each row gives the nearest surface `point`, the displacement `delta`
+        from the input, the `distance` in metres and the zero-based `element`
+        index. These values exclude the evaluation offset.
+
+        `location` describes the input as `surface`, `outside` or `inside`.
+        Sealed cavities count as inside. Off-surface points on open or inconsistently
+        oriented meshes have location `unknown`. The `ambiguous` flag indicates a
+        tie between distinct surface positions. A shared edge alone is unambiguous.
+    """
+    from scipy.spatial import cKDTree
+
+    from ._field import _enclosed
+    from .chief import points_inside
+
+    points = coordinates(np.atleast_2d(points), "points")
+    lo, hi = mesh.verts.min(0), mesh.verts.max(0)
+    spacing = np.spacing(np.maximum(np.abs(lo), np.abs(hi))).max()
+    tol = max(64 * np.finfo(float).eps * np.max(hi - lo), 2 * spacing)
+    closed = not mesh.info["open_edges"] and mesh.info["winding_consistent"]
+    tree = cKDTree(mesh.centroids)
+    rows = []
+    for p, upper in zip(points, tree.query(points)[0]):
+        # Any closer triangle has its centroid within one edge length of the search ball.
+        radius = upper + mesh.info["edge_max_m"] + 2 * tol
+        ids = tree.query_ball_point(p, radius, return_sorted=True)
+        triangles = mesh.verts[mesh.tris[ids]]
+        q = closest_points_on_triangles(p, *triangles.transpose(1, 0, 2))
+        d = np.linalg.norm(q - p, axis=1)
+        j = int(np.argmin(d))
+        point = q[j].copy()
+        delta = point - p
+        location = "outside" if closed else "unknown"
+        ambiguous = False
+        if d[j] <= tol:
+            location = "surface"
+        else:
+            # Test the bisector of distinct projections, including near a shared edge.
+            diff = q[d <= d[j] + tol] - point
+            gap = np.linalg.norm(diff, axis=1)
+            squared = np.abs((diff * (diff + 2 * delta)).sum(1))
+            ambiguous = bool(np.any((gap > tol) & (squared <= 2 * tol * gap)))
+        rows.append(ReceiverProjection(point, delta, float(d[j]), ids[j], location, ambiguous))
+
+    if closed:
+        candidates = [i for i, row in enumerate(rows) if row.location != "surface"
+                      and np.all((lo <= points[i]) & (points[i] <= hi))]
+        if candidates:
+            test = _enclosed if mesh.info["nested_shells"] else points_inside
+            inside = test(points[candidates], mesh.verts, mesh.tris, use_gpu=False)
+            for i in np.asarray(candidates)[inside]:
+                rows[i] = rows[i]._replace(location="inside")
+    return rows
 
 
 def solid_angle(x: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
@@ -325,8 +410,8 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
     Raises
     ------
     ValueError
-        If a microphone is farther than `max_dist` from the surface, or lies where no evaluation
-        direction outside the body is found.
+        If the offset is invalid, a microphone is farther than `max_dist` from the surface,
+        or no exterior evaluation direction is found.
 
     Notes
     -----
@@ -346,8 +431,6 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
     normalized sum of the distinct normals of the touching elements. The sum S does not depend on
     that direction; only its split into the s_j does. See docs/method.md, "Discretization".
     """
-    if resolve_seams and (not np.isfinite(offset) or offset <= 0):
-        raise ValueError("resolve_seams requires a positive finite offset")
     pts, elem, dist = project_to_surface(points, mesh, max_dist=max_dist, offset=offset,
                                          verbose=verbose)
     v = mesh.verts[mesh.tris]
@@ -446,9 +529,10 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
     Raises
     ------
     ValueError
-        If a microphone is farther than `max_dist` from the surface, which points to wrong units
-        or coordinates.
+        If the offset is invalid or a microphone is farther than `max_dist` from the surface.
     """
+    if not np.isfinite(offset) or offset <= 0:
+        raise ValueError("surface receivers require a positive finite offset")
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     pts, elem, dist = [], [], []
@@ -460,7 +544,10 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
             raise ValueError(f"receiver {np.round(p, 4)} is {d[j] * 1000:.1f} mm from the surface "
                              f"(limit {max_dist * 1000:.0f} mm). Check the coordinates and units, "
                              f"or use --receivers field")
-        pts.append(q[j] + offset * mesh.normals[j])
+        x = q[j] + offset * mesh.normals[j]
+        if np.array_equal(x, q[j]):
+            raise ValueError("surface offset is too small to resolve at this position")
+        pts.append(x)
         elem.append(j)
         dist.append(d[j])
     pts, elem, dist = np.asarray(pts), np.asarray(elem, np.int64), np.asarray(dist)

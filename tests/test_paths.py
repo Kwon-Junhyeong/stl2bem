@@ -16,7 +16,7 @@ from stl2bem.shapes import icosphere
 def inputs(tmp_path):
     folder = tmp_path / "private_folder"
     folder.mkdir()
-    v, t = icosphere(0.05, 1)
+    v, t = icosphere(50., 1)
     write_stl(folder / "body.stl", v[t])
     np.savetxt(folder / "mics.csv", [[50, 0, 0], [0, 50, 0]], delimiter=",")
     return folder
@@ -133,3 +133,94 @@ def test_free_field_metadata(inputs):
         assert f.attrs["reference_body"] == "body"
         assert f.attrs["description"] == "level in Pa/m"
     assert inputs.name.encode() not in path.read_bytes()
+
+
+def test_output_collision(inputs):
+    args = _args(inputs) + ["--out", str(inputs)]
+    main(args)
+    [table] = inputs.glob("*.h5")
+    original = table.read_bytes()
+    with pytest.raises(SystemExit, match="--overwrite"):
+        main(args + ["--solver", "iterative", "--maxiter", "1"])
+    assert table.read_bytes() == original
+    assert main(args + ["--resume"]) == 0
+    assert main(args + ["--overwrite", "--fs", "2000"]) == 0
+    with h5py.File(table) as f:
+        assert f["freqs"][-1] == 1000
+
+
+def test_free_field_collision(inputs):
+    companion = inputs / "body_free_field.h5"
+    companion.write_bytes(b"existing")
+    with pytest.raises(SystemExit, match="--overwrite"):
+        main(_args(inputs) + ["--free_field"])
+    assert companion.read_bytes() == b"existing"
+    assert not (inputs / "body.h5").exists()
+
+
+def test_field_receivers(inputs):
+    args = _args(inputs) + ["--receivers", "field"]
+    i = args.index("--mics")
+    with pytest.raises(SystemExit, match="--mics"):
+        main(args[:i] + args[i + 2:])
+    with pytest.raises(SystemExit, match="lies on the mesh"):
+        main(args)
+    np.savetxt(inputs / "mics.csv", [[51, 0, 0]], delimiter=",")
+    assert main(args) == 0
+
+
+@pytest.mark.parametrize("option,value", [("--fs", "-1"), ("--fs", "nan"),
+                                          ("--c_sound", "0"), ("--nfft", "0")])
+def test_cli_frequency_inputs(inputs, option, value):
+    with pytest.raises(SystemExit):
+        main(_args(inputs) + [option, value])
+    assert not (inputs / "body.h5").exists()
+
+
+@pytest.mark.parametrize("filename, flag", [
+    ("body_free_field.h5", "--free_field"),
+    ("body.sofa", "--sofa"),
+])
+def test_resume_preserves_existing_exports(inputs, filename, flag):
+    if flag == "--sofa":
+        pytest.importorskip("sofar")
+    args = _args(inputs)
+    main(args)
+    other = inputs / filename
+    other.write_bytes(b"existing")
+    with pytest.raises(SystemExit, match="already exists"):
+        main([*args, "--resume", flag])
+    assert other.read_bytes() == b"existing"
+
+
+def test_copy_with_saved_rows(inputs):
+    from stl2bem import evaluate_directions
+
+    main(_args(inputs) + ["--save_adjoint"])
+    src = inputs / "body.h5"
+    clean = inputs / "copy.h5"
+    with h5py.File(src, "r+") as f:
+        f["adjoint"].attrs["step_file"] = str(inputs / "part.step")
+        f["adjoint/rows"].attrs["stl_path"] = str(inputs / "body.stl")
+    copy_table(src, clean)
+    assert inputs.name.encode() not in clean.read_bytes()
+    with h5py.File(clean) as f:
+        assert f["adjoint"].attrs["step_file"] == "part.step"
+        assert f["adjoint/rows"].attrs["stl_path"] == "body.stl"
+    a, b = [evaluate_directions(p, [0., 30.], [0.], backend="numpy") for p in (src, clean)]
+    np.testing.assert_array_equal(a.p, b.p)
+    with h5py.File(src, "r+") as f:
+        del f["adjoint/rows"]
+        f["adjoint/rows"] = h5py.ExternalLink(clean.name, "/adjoint/rows")
+    with pytest.raises(ValueError, match="linked objects"):
+        copy_table(src, inputs / "blocked.h5")
+    assert not (inputs / "blocked.h5").exists()
+
+
+def test_unavailable_backend(inputs, monkeypatch):
+    import stl2bem.backend as backend
+
+    monkeypatch.setattr(backend, "gpu_available", lambda: (False, "CuPy is not installed"))
+    with pytest.raises(SystemExit, match="--backend numpy"):
+        main(_args(inputs) + ["--backend", "cupy"])
+    assert not (inputs / "body.h5").exists()

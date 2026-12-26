@@ -28,9 +28,10 @@ A, C = 0.10, 343.0
 def sphere_mesh(sub):
     """Write the icosphere as an STL in mm and read it back through the normal STL path."""
     v, t = icosphere(A * 1000.0, sub)
-    fn = os.path.join(tempfile.gettempdir(), f"stl2bem_sphere_sub{sub}.stl")
-    write_stl(fn, v[t], header="stl2bem validation sphere, mm")
-    return build_mesh(fn, units="mm", recenter="none", verbose=False)
+    with tempfile.TemporaryDirectory() as tmp:
+        fn = os.path.join(tmp, "sphere.stl")
+        write_stl(fn, v[t], header="stl2bem validation sphere, mm")
+        return build_mesh(fn, units="mm", recenter="none", verbose=False)
 
 
 def table(mesh, freqs, doa, mics, method, backend):

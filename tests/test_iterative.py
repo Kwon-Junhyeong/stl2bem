@@ -22,36 +22,45 @@ def _box():
     return mesh_from_arrays(*box(0.2, 0.1, 0.05, 4))
 
 
-def _system_matrix(m, el, pts, k, cdt):
+def _box_points(mesh, count):
+    # Half the thickness is 25 mm. The default clearance on this coarse mesh is 25.9 mm.
+    points = chief_points(mesh, n=count, min_clearance=.020, use_gpu=False, verbose=False)
+    assert len(points) == count
+    return points
+
+
+def _system_matrix(m, el, pts, k, cdt, integration="analytic"):
     N = len(m.tris)
     A = np.empty((N + len(pts), N), cdt)
-    double_layer(k, m.centroids, el, cdt, "analytic", exclude_self=True, out=A[:N])
+    double_layer(k, m.centroids, el, cdt, integration, exclude_self=True, out=A[:N])
     A[np.arange(N), np.arange(N)] += 0.5
-    double_layer(k, pts, el, cdt, "analytic", out=A[N:])
+    double_layer(k, pts, el, cdt, integration, out=A[N:])
     return A
 
 
-def test_products_and_near_field_entries_match_the_matrix():
+@pytest.mark.parametrize("integration", ["analytic", "near"])
+def test_products_and_near_field_entries_match_the_matrix(integration):
     m = _box()
     N = len(m.tris)
-    pts = chief_points(m, n=6, seed=0, use_gpu=False, verbose=False)
+    pts = _box_points(m, 6)
     el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas, dyn_quad=3,
                   real_dtype=np.float64)
     k = 2 * np.pi * 1800 / 343
-    A = _system_matrix(m, el, pts, k, np.complex128)
+    A = _system_matrix(m, el, pts, k, np.complex128, integration)
     rng = np.random.default_rng(0)
     X = rng.standard_normal((N, 3)) + 1j * rng.standard_normal((N, 3))
     Y = rng.standard_normal((len(A), 2)) + 1j * rng.standard_normal((len(A), 2))
     tg = np.vstack([m.centroids, pts])
     for budget in (0.05, 256.0):  # several row tiles, one tile
-        ax = double_layer_apply(k, tg, el, X, np.complex128, n_self=N, diag=0.5, budget_mb=budget)
-        ahy = double_layer_apply(k, tg, el, Y, np.complex128, n_self=N, diag=0.5, adjoint=True,
-                                 budget_mb=budget)
+        ax = double_layer_apply(k, tg, el, X, np.complex128, integration, n_self=N, diag=0.5,
+                                budget_mb=budget)
+        ahy = double_layer_apply(k, tg, el, Y, np.complex128, integration, n_self=N, diag=0.5,
+                                 adjoint=True, budget_mb=budget)
         assert np.allclose(ax, A @ X, rtol=1e-12, atol=1e-13)
         assert np.allclose(ahy, A.conj().T @ Y, rtol=1e-12, atol=1e-13)
     rows, cols = nearfield_pairs(m.centroids, 2 * mean_edge(m.verts, m.tris))
     assert len(rows) > 10 * N and not (rows == cols).any()
-    assert np.allclose(pair_entries(k, el, rows, cols, np.complex128), A[rows, cols],
+    assert np.allclose(pair_entries(k, el, rows, cols, np.complex128, integration), A[rows, cols],
                        rtol=1e-12, atol=1e-14)
 
 
@@ -60,7 +69,7 @@ def test_compiled_cpu_products_match_the_tiles(dyn_quad):
     pytest.importorskip("numba")
     m = _box()
     N = len(m.tris)
-    pts = chief_points(m, n=6, seed=0, use_gpu=False, verbose=False)
+    pts = _box_points(m, 6)
     tg = np.vstack([m.centroids, pts])
     k = 2 * np.pi * 3000 / 343
     rng = np.random.default_rng(1)
@@ -124,7 +133,7 @@ def test_iterative_matches_direct(tmp_path, case, krylov):
     m = _box()
     rec, w, _ = surface_receivers(m.verts[[0, 7, 30, 55]] * 1.0, m, verbose=False)
     doa = spherical_doa_grid(12, 5)[0]
-    pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
+    pts = _box_points(m, 8)
     kw = {"surface": dict(receivers=rec, receiver_elements=w, chief_points=pts),
           "cbie": dict(receivers=rec, receiver_elements=w, use_chief=False),
           "field": dict(receivers=np.array([[0.2, 0.05, 0.0], [0.0, 0.0, 0.15]]), chief_points=pts),
@@ -148,6 +157,7 @@ def test_iterative_matches_direct(tmp_path, case, krylov):
             with h5py.File(fn) as f:
                 assert f.attrs["solver"] == "iterative" and f.attrs["solver_tol"] == tol
                 assert f.attrs["solver_method"] == krylov.upper()
+                assert bool(f.attrs["use_chief"]) == (case != "cbie")
                 assert f.attrs["solver_kernels"] == (
                     "numba" if cpu_kernels.available() else "numpy")
                 assert f["solver_converged"][1:].all() and (f["solver_residual"][1:] <= tol).all()
@@ -259,7 +269,7 @@ def test_iterative_rigid_sphere(tmp_path):
 
 def test_iterative_system_without_preconditioner_agrees():
     m = _box()
-    pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
+    pts = _box_points(m, 8)
     el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas, real_dtype=np.float64)
     k = 2 * np.pi * 1200 / 343
     A = _system_matrix(m, el, pts, k, np.complex128)
@@ -340,6 +350,40 @@ def test_resume_retries_unconverged_frequencies(tmp_path):
         run(10, resume=True)
 
 
+@pytest.mark.parametrize("key,value", [
+    ("solver_iterations", -1), ("solver_residual", np.nan), ("solver_residual", -1.),
+    ("solver_residual", 0.05), ("solver_converged", 2), ("freq_done", 2),
+])
+def test_resume_recomputes_invalid_status(tmp_path, key, value):
+    m = mesh_from_arrays(*box(.1, .1, .1, 1))
+    path = tmp_path / "status.h5"
+
+    def run(resume):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas,
+                    [0., 1300., 1800.], np.eye(3), path, panel_indices=np.array([1]),
+                    chief_points=np.zeros((1, 3)), backend="numpy", precision="double",
+                    solver="iterative", krylov="lsqr", adjoint=True, verbose=False,
+                    maxiter=100, tol=1e-11, resume=resume)
+
+    run(False)
+    reference = load_table(path).p
+    with h5py.File(path, "r+") as f:
+        f[key][1] = value
+        f["p"][:, :, 1] = 0
+        if key == "solver_iterations":
+            f["solver_converged"][1] = 0
+        f["solver_products"][2] = 12345
+    with pytest.raises(ValueError, match="1300 Hz"):
+        load_table(path)
+    np.testing.assert_array_equal(load_table(path, band=(0., 0.)).p, reference[:, :, :1])
+    np.testing.assert_array_equal(load_table(path, band=(1800., 1800.)).p, reference[:, :, 2:])
+    run(True)
+    np.testing.assert_array_equal(load_table(path).p, reference)
+    with h5py.File(path) as f:
+        assert f["solver_products"][2] == 12345
+        np.testing.assert_array_equal(f["freq_done"][:], [1, 1, 1])
+
+
 def test_cli_stops_before_export_and_can_resume(tmp_path, capsys):
     from stl2bem import write_stl
     from stl2bem.run import main
@@ -385,6 +429,123 @@ def test_resumed_table_records_every_product_implementation(tmp_path, monkeypatc
     assert run(resume=True) == "numpy+numba"
 
 
+def test_inexact_gmres_rejects_increasing_residuals():
+    b = np.array([[1., 0., 0.], [0., 2., 0.]])
+    calls = []
+
+    def inner(v):
+        calls.append(v.shape)
+        return v * np.array([[1.], [-1.]])
+
+    x, its, residual, products = gmres(lambda v: v.copy(), b, 1e-10, 4, 3, np, inner=inner)
+    np.testing.assert_allclose(x, b)
+    np.testing.assert_array_equal(its, [1, 2, 0])
+    assert calls == [(2, 2)] and products == 4 and np.max(residual) <= 1e-10
+
+
+def test_inexact_gmres_iteration_limit():
+    b = np.eye(3)
+    x, its, residual, products = gmres(lambda v: v.copy(), b, 1e-10, 1, 8, np,
+                                       inner=lambda v: .9 * v)
+    np.testing.assert_allclose(residual, np.linalg.norm(b - x, axis=0))
+    assert np.min(residual) > .1 and np.max(its) == 1 and products == 2
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("integration", ["analytic", "near", "centroid"])
+def test_mixed_gmres_table(tmp_path, adjoint, integration):
+    mesh = _box()
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [0, 500, 1500], np.eye(3))
+    kw = dict(solver="iterative", adjoint=adjoint, backend="numpy", panel_indices=[4, 17],
+              use_chief=False, tol=1e-9, integration=integration, dyn_quad=3, verbose=False)
+    ref, path = tmp_path / "double.h5", tmp_path / "mixed.h5"
+    solve_table(*args, ref, precision="double", **kw)
+    solve_table(*args, path, precision="mixed", **kw)
+    np.testing.assert_allclose(load_table(path).p, load_table(ref).p, rtol=2e-6, atol=2e-7)
+    with h5py.File(path) as f:
+        assert "direct_method" not in f
+        assert np.all(f["solver_converged"][1:])
+        assert np.max(f["solver_residual"][1:]) <= kw["tol"]
+        low = f["solver_single_products"][1:]
+        assert np.all(low > 0) and np.all(low < f["solver_products"][1:])
+        measured = f["frequency_seconds"][:]
+    solve_table(*args, path, precision="mixed", resume=True, **kw)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(measured, f["frequency_seconds"][:])
+    with pytest.raises(ValueError, match="cannot resume"):
+        solve_table(*args, path, precision="double", resume=True, **kw)
+
+
+def test_mixed_resume_and_counts(tmp_path, capsys):
+    import csv
+    from stl2bem import FrequencyLimitReached
+    from stl2bem.run import main
+
+    mesh = _box()
+    path = tmp_path / "resume.h5"
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [0, 640, 720], np.eye(3))
+    kw = dict(solver="iterative", backend="numpy", precision="mixed", panel_indices=[0],
+              tol=1e-8, use_chief=False, verbose=False)
+    with pytest.raises(FrequencyLimitReached):
+        solve_table(*args, path, max_frequencies=1, **kw)
+    csv_path = tmp_path / "counts.csv"
+    assert main(["inspect", str(path), "--progress", "--csv", str(csv_path)]) == 0
+    assert "Products" in capsys.readouterr().out
+    with csv_path.open(encoding="utf-8-sig") as data:
+        dc, done, pending = list(csv.DictReader(data))
+    assert not dc["products"] and not pending["single_products"]
+    assert 0 < int(done["single_products"]) < int(done["products"])
+    with h5py.File(path) as f:
+        first = f["frequency_seconds"][1]
+    solve_table(*args, path, resume=True, **kw)
+    expected = load_table(path).p
+    with h5py.File(path, "r+") as f:
+        assert f["frequency_seconds"][1] == first
+        f["solver_single_products"][2] = f["solver_products"][2] + 1
+        f["p"][:, :, 2] = 0
+    solve_table(*args, path, resume=True, **kw)
+    np.testing.assert_array_equal(load_table(path).p, expected)
+    with h5py.File(path, "r+") as f:
+        del f["solver_single_products"]
+    with pytest.raises(ValueError, match="solver_single_products"):
+        solve_table(*args, path, resume=True, **kw)
+
+
+def test_mixed_gmres_translated_mesh(tmp_path):
+    mesh = mesh_from_arrays(*box(.1, .1, .1, 1, center=(0., 0., 2.**22)))
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [500, 800], np.eye(3))
+    kw = dict(solver="iterative", panel_indices=[0], backend="numpy", use_chief=False,
+              verbose=False, tol=1e-8)
+    a, b = tmp_path / "mixed.h5", tmp_path / "double.h5"
+    with pytest.warns(RuntimeWarning, match="triangle collapses") as caught:
+        solve_table(*args, a, precision="mixed", **kw)
+    assert len(caught) == 1
+    solve_table(*args, b, precision="double", **kw)
+    with h5py.File(a) as f, h5py.File(b) as g:
+        assert (f["solver_single_products"][:] == 0).all()
+        assert f["solver_converged"][:].all()
+        np.testing.assert_array_equal(f["p"][:], g["p"][:])
+
+
+def test_mixed_auto_lsqr(tmp_path):
+    mesh = mesh_from_arrays(*icosphere(.1, 1))
+    path = tmp_path / "auto.h5"
+    kw = dict(solver="iterative", backend="numpy", adjoint=True, panel_indices=[0, 7],
+              chief_points=[[0., 0., 0.]], chief_band=True, verbose=False, tol=1e-8)
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [500, 1715], np.eye(3))
+    solve_table(*args, path, precision="mixed", **kw)
+    with h5py.File(path) as f:
+        assert list(f["solver_krylov"][:]) == [b"gmres", b"lsqr"]
+        assert f["solver_single_products"][0] > 0 and f["solver_single_products"][1] == 0
+    ref = tmp_path / "double.h5"
+    solve_table(*args, ref, precision="double", **kw)
+    np.testing.assert_array_equal(load_table(path).p[..., 1], load_table(ref).p[..., 1])
+
+
 def test_estimate_cost_follows_the_products_that_run(monkeypatch):
     """The compiled CPU products run only with the analytic integration."""
     kw = dict(n_chief=20, n_doa=1000, n_freq=1, n_panel=8, doa_chunk=4096, gpu=False,
@@ -413,10 +574,12 @@ def test_gpu_product_width_and_estimate():
     single = estimate_cost(n_panel=17, **kw)
     generic = estimate_cost(n_panel=17, dyn_quad=3, **kw)
     assert single["seconds"] < generic["seconds"]
-    assert generic == estimate_cost(n_panel=17, integration="centroid", **kw)
+    centroid = estimate_cost(n_panel=17, integration="centroid", **kw)
+    assert centroid["gpu_gb"] == generic["gpu_gb"]
+    assert centroid["seconds"] < generic["seconds"]
     assert single["gpu_gb"] - generic["gpu_gb"] == pytest.approx(8 * 3e5 / 1e9)
     assert (estimate_cost(n_panel=18, **kw)["seconds"]
-            == estimate_cost(n_panel=18, dyn_quad=7, **kw)["seconds"])
+            < estimate_cost(n_panel=18, dyn_quad=7, **kw)["seconds"])
 
 
 def test_estimate_cost_of_the_iterative_solver():
@@ -490,7 +653,7 @@ def test_iterative_edge_and_vertex_receivers_match_direct(tmp_path, adjoint):
     rec, w, _ = surface_receivers(pts_in, m, verbose=False)
     doa = np.random.default_rng(1).normal(size=(6, 3))
     doa /= np.linalg.norm(doa, axis=1, keepdims=True)
-    pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
+    pts = _box_points(m, 8)
     out = {}
     for solver in ("direct", "iterative"):
         fn = tmp_path / f"{solver}.h5"
@@ -500,3 +663,28 @@ def test_iterative_edge_and_vertex_receivers_match_direct(tmp_path, adjoint):
                     precision="double", adjoint=adjoint, verbose=False, **kw)
         out[solver] = load_table(fn).p
     assert np.abs(out["iterative"] - out["direct"]).max() < 1e-6 * np.abs(out["direct"]).max()
+
+
+@pytest.mark.parametrize("budget", [.001, 1.])
+def test_surface_direction_chunks(tmp_path, monkeypatch, budget):
+    """Receiver blocks and incident direction blocks have independent sizes."""
+    m = mesh_from_arrays(*box(.1, .1, .1, 2))
+    rec, weights, _ = surface_receivers(m.centroids[:4], m, verbose=False)
+    grid = spherical_doa_grid(7, 3)[0][1::3]
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [800.], grid)
+    opts = dict(backend="numpy", precision="double", verbose=False, use_chief=False,
+                receivers=rec, receiver_elements=weights, adjoint=False)
+    solve_table(*args, tmp_path / "direct.h5", **opts)
+    sizes = []
+    solve = IterativeSystem.solve
+
+    def record(system, rhs):
+        sizes.append(rhs.shape[1])
+        return solve(system, rhs)
+
+    monkeypatch.setattr(IterativeSystem, "solve", record)
+    solve_table(*args, tmp_path / "forward.h5", **opts, solver="iterative", tol=1e-9,
+                doa_chunk=2, budget_mb=budget)
+    assert sizes == ([1] * 7 if budget < 1 else [2, 2, 2, 1])
+    np.testing.assert_allclose(load_table(tmp_path / "forward.h5").p,
+                               load_table(tmp_path / "direct.h5").p, atol=1e-6)

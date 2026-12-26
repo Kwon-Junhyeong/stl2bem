@@ -26,7 +26,7 @@ def main():
     args = ap.parse_args()
     os.makedirs(os.path.join(HERE, "data"), exist_ok=True)
     names = [s for s in args.only.split(",") if s] or NAMES
-    path = os.path.join(HERE, "results.json")
+    path = os.path.join(HERE, "data", "results.json")
     summary = json.load(open(path)) if os.path.exists(path) else {}
     for name in names:
         # resonators: off-resonance field (ours.py)
