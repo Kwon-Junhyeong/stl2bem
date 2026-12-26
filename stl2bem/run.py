@@ -1,7 +1,9 @@
-"""Compute microphone transfer functions from an STL mesh on the command line."""
+"""Compute microphone transfer functions from STL or STEP geometry."""
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+import sys
 import time
 from pathlib import Path
 from zipfile import BadZipFile
@@ -9,13 +11,19 @@ from zipfile import BadZipFile
 import h5py
 import numpy as np
 
+from ._cost import _inside_check_seconds
+from .kernels import count_correction_pairs
 from ._metadata import file_error, file_label
-from .backend import Backend
-from .bem_core import (_material_table, estimate_cost, solve_table, spherical_doa_grid,
-                       write_free_field)
-from .chief import chief_points
-from .panels import auto_panel_targets, load_mic_positions, map_to_elements, surface_receivers
-from .stl_io import build_mesh, valid_up_to_hz
+from .backend import Backend, BackendUnavailable
+from ._field import check_field_points
+from ._inputs import frequencies, material_table
+from ._table_io import frequency_status, new_output
+from .bem_core import (_SolveBudget, _format_size, FrequencyLimitReached, TimeLimitReached,
+                       direction_grid, estimate_cost, solve_table, write_free_field)
+from .chief import _chief_cutoff, _interior_bound, _interior_notice, chief_points
+from .panels import auto_panel_targets, receiver_projections
+from .simulation import mesh_metadata, microphone_positions, model_mesh, receiver_setup
+from .stl_io import valid_up_to_hz
 
 
 def _positive_int(text):
@@ -55,16 +63,29 @@ def build_parser():
     """Argument parser of ``stl2bem``."""
     p = argparse.ArgumentParser(
         "stl2bem", formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        description="Compute microphone transfer functions from a closed STL mesh (BEM).")
+        description="Compute microphone transfer functions from STL or STEP geometry.",
+        epilog="Read a saved table with stl2bem inspect table.h5. "
+               "Compare responses with stl2bem compare table.h5 reference.h5. "
+               "Use stl2bem evaluate --help to add directions from saved adjoint rows.")
     g = p.add_argument_group("body")
-    g.add_argument("--stl", required=True, help="closed STL surface of the body")
+    source = g.add_mutually_exclusive_group(required=True)
+    source.add_argument("--stl", help="closed STL surface")
+    source.add_argument("--step",
+                        help="one solid or separate bodies in a STEP file, requires stl2bem[step]")
+    g.add_argument("--max_edge", type=float,
+                   help="subdivide a closed STL to this maximum edge length in STL units")
+    g.add_argument("--target_edge", type=float, help="target edge length for STEP meshing")
+    g.add_argument("--max_triangles", type=int,
+                   help="limit the number of triangles in the STL or STEP mesh")
+    g.add_argument("--min_circle_segments", type=int,
+                   help="minimum segments per full circular edge in a STEP file")
     g.add_argument("--units", required=True, choices=["m", "cm", "mm"],
-                   help="units of the STL coordinates (STL files do not store them)")
+                   help="units of STL coordinates or STEP target edge, and of the microphones")
     g.add_argument("--scale", type=float, default=None, help="factor to meters; overrides --units")
     g.add_argument("--recenter", default="bbox", choices=["bbox", "centroid", "none"],
                    help="origin of the output and phase reference: bounding-box center (bbox), "
                         "surface centroid (centroid) or CAD origin (none); --mics stay in the "
-                        "coordinates of the STL")
+                        "original CAD frame")
     topology = g.add_mutually_exclusive_group()
     topology.add_argument("--allow_open_mesh", action="store_true",
                           help="solve even if the surface has open or non-manifold edges "
@@ -73,7 +94,7 @@ def build_parser():
                           help="omit enclosed shells for exterior scattering on disjoint "
                                "closed surfaces")
     g.add_argument("--name", default=None,
-                   help="body name in the output file (default: STL file name)")
+                   help="body name in the output file (default: model name without extension)")
 
     g = p.add_argument_group("surface materials (default: rigid)")
     choice = g.add_mutually_exclusive_group()
@@ -87,7 +108,7 @@ def build_parser():
     g.add_argument("--mics", default=None,
                    help="receiver positions, one x, y, z row each (csv, txt or json)")
     g.add_argument("--mic_units", default=None, choices=["m", "cm", "mm"],
-                   help="units of --mics (default: as the STL)")
+                   help="units of --mics (default: --units)")
     g.add_argument("--n_receivers", "--n_panels", dest="n_receivers", type=int, default=24,
                    help="receivers spread over the surface when --mics is not given")
     g.add_argument("--receivers", default="surface", choices=["surface", "field", "snap"],
@@ -102,17 +123,25 @@ def build_parser():
                    help="split the surface correction near material seams on flat faces")
 
     g = p.add_argument_group("sources and frequencies")
-    g.add_argument("--n_az", type=int, default=360,
-                   help="azimuths of the direction grid (0 to 360 deg)")
-    g.add_argument("--n_el", type=int, default=181,
-                   help="elevations of the direction grid (-90 to 90 deg)")
+    az = g.add_mutually_exclusive_group()
+    az.add_argument("--azimuths", type=float, nargs="+", metavar="DEG",
+                    help="azimuths from +x towards +y, e.g. 0 90 180 270")
+    az.add_argument("--n_az", type=_positive_int, help="equally spaced azimuths (default 360)")
+    el = g.add_mutually_exclusive_group()
+    el.add_argument("--elevations", type=float, nargs="+", metavar="DEG",
+                    help="elevations above the xy plane, e.g. -30 0 30")
+    el.add_argument("--n_el", type=_positive_int,
+                    help="elevations from -90 to 90 deg, or 1 for the horizontal plane "
+                         "(default 181, or 1 with --azimuths)")
+    g.add_argument("--frequencies", "--freqs", type=float, nargs="+", metavar="HZ",
+                   help="solve only these frequencies in Hz, e.g. 500 1000 2000")
     g.add_argument("--source_distance", type=float, default=None,
                    help="point sources at this distance [m] on the direction grid (near field); "
                         "without it: plane waves (far field)")
-    g.add_argument("--fs", type=float, default=16000.0,
-                   help="sampling rate [Hz]; frequencies are the FFT bins")
-    g.add_argument("--nfft", type=int, default=512,
-                   help="FFT length; the nfft // 2 + 1 bins k fs / nfft of a real FFT")
+    g.add_argument("--fs", type=float,
+                   help="sampling rate for an FFT grid [Hz] (default 16000)")
+    g.add_argument("--nfft", type=_positive_int,
+                   help="length of the real FFT (default 512)")
     g.add_argument("--c_sound", type=float, default=343.0, help="speed of sound [m/s]")
 
     g = p.add_argument_group("solver")
@@ -120,9 +149,12 @@ def build_parser():
                    help="chief: CBIE + CHIEF interior points; burton-miller: CBIE + "
                         "normal-derivative equation (experimental, see docs/method.md)")
     g.add_argument("--n_chief", type=int, default=20,
-                   help="CHIEF interior points, at least (more for bodies large against the "
-                        "wavelength: 0.25 (kR)^2, R the depth of the body; fewer if the body is "
-                        "thin; 0 = none)")
+                   help="requested interior point count (0 disables CHIEF). The solver "
+                        "can increase the count at high frequencies or use fewer points "
+                        "if too few candidates are far enough from the surface")
+    g.add_argument("--chief_band", action="store_true",
+                   help="omit interior constraints at low frequencies and increase their "
+                        "weight gradually on a closed rigid mesh")
     g.add_argument("--chief_seed", type=int, default=0,
                    help="random seed of the CHIEF point search")
     g.add_argument("--chief_oversample", type=int, default=60,
@@ -133,20 +165,27 @@ def build_parser():
                         "docs/method.md)")
     g.add_argument("--no_chief", action="store_true",
                    help="CBIE only (wrong near the irregular frequencies)")
-    g.add_argument("--integration", default="analytic", choices=["analytic", "centroid"],
-                   help="integrate the singular part analytically or use centroid quadrature")
+    g.add_argument("--integration", default="analytic", choices=["analytic", "near", "centroid"],
+                   help="analytic integrates the static term exactly (default), near also "
+                        "corrects the dynamic term on close triangles, centroid samples "
+                        "the whole kernel once per triangle")
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
-                   help="quadrature points for the smooth part of the kernel")
+                   help="points per triangle for the dynamic term (default 1)")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
                    help="auto: CPU for impedance, otherwise GPU if available")
-    g.add_argument("--precision", default=None, choices=["single", "double"],
-                   help="default: double for impedance, single for rigid bodies")
+    g.add_argument("--precision", default=None, choices=["single", "double", "mixed"],
+                   help="mixed uses single precision LU or GPU QR factors for direct "
+                        "refinement or single precision GMRES products with double precision "
+                        "residuals for rigid bodies "
+                        "(default: double for impedance, single for rigid bodies)")
     g.add_argument("--dtype", default=None, choices=["c64", "c128"],
                    help="older name of --precision")
     g.add_argument("--doa_chunk", type=_positive_int, default=4096,
                    help="directions solved at once (memory)")
     g.add_argument("--budget_mb", type=float, default=256.0,
                    help="memory for assembly temporaries [MB]")
+    g.add_argument("--save_adjoint", action="store_true",
+                   help="save receiver rows for additional plane-wave directions")
     g.add_argument("--solve_per", default="auto", choices=["auto", "receiver", "direction"],
                    help="one adjoint solve per receiver (minimum-norm) or one solve per direction; "
                         "auto: per receiver when there are fewer receivers than directions")
@@ -173,9 +212,17 @@ def build_parser():
                    help="also write the table without the body")
     g.add_argument("--sofa", action="store_true",
                    help="also write the table(s) as SOFA (GeneralTF; needs sofar)")
-    g.add_argument("--resume", action="store_true",
-                   help="retry incomplete and unconverged frequencies with the same settings "
-                        "or a higher --maxiter")
+    existing = g.add_mutually_exclusive_group()
+    existing.add_argument("--resume", action="store_true",
+                          help="retry incomplete frequencies with the same settings or a higher "
+                               "--maxiter")
+    existing.add_argument("--overwrite", action="store_true",
+                          help="replace existing output files")
+    g.add_argument("--max_frequencies", type=_positive_int, metavar="N",
+                   help="attempt N new frequency solves at most, then pause for --resume")
+    g.add_argument("--time_limit", type=float, metavar="SECONDS",
+                   help="stop before the next frequency once the time limit is reached, "
+                        "including preparation (continue with --resume)")
     g.add_argument("--dry_run", action="store_true",
                    help="check the mesh, receivers and resources, then stop")
     return p
@@ -206,8 +253,35 @@ def _load_materials(path, freqs, mesh):
             return data["impedance"], data["material_ids"]
 
 
+def _evaluate(argv):
+    from .report import _write_directions
+
+    p = argparse.ArgumentParser(
+        "stl2bem evaluate",
+        description="Compute new plane-wave directions from a table saved with --save_adjoint.")
+    p.add_argument("table", type=Path, help="HDF5 file with adjoint rows")
+    p.add_argument("--azimuths", nargs="+", type=float, required=True, help="azimuths in degrees")
+    p.add_argument("--elevations", nargs="+", type=float, default=[0.],
+                   help="elevations in degrees (default 0)")
+    p.add_argument("--band", type=float, nargs=2, metavar=("LOW", "HIGH"),
+                   help="inclusive frequency range in Hz")
+    p.add_argument("--backend", choices=("numpy", "cupy", "auto"), default="numpy",
+                   help="array library (default numpy)")
+    p.add_argument("--precision", choices=("stored", "double"), default="stored",
+                   help="use the saved row precision (default) or double precision for evaluation")
+    p.add_argument("--doa_chunk", type=_positive_int, default=128,
+                   help="directions per batch (default 128)")
+    p.add_argument("--csv", required=True, type=Path, help="new CSV file for microphone responses")
+    args = p.parse_args(argv)
+    if args.csv.exists():
+        raise ValueError(f"{file_label(args.csv)} already exists")
+    count = _write_directions(args)
+    print(f"Wrote {count} responses to {file_label(args.csv)}")
+    return 0
+
+
 def main(argv=None):
-    """Compute a pressure table from an STL mesh.
+    """Compute, inspect or compare microphone pressure tables.
 
     Parameters
     ----------
@@ -219,21 +293,128 @@ def main(argv=None):
     int
         Zero on success.
     """
-    args = build_parser().parse_args(argv)
+    args = sys.argv[1:] if argv is None else argv
     try:
-        return _run(args)
+        if args and args[0] == "inspect":
+            from .report import main as inspect_table
+            return inspect_table(args[1:])
+        if args and args[0] == "evaluate":
+            return _evaluate(args[1:])
+        if args and args[0] == "compare":
+            from .comparison import main as compare
+            return compare(args[1:])
+        return _run(build_parser().parse_args(args))
+    except FrequencyLimitReached as exc:
+        raise SystemExit(f"{exc} Continue with --resume and omit --max_frequencies "
+                         "to finish the sweep.") from None
+    except TimeLimitReached as exc:
+        raise SystemExit(f"{exc} Repeat with --resume to continue.") from None
     except OSError as exc:
         raise SystemExit(file_error(exc)) from None
-    except ValueError as exc:
+    except (ValueError, BackendUnavailable) as exc:
         raise SystemExit(str(exc)) from None
 
 
+def _placement_changes(mesh, targets, positions, mode):
+    """Report surface projections and snapped positions in microphone order."""
+    if mode == "field":
+        return
+    for i, row in enumerate(receiver_projections(targets, mesh)):
+        if mode == "surface":
+            if row.location == "surface":
+                continue
+            delta = row.delta
+        else:
+            delta = positions[i] - targets[i]
+            if not delta.any():
+                continue
+        dx, dy, dz = 1000 * delta
+        print(f"  Mic {i + 1}: input {row.location}, "
+              f"shift (x, y, z) = ({dx:.6g}, {dy:.6g}, {dz:.6g}) mm")
+        if mode == "surface" and row.ambiguous:
+            print("    Several surface positions are equally close. "
+                  "Specify the intended position on the mesh.")
+
+
+def _microphone_report(mesh, positions, distance, dry_run, targets, mode):
+    """Show the evaluated coordinates in the input frame and distance from each target."""
+    scale = mesh.info["scale_to_m"]
+    unit = mesh.info["units"]
+    cad = (positions + mesh.info["origin_shift"]) / scale
+    shift_mm = 1000 * distance
+    if dry_run:
+        print(f"  Evaluation points in the CAD frame ({unit})")
+        print("  Mic             x             y             z     Shift (mm)")
+        for i, ((x, y, z), dist) in enumerate(zip(cad, shift_mm), 1):
+            print(f"{i:5d} {x:13.7g} {y:13.7g} {z:13.7g} {dist:13.6f}")
+        _placement_changes(mesh, targets, positions, mode)
+    elif len(positions):
+        i = int(np.argmax(shift_mm))
+        if shift_mm[i] >= 0.001:
+            print(f"  placement: microphone {i + 1} moved {shift_mm[i]:.4g} mm. "
+                  "Use --dry_run for all positions.")
+    _, groups, counts = np.unique(positions.astype(np.float32), axis=0,
+                                  return_inverse=True, return_counts=True)
+    if (counts > 1).any():
+        ids = np.flatnonzero(groups == counts.argmax()) + 1
+        channels = ", ".join(str(i) for i in ids[:8])
+        print(f"  [WARN] Microphones {channels} have identical stored coordinates. "
+              "Check the microphone units and placement.")
+
+
+def _sampling(args):
+    """Use the requested samples, falling back to the full sphere and real FFT bins."""
+    if args.frequencies is None:
+        if args.fs is None:
+            args.fs = 16000.
+        if args.nfft is None:
+            args.nfft = 512
+        if not np.isfinite(args.fs) or args.fs <= 0:
+            raise ValueError("--fs must be positive and finite")
+        freqs = np.fft.rfftfreq(args.nfft, 1.0 / args.fs)
+    else:
+        if args.fs is not None or args.nfft is not None:
+            raise ValueError("choose either --frequencies or an FFT grid with --fs and --nfft")
+        freqs = frequencies(args.frequencies)
+        if np.any(np.diff(freqs) <= 0):
+            raise ValueError("--frequencies must be in increasing order without duplicates")
+    az = args.azimuths
+    if az is None:
+        az = np.linspace(0, 360, args.n_az or 360, endpoint=False)
+    el = args.elevations
+    if el is None:
+        n_el = args.n_el or (1 if args.azimuths is not None else 181)
+        el = np.linspace(-90, 90, n_el) if n_el > 1 else [0.]
+    args.n_az, args.n_el = len(az), len(el)
+    return freqs, direction_grid(az, el)
+
+
 def _run(args):
-    t0 = time.time()
-    stl_file = file_label(args.stl)
+    t0 = time.perf_counter()
+    budget = _SolveBudget.begin(args.time_limit)
+    model = args.step or args.stl
+    is_step = Path(model).suffix.lower() in (".step", ".stp")
+    if is_step != bool(args.step):
+        raise SystemExit("use --step for .step or .stp input and --stl for a triangle mesh")
+    if args.step and args.target_edge is None:
+        raise SystemExit("--step requires --target_edge")
+    freqs, doa_grid = _sampling(args)
+    f_max = float(freqs[-1])
+    if not np.isfinite(args.c_sound) or args.c_sound <= 0:
+        raise SystemExit("--c_sound must be positive and finite")
+    if not np.isfinite(args.max_receiver_dist) or args.max_receiver_dist < 0:
+        raise SystemExit("--max_receiver_dist must be finite and nonnegative")
+    if args.save_adjoint:
+        if args.source_distance is not None or args.solve_per == "direction":
+            raise SystemExit("--save_adjoint requires plane waves and solves per receiver")
+        args.solve_per = "receiver"
+    if args.receivers == "field" and not args.mics:
+        raise SystemExit("--receivers field requires --mics with exterior coordinates")
+    if args.receivers == "surface" and args.integration == "centroid":
+        raise SystemExit("--receivers surface requires --integration analytic or near")
     if args.name and file_label(args.name) != args.name:
         raise SystemExit("--name must be a label without a directory")
-    name = args.name or Path(stl_file).stem
+    name = args.name or Path(file_label(model)).stem
     if args.solver == "iterative" and args.formulation != "chief":
         raise SystemExit("--solver iterative solves the CHIEF formulation (or --no_chief), not "
                          "Burton-Miller")
@@ -241,17 +422,24 @@ def _run(args):
         raise SystemExit(f"--tol must lie between 0 and 1, not {args.tol:g}")
     use_chief = not args.no_chief and args.formulation == "chief"
     coated = args.impedance is not None or args.materials is not None
+    if args.chief_band and (not use_chief or args.n_chief <= 0 or coated):
+        raise SystemExit("--chief_band requires a rigid boundary and CHIEF points")
     if coated != (args.rho is not None):
         raise SystemExit("supply --rho together with --impedance or --materials")
     if args.resolve_seams and args.receivers != "surface":
         raise SystemExit("--resolve_seams requires --receivers surface")
     precision = args.precision or {"c64": "single", "c128": "double"}.get(args.dtype)
     precision = precision or ("double" if coated or args.check_pressure else "single")
+    if precision == "mixed" and (coated or args.formulation != "chief"):
+        raise SystemExit("mixed precision requires rigid boundaries and CBIE")
+    if precision == "mixed" and args.solver == "iterative" and args.krylov == "lsqr":
+        raise SystemExit("mixed precision requires --krylov auto or gmres")
     if args.check_pressure and (args.solver != "iterative" or precision != "double"):
         raise SystemExit("--check_pressure requires --solver iterative and --precision double")
     if coated:
-        if args.formulation != "chief" or args.integration != "analytic":
-            raise SystemExit("impedance requires --formulation chief and --integration analytic")
+        if args.formulation != "chief" or args.integration == "centroid":
+            raise SystemExit("impedance requires --formulation chief and --integration "
+                             "analytic or near")
         if args.backend == "auto":
             args.backend = "numpy"
         if precision == "single" and args.backend != "cupy":
@@ -267,21 +455,24 @@ def _run(args):
     print(f"[stl2bem] {name}  (backend {bk.name}{note})")
     print("=" * 70)
 
-    mesh = build_mesh(args.stl, units=args.units, scale=args.scale, recenter=args.recenter,
-                      c=args.c_sound, f_max=args.fs / 2, allow_open=args.allow_open_mesh,
-                      exterior_only=args.exterior_only)
+    try:
+        mesh = model_mesh(model, units=args.units, scale=args.scale, recenter=args.recenter,
+                          c=args.c_sound, f_max=f_max, allow_open=args.allow_open_mesh,
+                          exterior_only=args.exterior_only, target_edge=args.target_edge,
+                          min_circle_segments=args.min_circle_segments, max_edge=args.max_edge,
+                          max_triangles=args.max_triangles, verbose=True)
+    except (ImportError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc
     if mesh.info["edge_mean_m"] <= 0:
         raise SystemExit("could not compute the element size")
 
-    doa_grid, _, _ = spherical_doa_grid(args.n_az, args.n_el)
-    freqs = np.fft.rfftfreq(args.nfft, 1.0 / args.fs)  # the bins of a real FFT, also for odd nfft
     material = {}
     if coated:
         z, ids = args.impedance, None
         try:
             if args.materials is not None:
                 z, ids = _load_materials(args.materials, freqs, mesh)
-            table, labels, _ = _material_table(z, ids, args.rho, args.c_sound, freqs,
+            table, labels, _ = material_table(z, ids, args.rho, args.c_sound, freqs,
                                                 len(mesh.tris))
         except OSError as exc:
             raise SystemExit(f"surface materials: {file_error(exc)}") from None
@@ -291,25 +482,36 @@ def _run(args):
         print(f"  material : {len(table)} impedance row(s), {np.count_nonzero(labels)} of "
               f"{len(labels)} triangles coated, {precision} precision")
         print("  estimates exclude the extra work and storage for impedance")
+    if args.source_distance is not None and (
+            not np.isfinite(args.source_distance) or args.source_distance <= 0):
+        raise SystemExit("--source_distance must be positive and finite")
     sources = None if args.source_distance is None else args.source_distance * doa_grid
     print(f"  doa      : {len(doa_grid)} ({args.n_az} x {args.n_el})"
           + (f", point sources at {args.source_distance:g} m" if sources is not None
              else ", plane waves"))
-    print(f"  freq     : {len(freqs)} bins (0 ~ {args.fs / 2:.0f} Hz)")
+    if args.frequencies is not None and len(freqs) <= 8:
+        print("  freq     : " + ", ".join(f"{f:g}" for f in freqs) + " Hz")
+    else:
+        print(f"  freq     : {len(freqs)} frequencies ({freqs[0]:g} to {f_max:g} Hz)")
     print(f"  lambda/6 : ~{valid_up_to_hz(mesh, args.c_sound):.0f} Hz "
           f"(guideline based on the longest edge)")
     size = body_size(mesh.verts)
-    d_far = 2 * size ** 2 / (args.c_sound / (args.fs / 2))  # Fraunhofer distance 2 D^2 / lambda
-    print(f"  far field: plane waves are accurate for sources beyond 2D^2/lambda = {d_far:.2f} m "
-          f"at {args.fs / 2:.0f} Hz")
-    print(f"             (D = {size * 100:.1f} cm, largest dimension); closer sources need "
-          f"--source_distance")
-    if sources is not None:
-        from .chief import points_inside
-        if points_inside(sources, mesh.verts, mesh.tris, use_gpu=bk.gpu).any():
-            raise SystemExit(f"--source_distance {args.source_distance:g} m puts sources inside "
-                             f"the body")
+    if f_max:
+        d_far = 2 * size ** 2 * f_max / args.c_sound
+        print(f"  far field: 2D^2/lambda = {d_far:.2f} m at {f_max:g} Hz "
+              f"(D = {size * 100:.1f} cm, largest dimension)")
+    if args.dry_run and sources is not None:
+        try:
+            check_field_points(sources, mesh.verts, mesh.tris, use_gpu=bk.gpu, name="point source")
+        except ValueError as exc:
+            raise SystemExit(f"--source_distance {args.source_distance:g} m: {exc}") from exc
 
+    cutoff = None
+    if args.chief_band:
+        if mesh.info["open_edges"] or not mesh.info["winding_consistent"]:
+            raise SystemExit("--chief_band requires a closed, consistently oriented mesh")
+        cutoff = _chief_cutoff(mesh.verts, args.c_sound)
+        use_chief = f_max > cutoff
     pts = None
     if use_chief:
         pts = chief_points(mesh, n=args.n_chief, seed=args.chief_seed,
@@ -318,34 +520,32 @@ def _run(args):
                            rule=args.chief_rule)
         if len(pts) == 0:  # thin-walled body: the CBIE alone (chief_points says why)
             use_chief = False
+    if cutoff is not None:
+        if use_chief:
+            print(f"  CHIEF weight: zero up to {cutoff:.6g} Hz, "
+                  f"full from {1.5 * cutoff:.6g} Hz")
+        else:
+            print("  CHIEF weight: zero at every requested frequency")
 
     if args.mics:
-        mscale = ({"m": 1.0, "cm": 0.01, "mm": 0.001}[args.mic_units]
-                  if args.mic_units else mesh.info["scale_to_m"])
-        targets = load_mic_positions(args.mics, scale=mscale, shift=mesh.info["origin_shift"])
-        print(f"  mics     : {len(targets)} from {file_label(args.mics)} (x{mscale:g})")
+        targets = microphone_positions(mesh, args.mics, args.mic_units)
+        print(f"  mics     : {len(targets)} from {file_label(args.mics)}")
     else:
         targets = auto_panel_targets(mesh, n=args.n_receivers)
         print(f"  mics     : {len(targets)} spread over the surface")
-    receivers = panel_idx = rec_elem = None
-    if args.receivers == "snap":
-        panel_idx = map_to_elements(targets, mesh, max_dist=args.max_receiver_dist)
-        positions = mesh.centroids[panel_idx]
-    elif args.receivers == "surface":
-        receivers, rec_elem, _ = surface_receivers(targets, mesh, max_dist=args.max_receiver_dist,
-                                                   offset=args.surface_offset,
-                                                   resolve_seams=args.resolve_seams)
-        positions = receivers
-    else:
-        from .chief import points_inside
-        inside = points_inside(targets, mesh.verts, mesh.tris, use_gpu=bk.gpu)
-        if inside.any():
-            raise SystemExit(f"--receivers field: receivers {np.nonzero(inside)[0].tolist()} are "
-                             f"inside the body")
-        receivers = positions = targets
-        print(f"  receivers: {len(receivers)} field points")
+    positions, receiver_args, distance = receiver_setup(
+        mesh, targets, args.receivers, args.max_receiver_dist, offset=args.surface_offset,
+        resolve_seams=args.resolve_seams, verbose=True)
+    if args.receivers == "field" and args.dry_run:
+        try:
+            check_field_points(positions, mesh.verts, mesh.tris, use_gpu=bk.gpu)
+        except ValueError as exc:
+            raise SystemExit(f"--receivers field: {exc}") from exc
 
     n_chief = len(pts) if use_chief else 0
+    if not n_chief and not coated and args.formulation == "chief":
+        if notice := _interior_notice(_interior_bound(mesh.verts, args.c_sound), freqs):
+            print(f"  [WARN] {notice}")
     krylov = args.krylov
     nearfield = None
     if args.solver == "iterative":
@@ -354,35 +554,99 @@ def _run(args):
     if nearfield is not None and krylov == "auto":
         thin = nearfield.thin_fraction
         krylov = "gmres" if (n_chief == 0 or thin >= THIN_FRACTION) else "lsqr"
-        print(f"  krylov   : {krylov} ({100 * thin:.0f} % of the elements in thin walls"
+        label = krylov
+        if cutoff is not None and freqs[0] <= cutoff and krylov == "lsqr":
+            label = "gmres below the CHIEF band, lsqr above"
+        print(f"  krylov   : {label} ({100 * thin:.0f} % of the elements in thin walls"
               f"{', no CHIEF points' if n_chief == 0 else ''})")
-    est = estimate_cost(
-        len(mesh.centroids), n_chief, len(doa_grid), len(freqs), len(positions), args.doa_chunk,
-        itemsize=8 if precision == "single" else 16, gpu=bk.gpu,
-        adjoint={"auto": None, "receiver": True, "direction": False}[args.solve_per],
-        formulation=args.formulation, budget_mb=args.budget_mb,
-        # plane waves at 0 Hz cost nothing
-        n_free=int(sources is None and float(freqs[0]) == 0.0),
-        incidence="plane" if sources is None else "point", solver=args.solver,
-        ka_max=np.pi * (args.fs / 2) * size / args.c_sound, tol=args.tol, maxiter=args.maxiter,
-        krylov=krylov, integration=args.integration, dyn_quad=args.dyn_quad,
-        nearfield_nnz=nearfield.nnz if nearfield is not None else None,
-        check_pressure=args.check_pressure)
+
+    correction = None
+    if args.integration == "near":
+        targets_near = None if args.receivers == "snap" else positions
+        correction = count_correction_pairs(mesh, targets_near)
+
+    def estimate(grid, count, method):
+        return estimate_cost(
+            len(mesh.centroids), count, len(doa_grid), len(grid), len(positions), args.doa_chunk,
+            itemsize=8 if precision == "single" else 16, gpu=bk.gpu,
+            adjoint={"auto": None, "receiver": True, "direction": False}[args.solve_per],
+            formulation=args.formulation, budget_mb=args.budget_mb,
+            n_free=int(sources is None and grid[0] == 0.0),
+            incidence="plane" if sources is None else "point", solver=args.solver,
+            ka_max=np.pi * grid.max() * size / args.c_sound, tol=args.tol, maxiter=args.maxiter,
+            krylov=method, integration=args.integration, dyn_quad=args.dyn_quad,
+            nearfield_nnz=nearfield.nnz if nearfield is not None else None,
+            check_pressure=args.check_pressure, mixed=precision == "mixed",
+            correction_nnz=correction)
+
+    low = None
+    if cutoff is not None and n_chief and freqs[0] <= cutoff:
+        low_method = "gmres" if args.krylov == "auto" else args.krylov
+        low = estimate(freqs[freqs <= cutoff], 0, low_method)
+        est = estimate(freqs[freqs > cutoff], n_chief, krylov)
+        est["file_mb"] += low["file_mb"]
+        if sources is not None:
+            low["seconds"] -= _inside_check_seconds(len(mesh.centroids), len(doa_grid), bk.gpu)
+        est["seconds"] += low["seconds"]
+        if precision == "mixed" and args.solver == "direct":
+            est["double_memory_gb"] = max(s.get("double_memory_gb", s["memory_gb"])
+                                          for s in (low, est))
+        for key in ("memory_gb", "gpu_gb"):
+            est[key] = max(est[key], low[key])
+    else:
+        est = estimate(freqs, n_chief, krylov)
     t = est["seconds"]
-    when = f"{t:.0f} s" if t < 120 else (f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
+    when = (f"{t:.0f} s" if t < 120 else
+            f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
+    if 0 < t < 1:
+        when = "<1 s"
+    size = est["file_mb"] * 2**20 * (2 if args.free_field else 1)
+    arrays = "both pressure arrays" if args.free_field else "pressure array"
     solves = ("forward and adjoint" if args.check_pressure else
               "per receiver" if est["adjoint"] else "per direction")
     print(f"  estimate : {'GPU memory' if bk.gpu else 'RAM'} ~ {est['memory_gb']:.1f} GB, "
-          f"file ~ {est['file_mb']:.0f} MB, "
-          f"solves {solves}, time ~ {when} "
-          f"({'GPU' if bk.gpu else 'CPU'} of the reference machine in docs/validation.md; "
-          f"fewer --n_az/--n_el or --nfft is faster)")
+          f"{arrays} {_format_size(size)} excluding metadata and SOFA, solves {solves}")
+    print(f"  reference: solve time {when} for the full grid excluding setup and output "
+          f"({'GPU' if bk.gpu else 'CPU'} in docs/validation.md)")
+    if args.save_adjoint:
+        from .adjoint import _storage_bytes
+        extra = _storage_bytes(len(mesh.centroids), n_chief, len(positions),
+                               np.count_nonzero(freqs), precision == "single",
+                               args.formulation == "burton-miller")
+        print(f"  adjoint  : {_format_size(extra)} additional data for new directions")
+    if args.dry_run and len(freqs) > 1:
+        print("             use --max_frequencies 1 to time the first solve on this machine")
+    if correction is not None:
+        print(f"  near     : {correction} candidate pairs before CHIEF rows, "
+              "correction time excluded from estimate")
+    if precision == "mixed" and args.solver == "iterative":
+        print("             single precision GMRES products, double precision residuals and LSQR")
+        print("             time estimate assumes double precision")
+    if precision == "mixed" and args.solver == "direct":
+        solved = freqs if sources is not None else freqs[freqs > 0]
+        constrained = (len(solved) if cutoff is None else int(np.sum(solved > cutoff)))
+        if not n_chief:
+            constrained = 0
+        lu = len(solved) - constrained if est["adjoint"] else 0
+        qr = constrained if bk.gpu and est["adjoint"] else 0
+        print(f"  frequencies by method: LU refinement {lu}, QR refinement {qr}, "
+              f"double precision {len(solved) - lu - qr}")
+        if lu or qr:
+            print("             time estimate assumes double precision")
+            double = est.get("double_memory_gb", est["memory_gb"])
+            if est["memory_gb"] - double >= 0.01:
+                print(f"             --precision double needs ~ {double:.2f} GB "
+                      "without the extra factors")
     if args.solver == "iterative":
         size_gb = est["nearfield_gb"]
         size_text = f"{size_gb * 1000:.3g} MB" if size_gb < 1 else f"{size_gb:.2f} GB"
         if args.check_pressure:
             print("             pressure check: forward and adjoint solves in double precision")
-        print(f"             iterative solver: ~{est['iterations']:.0f} {krylov.upper()} "
+        if low is not None:
+            print(f"             up to {cutoff:.6g} Hz: ~{low['iterations']:.0f} "
+                  f"{low_method.upper()} iterations per solve")
+        band = f"above {cutoff:.6g} Hz" if low is not None else "iterative solver"
+        print(f"             {band}: ~{est['iterations']:.0f} {krylov.upper()} "
               f"iterations per solve on average (an estimate: the real count depends on the body "
               f"and on interior resonances), {est['columns']} column(s) per solve; "
               f"near-field matrix: {est['nearfield_nnz']} entries, "
@@ -395,54 +659,79 @@ def _run(args):
               f"fewer elements or a smaller --doa_chunk (memory grows {grows})")
 
     out = Path(args.out)
-    if out.suffix == ".h5":
-        out.parent.mkdir(parents=True, exist_ok=True)
+    if out.suffix.lower() == ".h5":
         out_path = out
     else:
-        out.mkdir(parents=True, exist_ok=True)
         tag = ("burton-miller" if args.formulation == "burton-miller"
                else ("chief" if use_chief else "cbie"))
+        if args.chief_band:
+            tag = "chief_band"
         dist = "" if sources is None else f"_r{args.source_distance:g}m"
         if coated:
             tag += "_impedance"
+        if args.integration == "near":
+            tag += f"_near{args.dyn_quad}"
         out_path = out / (f"p_total_{name}_az{args.n_az}el{args.n_el}{dist}_{tag}_"
                           f"{len(positions)}receivers.h5")
     print(f"  output   : {file_label(out_path)}")
-    for i, c in enumerate(positions):
-        print(f"    receiver {i:>2d}: "
-              f"({c[0] * 100:>+7.2f}, {c[1] * 100:>+7.2f}, {c[2] * 100:>+7.2f}) cm")
+    _microphone_report(mesh, positions, distance, args.dry_run, targets, args.receivers)
 
     if args.dry_run:
         print("\n[dry_run] no solve.")
         return 0
 
-    meta = {"body_id": name, "mesh_type": "stl", "description": f"STL: {stl_file}",
-            "n_az": args.n_az, "n_el": args.n_el, "fs": args.fs, "nfft": args.nfft,
-            "n_chief": n_chief, "recenter": args.recenter, "formulation": args.formulation,
-            "source_distance_m": -1.0 if sources is None else args.source_distance,
-            **{k: (v.tolist() if isinstance(v, np.ndarray) else v)
-               for k, v in mesh.info.items() if k != "stl_path"},
-            "stl_file": stl_file,
-            **({"chief_rule": args.chief_rule} if args.chief_rule != "depth" else {})}
+    outputs = [out_path]
+    if args.free_field:
+        stem = out_path.stem
+        ff_stem = (stem.replace("p_total_", "p_total_free_field_", 1)
+                   if stem.startswith("p_total_") else stem + "_free_field")
+        ff_path = out_path.with_name(ff_stem + out_path.suffix)
+        outputs.append(ff_path)
+    if args.sofa:
+        outputs += [path.with_suffix(".sofa") for path in outputs]
+    if not args.overwrite:
+        for path in outputs:
+            if args.resume and path == out_path:
+                continue
+            if path.exists() or path.is_symlink():
+                if args.resume:
+                    raise SystemExit(f"{file_label(path)} already exists. Move the export or "
+                                     "omit its option before resuming.")
+                raise SystemExit(f"{file_label(path)} already exists. Choose a new --out or "
+                                 "use --overwrite to replace existing files.")
+
+    def export(path):
+        return nullcontext(path) if args.overwrite else new_output(path)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = mesh_metadata(mesh, model, name, args.recenter, args.n_az, args.n_el,
+                         args.source_distance)
+    meta.update(n_chief=n_chief, formulation=args.formulation)
+    if args.frequencies is None:
+        meta.update(fs=args.fs, nfft=args.nfft)
+    if args.chief_rule != "depth":
+        meta.update(chief_rule=args.chief_rule)
 
     solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
                 doa_grid if sources is None else None, str(out_path), sources=sources,
-                receivers=receivers, panel_indices=panel_idx, receiver_elements=rec_elem,
-                chief_points=pts if use_chief else None, use_chief=use_chief, c=args.c_sound,
+                chief_points=pts, use_chief=use_chief or args.chief_band,
+                chief_band=args.chief_band, c=args.c_sound,
                 doa_chunk=args.doa_chunk, precision=precision, backend=bk.name,
                 integration=args.integration, dyn_quad=args.dyn_quad, formulation=args.formulation,
                 budget_mb=args.budget_mb,
                 extra_metadata=meta, resume=args.resume,
                 adjoint={"auto": "auto", "receiver": True, "direction": False}[args.solve_per],
                 solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov,
-                nearfield=nearfield, check_pressure=args.check_pressure, **material)
+                nearfield=nearfield, check_pressure=args.check_pressure, time_limit=budget,
+                max_frequencies=args.max_frequencies, save_adjoint=args.save_adjoint,
+                **receiver_args, **material)
 
     if args.solver == "iterative":
         with h5py.File(out_path, "r") as f:
-            failed = np.flatnonzero(f["freq_done"][:] == 0)
+            done, unconverged, bad_ratio = frequency_status(f, freqs)
+            failed = np.flatnonzero(~done)
             if args.check_pressure and failed.size:
-                ratios = f["solver_pressure_ratio"][:]
-                mismatch = failed[(ratios[failed] > 1) & (f["solver_converged"][:][failed] == 1)]
+                mismatch = np.flatnonzero(bad_ratio & ~unconverged)
                 if mismatch.size:
                     raise SystemExit(f"Pressure check failed at {freqs[mismatch[0]]:g} Hz. "
                                      "Check the result with the direct solver in a new file.")
@@ -453,20 +742,24 @@ def _run(args):
 
     written = [out_path]
     if args.free_field:
-        stem = out_path.stem
-        ff_stem = (stem.replace("p_total_", "p_total_free_field_", 1)
-                   if stem.startswith("p_total_") else stem + "_free_field")
-        ff_path = out_path.with_name(ff_stem + out_path.suffix)
-        write_free_field(positions, doa_grid, freqs, str(ff_path), sources=sources,
-                         c=args.c_sound, extra_metadata={**meta, "body_id": f"free_field_{name}",
-                                                         "reference_body": name})
+        with export(ff_path) as dest:
+            write_free_field(positions, doa_grid, freqs, str(dest), sources=sources,
+                             c=args.c_sound, verbose=False,
+                             extra_metadata={**meta, "body_id": f"free_field_{name}",
+                                             "reference_body": name})
+        print(f"  free field: {file_label(ff_path)}")
         written.append(ff_path)
     if args.sofa:
         from .sofa import write_sofa
         for h5 in written:
-            saved = write_sofa(h5, h5.with_suffix(".sofa"))
+            saved = h5.with_suffix(".sofa")
+            with export(saved) as dest:
+                write_sofa(h5, dest)
             print(f"  sofa     : {file_label(saved)}")
-    print(f"done ({time.time() - t0:.0f} s)")
+    print(f"done ({time.perf_counter() - t0:.1f} s)")
+    if args.frequencies is not None:
+        print(f'  From the output directory, run stl2bem inspect "{file_label(out_path)}" '
+              f'--frequency {freqs[-1]:g}')
     return 0
 
 

@@ -42,6 +42,8 @@
   `stl2bem-prep --target_edge` saves the surface as STL.
 - `receiver_projections` reports the nearest surface position and distance for each
   microphone and flags ties between distinct positions.
+- `--frequencies`, `--azimuths` and `--elevations` select the samples to compute.
+- `python -m stl2bem` runs the command line solver and table commands.
 - `stl2bem inspect` lists saved frequencies and microphone responses.
   Use `--csv` or `write_csv` to export them.
 - `inspect --spectrum` and `Table.azimuth_rms` give the RMS pressure over azimuth
@@ -71,11 +73,16 @@
   Use `--elevations -90` for the previous direction.
 - `mesh_from_arrays` orients closed components separately. Pressures can change
   for meshes with reversed shells.
+- `--dry_run` shows microphone displacement in the CAD frame and flags distinct
+  surface positions at the same minimum distance.
 - Automatic CHIEF placement checks the distance to the nearest triangle surface.
   On thin walls, this can change the point count and the microphone responses near resonance.
 - Surface pressures can change when a microphone lies at or near a quadrature
   node. Start a new file for surface calculations. Completed tables remain readable.
+- The command line requires `--overwrite` to replace output files. Use `--resume`
+  to continue a calculation with the same settings.
 - `free_field` retains the phase origin and uses the table's sound speed unless you specify `c`.
+- `--resume` leaves existing free-field and SOFA files intact.
 
 ### Fixed
 
