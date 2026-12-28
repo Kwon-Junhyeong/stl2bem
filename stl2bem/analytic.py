@@ -274,8 +274,10 @@ def interior_dirichlet_ka(n_max: int = 3, count: int = 3) -> list[tuple[float, i
     """
     from scipy.optimize import brentq
 
-    if not isinstance(count, (int, np.integer)) or count < 0:
-        raise ValueError("count must be a nonnegative integer")
+    for name, value in (("n_max", n_max), ("count", count)):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
+            raise ValueError(f"{name} must be a nonnegative integer")
+    n_max, count = int(n_max), int(count)
     out = []
     for n in range(n_max + 1):
         # The first positive zero exceeds n. Successive zeros are at least pi apart.
