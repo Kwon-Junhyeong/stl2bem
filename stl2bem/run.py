@@ -115,7 +115,7 @@ def build_parser():
                    help="receivers spread over the surface when --mics is not given")
     g.add_argument("--receivers", default="surface", choices=["surface", "field", "snap"],
                    help="surface: closest surface point, field: given points in the air, "
-                        "snap: value of the nearest element")
+                        "snap: nearest unused element centroid in input order")
     g.add_argument("--max_receiver_dist", "--max_panel_dist", dest="max_receiver_dist", type=float,
                    default=0.05,
                    help="largest allowed distance between a given receiver and the surface [m]")
@@ -200,7 +200,8 @@ def build_parser():
                         "frequencies (iterative solver, double or mixed precision)")
     g.add_argument("--solve_per", default="auto", choices=["auto", "receiver", "direction"],
                    help="auto selects receiver solves for --save_adjoint, --reuse_adjoint "
-                        "or fewer receivers than directions, and direction solves otherwise")
+                        "or when receivers are fewer than directions and the receiver "
+                        "rows fit the memory budget")
     g.add_argument("--solver", default="direct", choices=["direct", "iterative"],
                    help="direct: assemble and factorize the matrix (memory ~ N^2); iterative: "
                         "matrix-free LSQR or GMRES (--krylov) with a near-field preconditioner "
@@ -255,7 +256,7 @@ def _load_materials(path, freqs, mesh):
             hz = data["freqs"]
             if (hz.dtype.kind not in "iuf" or hz.shape != freqs.shape
                     or not np.allclose(hz, freqs, rtol=1e-10, atol=1e-10)):
-                raise ValueError("freqs must match the FFT bins from --nfft and --fs, including DC")
+                raise ValueError("material frequencies must match the list or FFT bins in Hz")
             if "material_ids" not in keys:
                 return data["impedance"], None
             centers = data["centroids"]
