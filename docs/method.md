@@ -1,56 +1,55 @@
 # Method
 
-## Users and design
+stl2bem solves for the pressure on a closed boundary and evaluates the total
+pressure at each microphone. The [receiver correction](#discretization)
+accounts for a microphone placed on a face, edge or vertex. For a small array
+and many source directions, [one solve per receiver](#solves-per-receiver)
+can reduce the cost at each frequency.
 
-Direction finding and beamforming require the complex response of each microphone
-to sound from each direction. A free-field model uses the microphone coordinates
-alone. On a device, the housing scatters sound and changes both magnitude and
-phase. Developers can use a CAD model to calculate these changes before building
-a prototype. For a model of a head, the responses at the two ears are head-related
-transfer functions (HRTFs).
-
-| Task | Calculation |
-|---|---|
-| Prepare the boundary | Read a closed STL surface or mesh a STEP solid. Separate solids may share one STEP file if air separates them. Merge overlapping parts before solving. |
-| Locate microphones | Project flush microphones onto the mesh, including edges and vertices, or evaluate the field at specified points in air. |
-| Sample the response | Choose frequencies and directions explicitly or use the bins of a fast Fourier transform (FFT). Store complex pressure relative to the incident pressure at the origin. |
-| Solve for many directions | The adjoint method solves once per microphone and frequency. The automatic choice also considers the number of directions and the memory budget. |
-| Check sharp changes | Compare responses on finer meshes. Interior equations address nonuniqueness of the boundary equation. An open cavity can also have a physical resonance. |
-
-The [command line and Python interface](usage.md) share the mesh and receiver
-setup in `simulation.py`. Gmsh meshes STEP solids in `step.py`. The STL path uses
-`stl_io.py`, with optional voxel merging in `prep.py`. The solver in `bem_core.py`
-uses NumPy and SciPy on the CPU or CuPy on the GPU. Direct solves factor a matrix
-at each frequency that requires a solve. The [iterative solver](#iterative-solver) computes
-matrix products in blocks without storing the full matrix.
+See the [usage guide](usage.md) for inputs and [validation](validation.md)
+for comparisons with exact solutions and measurements.
 
 ## Problem
 
-A rigid (sound-hard) body S in free space is exposed to a plane wave from direction **d** (unit vector towards
-the source) or to the spherical wave of a point source (see below). The total pressure p = p_inc + p_scat satisfies
-the Helmholtz equation outside the body, ∂p/∂n = 0 on S, and the Sommerfeld radiation condition for p_scat.
+Let **d** be a unit vector from the phase origin toward the source.
+The scalar product dᵀx projects x onto this direction.
+With time dependence exp(+jωt) and wavenumber k = ω/c, the incident
+plane wave and the free-space Green function are
 
-Convention: time dependence e^{+jωt}, wavenumber k = ω/c,
+    p_inc(x) = exp(+j k dᵀx),
+    G(x, y) = exp(−j k r) / (4π r),        r = |x − y|.
 
-    p_inc(x) = exp(+j k d·x),        G(x, y) = exp(-j k r) / (4π r),  r = |x - y|,
+The total pressure p = p_inc + p_scat satisfies the Helmholtz equation
+outside the body away from the source. The scattered field p_scat satisfies
+the Sommerfeld radiation condition. On a rigid surface S, ∂p/∂n = 0 with
+the normal pointing out of the body. For a [locally reacting surface](#locally-reacting-surfaces)
+the boundary condition depends on the material.
 
-normals point out of the body. For a signal s(t) arriving from **d**, microphone m receives s(t - τ_m) with
-τ_m = -(d·x_m)/c; its FFT/STFT bin (kernel e^{-jωt}) is S(ω) exp(+j k d·x_m), i.e. the table value times the source
-spectrum. **No conjugation is needed** to combine tables with FFT-domain signals.
+**Microphone response.** A plane wave in free space has relative delay
+τ_m = −dᵀx_m/c at microphone m. Its free-field transfer function is
+exp(−jωτ_m). With the body present, the table stores
 
-**Point sources (near field).** A source at a finite position **s** radiates a spherical wave. stl2bem uses
+    H_m(ω) = [p_inc(x_m) + p_scat(x_m)] / p_inc(0).
 
-    p_inc(x) = (r0 / r) exp(-j k (r - r0)),        r = |x - s|,  r0 = |s|,
+The incident pressure at the phase origin is normalized to one. If S(ω) is
+the incident spectrum there, the microphone spectrum is S(ω) H_m(ω) for
+an FFT with kernel exp(−jωt). Multiply directly without conjugation.
+[Microphone coordinates](usage.md#microphone-coordinates) describes the
+choice of phase origin.
 
-that is, the free field of a monopole normalized by its value at the origin, as for near-field HRTFs. When
-r0 grows, r - r0 → -d·x with d = s/r0 and r0/r → 1, so the point source tends to the plane wave from d: the plane
-wave is the far-field limit of the point source. The usual boundary between the two regimes is the Fraunhofer
-distance 2D²/λ (D the size of the body or array): a spherical wavefront deviates from a plane one by less than π/8
-in phase across D beyond it. Closer sources need the point-source incidence, which also brings the level
-difference between receivers (1/r). The boundary integral equations below are unchanged; only p_inc differs. Unlike
-a plane wave, a point source is scattered even at 0 Hz (its field is not uniform), so the DC bin is solved too.
-Sources must lie outside the body; within about two element sizes of the surface the incident field varies across
-elements and the mesh should be refined there.
+**Point sources.** For a monopole at **s**, normalization by the incident
+pressure at the origin gives
+
+    p_inc(x) = (r0 / r) exp(−j k (r − r0)),        r = |x − s|,  r0 = |s|.
+
+As r0 grows, r − r0 approaches −dᵀx for d = s/r0 and r0/r approaches one.
+The result tends to the plane wave above. The CLI reports the Fraunhofer
+distance 2D²/λ using the largest body dimension D as a guide. At shorter
+distances the wavefront curvature and the 1/r amplitude variation can
+both affect the array. Place sources in exterior air and refine the mesh
+where the incident field varies rapidly. Even at 0 Hz the point-source
+field varies across the surface, so the solver computes the static
+scattered field. A plane wave at 0 Hz has a uniform response of one.
 
 ### Rigid sphere reference solution
 
@@ -69,11 +68,12 @@ overflow at high orders. At zero frequency the plane-wave response is one.
 
 ## Boundary integral equations
 
-With the double-layer operator
+Define the double-layer operator by
 
-    (M p)(x) = - ∫_S p(y) ∂G(x, y)/∂n_y dS_y ,
+    (M p)(x) = −∫_S p(y) ∂G(x, y)/∂n_y dS_y.
 
-the total pressure satisfies (rigid body, Kirchhoff-Helmholtz representation):
+For a rigid body, the Kirchhoff-Helmholtz representation gives the
+following equations.
 
 | where x is | equation |
 |---|---|
@@ -81,9 +81,11 @@ the total pressure satisfies (rigid body, Kirchhoff-Helmholtz representation):
 | on the surface (smooth point) | ½ p(x) + (M p)(x) = p_inc(x)   (CBIE) |
 | inside the body | 0 = p_inc(x) - (M p)(x) |
 
-The CBIE alone is not uniquely solvable at the interior Dirichlet eigenfrequencies of the body (*irregular
-frequencies*; for a sphere of radius a: zeros of j_n(ka), first ka = π). **CHIEF** appends the
-interior equation at points inside the body; the over-determined system is solved in the least-squares sense.
+The conventional boundary integral equation (CBIE) loses uniqueness at
+the interior Dirichlet eigenfrequencies, also called irregular frequencies.
+For a sphere of radius a these are the zeros of j_n(ka), starting at ka = π.
+**CHIEF** adds equations at interior points and solves the resulting
+overdetermined system by least squares.
 Candidate points are sampled uniformly in the bounding box. For separated
 closed shells, the solver uses individual boxes if their combined volume is
 less than half that of the full box. It selects a box in proportion to its
@@ -188,7 +190,7 @@ frequency. Check `solver_krylov` for the method used at each completed frequency
 
 The normalized admittance of element l is βₗ(f) = ρc/Zₗ(f). Here ρ is the density of air,
 c is the speed of sound and Z is pressure divided by particle velocity **into** the body
-in Pa·s/m. With the outward normal and the time convention above, ∂p/∂n = +jkβₗp.
+in Pa s/m. With the outward normal and the time convention above, ∂p/∂n = +jkβₗp.
 Rigid elements have βₗ = 0. Omitting both material inputs uses the rigid solver.
 
 Replace M in the surface, CHIEF and field equations by M + V diag(d), where
@@ -209,7 +211,7 @@ For impedance input, `backend="auto"` and `"numpy"` use the double-precision CPU
 Explicit `backend="cupy"` supports single and double precision. The GPU direct solver
 adds V diag(d) in place. Matrix-free kernels add each contribution before conjugation and
 the preconditioner evaluates the selected single-layer entries on the GPU.
-Burton–Miller currently supports only rigid bodies. For finite β the
+Burton-Miller supports only rigid bodies. For finite β the
 single-layer term vanishes at DC. See [surface materials](usage.md#surface-materials)
 for the input convention.
 
@@ -243,9 +245,10 @@ and edges use mesh coordinates.
 
 ## Discretization
 
-Flat triangles, constant pressure per element, collocation at the element centroids (N unknowns).
+Each of the N flat triangles carries one unknown constant pressure.
+The boundary equation is enforced at the centroid of each triangle.
 
-**Integration.** The kernel is split into a static part and a frequency-dependent remainder,
+**Integration.** Split the kernel into a static part and a frequency-dependent remainder.
 
     ∂G/∂n_y = ∂G0/∂n_y + ∂(G - G0)/∂n_y ,     G0 = 1 / (4π r).
 
@@ -254,8 +257,9 @@ Flat triangles, constant pressure per element, collocation at the element centro
   be their lengths. Then tan(Ω/2) = aᵀ(b×c) / (ABC + (aᵀb)C + (aᵀc)B + (bᵀc)A).
   This gives the exact static contribution for adjacent elements, opposite faces of a thin
   plate and receivers just above the surface.
-* Radial derivative of the remainder: d/dr[(e^{-jkr} - 1)/(4π r)] = ((z - 1)e^z + 1)/(4π r²), z = -jkr, which tends to -k²/(8π) as
-  r → 0 (a series is used for kr < 0.1). It is integrated with a symmetric 1-, 3- or 7-point triangle rule.
+* The radial derivative of the remainder is ((z − 1)e^z + 1)/(4π r²), with
+  z = −jkr. It tends to −k²/(8π) as r → 0. The solver uses a series for
+  kr < 0.1 and a symmetric one-, three- or seven-point triangle rule.
 * The self term (x at the centroid of its own flat element) is zero.
 * For a surface receiver, the dynamic double layer on each touching triangle
   tends to zero with the evaluation height. The solver uses this limit and
@@ -295,61 +299,53 @@ With `--integration centroid`, one sample at the triangle centroid represents th
 entire kernel. The approximation loses accuracy when the source and target
 separation is comparable to the element size. Surface receivers accept `auto`, `analytic` and `near`.
 
-**Receivers.** After solving for the element pressures p_j:
+**Receivers.** For a microphone in exterior air, evaluate the total
+pressure from the element pressures using the same integration rule.
+For a rigid boundary the representation is
 
-* *Field points* (outside the body): p(x) = p_inc(x) - (M p)(x), with the same integration.
-* *Surface points* (microphones on the body): the microphone is projected onto the closest surface point x, on
-  element j. Just outside the surface, the element under the point subtends a solid angle of -2π, so the
-  representation returns ½ p_j + (the rest), whereas the exact field would give ½ p(x) + (the rest). The plain
-  representation therefore equals ½ (p(x) + p_j) up to second-order terms; since p(x) - p_j is first order in the
-  element size (the field varies across the element), it is only first-order accurate on the surface, like taking
-  the element value itself. The corrected value
+    rep(x) = p_inc(x) − (M p)(x).
 
-      p(x) ≈ 2 [p_inc(x) - (M p)(x)] - p_j
+For [impedance boundaries](#locally-reacting-surfaces), include the
+single layer in this expression. A flush microphone requires an additional
+correction because the double layer jumps at the surface.
 
-  removes the share ½ p_j of the element under the point, so that on a fixed mesh it equals the boundary value of the
-  computed solution. On a rigid sphere it converged at second order (error ratio ≈ 4 when the element size is
-  halved, examples/validation_sphere). It costs one extra row per microphone.
-  In general the elements j touching x (one inside an element, several on an element edge or a vertex) subtend the
-  fractions s_j of the full solid angle from just above x, S = Σ s_j, and the plain representation returns
-  p(x) + Σ s_j (p_j − p(x)) up to second-order terms, so that
+Project the microphone onto the closest surface point x. Inside a triangle j,
+the triangle subtends a solid angle of −2π in the limit from the exterior.
+Using the element pressure p_j in the representation contributes half of
+p_j at this point. Replacing this contribution with half of the local
+pressure leads to the corrected value
 
-      p(x) ≈ ( [p_inc(x) − (M p)(x)] − Σ s_j p_j ) / (1 − S).
+    p_mic ≈ 2 rep(x⁺) − p_j.
 
-  1 − S is the free term of the boundary integral equation at edges and corners. Inside an
-  element, and on an edge or a vertex between elements of one flat face, S = ½ and this is the formula above. On an
-  edge or a vertex of the body it is not: S = ¼ on a 90-degree convex edge and ⅛ at the vertex of a box, seen from
-  1 nm above one face (the other faces are seen edge-on). The fractions are the limits for a vanishing height, from
-  the tangent cone of each triangle at x (the whole plane, a half-plane or a sector),
-  so that a point inside an element gets exactly ½. At a shared edge
-  or vertex, the solver splits this limiting S in proportion to the signed solid
-  angles at the actual evaluation point. This accounts for rounding of the
-  offset at large coordinates. `surface_receivers` returns the weights
-  w_j = s_j / (1 − S) and the solver evaluates (1 + Σ w_j) [p_inc − M p] − Σ w_j p_j; a single index per microphone
-  means w = 1. Up to version 0.2.2 the weights were the solid angles normalized to 1 with the factor 2 kept, i.e.
-  S = ½ assumed everywhere, which leaves half of the element-value error on edges and vertices of the body. At such
-  points the field itself is singular (the pressure gradient grows like r^(−1/3) at a 90-degree edge), so no formula
-  there is second order on uniform meshes. The evaluation point lies 1 nm along a direction that passes two tests:
-  the point lies on none of the touching elements, and 0 < S < 1. The normal of the closest element is tried first.
-  If it fails either test, as on a concave edge or vertex, where that point would lie on the neighbouring face (the
-  other face extends along that normal), the normalized sum of the distinct normals of the touching elements is tried,
-  into the open side. If that fails too, `surface_receivers` raises a ValueError (move the microphone off the edge). S
-  is the interior solid-angle fraction of the tangent cone of the body at the point and does not depend on that
-  direction (only its split into the s_j does): ¾ on a 90-degree concave edge, ⅜ where such an edge meets a flat face.
-  Up to version 0.2.2 these points kept the normal of one face and the S of the convex case (¼), with no warning, and
-  their values were off by more than the value itself (L-shaped block, docs/validation.md). On faceted curved surfaces
-  the mesh edges and vertices are slightly convex (test sphere of 1,280 elements: S = 0.48-0.49 on edges, 0.46 at
-  vertices), so microphones exactly on them changed from version 0.2.2 by at most 1.7 × 10⁻³ (1,280 elements) and
-  2.9 × 10⁻⁴ (5,120) of the largest value, with the same error against the exact solution; microphones inside an
-  element give identical tables. The formula holds in the limit of zero height above the element, and its error grows
-  linearly with the height at which it is evaluated. Microphones are evaluated 1 nm above the surface (1 µm up to
-  version 0.2.1), and their rows are computed from double-precision coordinates also in single precision (a nanometre
-  is below the rounding of single-precision coordinates). On a sphere of 5,120 elements heights from 0.1 nm to 0.1 µm
-  changed the error by at most 0.52 %, while at 0.1 and 1 mm the corrected value was 5-10 and 15-30 times less accurate
-  than at 1 nm; on faces, edges and vertices of the test polyhedra the change grew in proportion to the height from
-  10 nm to 0.1 mm, and the 1 nm value equalled the zero-height limit to 1.1 × 10⁻⁶.
-* *Nearest centroid* (`--receivers snap`): each receiver takes the pressure of the
-  element whose centroid is closest. The position error is first order in the element size.
+At an edge or vertex, let s_j be the solid-angle fractions of the touching
+triangles and S their sum. Removing the element contributions gives
+
+    p_mic ≈ [rep(x⁺) − Σ s_j p_j] / (1 − S).
+
+The interior solid angle of the body's tangent cone determines S. It is
+½ on a flat face, ¼ at a right-angled convex edge, ⅛ at a box vertex and
+¾ at a right-angled concave edge. The split between triangles uses their
+signed solid angles at the evaluation point x⁺. On a flat face the
+[seam correction](#locally-reacting-surfaces) can also include nearby triangles.
+`surface_receivers` returns weights w_j = s_j / (1 − S), so each microphone
+requires one additional row,
+
+    p_mic ≈ (1 + Σ w_j) rep(x⁺) − Σ w_j p_j.
+
+The evaluation point is normally 1 nm outside the surface. The solver
+tries the nearest triangle normal first, then the normalized sum of
+distinct incident normals if needed. The point must clear the touching
+triangles and the solid-angle sum must lie strictly between zero and one.
+If placement fails, check the input using [`inspect_microphones`](usage.md#microphone-coordinates)
+and choose a point on the intended face. The solver uses double precision
+for the receiver coordinates even in a single precision solve.
+
+The [surface comparison on a sphere](validation.md#pressure-on-and-around-a-01-m-sphere)
+and [box tests](validation.md#microphones-on-edges-and-vertices) illustrate
+how the correction behaves on smooth surfaces and at corners.
+The optional `--receivers snap` mode assigns the nearest unused triangle
+center in microphone order and returns its element pressure. The assigned
+positions can change when the mesh or channel order changes.
 
 **Linear algebra.** Let B denote the square boundary matrix and D the
 weighted CHIEF rows. Without CHIEF the direct solver uses LU. With CHIEF
@@ -399,24 +395,38 @@ roundoff. The actual break-even point depends on the CPU and thread counts.
 
 ## Solves per receiver
 
-The receiver values are linear in the surface solution x = A⁺b:
+At a fixed frequency let A be the boundary matrix, A⁺ its pseudoinverse
+and b the boundary and interior data for one incident field. The receiver
+pressures depend linearly on the surface solution x = A⁺b.
 
-    y = c p_inc(receivers) + t x,
+    y = c p_inc(receivers) + t x.
 
-with t (R×N) the receiver rows: −M for field points (c = 1), −c M minus the jump weights w_j of the corrected
-surface value for microphones on the surface (c = 1 + Σ w_j = 1/(1 − S), 2 on smooth points), the selected elements
-in snap mode (c = 0). Solving x for every
-plane-wave direction b costs O(N²) per direction. Instead, the transposed system is solved once for the R rows of t,
+Here t has one row per microphone and c scales the incident field at each
+receiver. For a rigid body, field points use t = −M and c = 1. A corrected
+surface receiver uses c = 1 + Σ w_j and subtracts the jump weights w_j
+from the corresponding entries of −c M. For an element value the row
+selects that element and c = 0.
 
-    W = t A⁺:   W = (Q [R⁻ᴴ tᴴ; 0])ᴴ with QR,   W = (A G⁻¹ tᴴ)ᴴ with G = AᴴA,   W = t A⁻¹ (conjugate-transposed LU solve),
+An adjoint solve combines the receiver rows with the pseudoinverse once
+per frequency,
 
-and every direction then costs y = c p_inc + W b, O(R N). With CHIEF rows (m > N) Aᴴ wᴴ = tᴴ has infinitely many
-solutions; W = t A⁺ is the minimum-norm one, the one in the range of A, which the QR and normal-equation formulas
-above return and which LSQR started from zero converges to.
-Unlike reciprocity, no source is modelled at the receiver. This is the adjoint, or transposed, solve: R solves per
-frequency instead of D. It is chosen when there are fewer receivers than directions and the R×N rows fit the memory
-budget (`adjoint="auto"`, `--solve_per auto`); field maps with many points are solved per direction. Both give the
-same table up to rounding (validation.md#performance). Only receiver rows are stored.
+    W = t A⁺,        y = c p_inc(receivers) + W b.
+
+For a full-column-rank matrix with CHIEF rows, Aᴴ Wᴴ = tᴴ has infinitely
+many solutions. Wᴴ is the minimum-norm solution in the range of A.
+For a thin QR factorization A = Q R, it equals Q R⁻ᴴ tᴴ.
+The normal equations give A (AᴴA)⁻¹ tᴴ. LSQR started at zero converges
+to the minimum-norm solution. For a nonsingular square system the solver
+can use the LU factors directly.
+
+With R receivers and O(N) interior and boundary rows, applying W costs
+O(R N) per direction. Solving for the surface pressures from dense
+factors costs O(N²) per direction. The automatic choice (`adjoint="auto"`,
+`--solve_per auto`) uses receiver solves when R is smaller than the number
+of directions and the R × N receiver rows fit the workspace budget.
+[Saving receiver rows](usage.md#evaluating-new-directions-from-saved-receiver-rows)
+also selects this path. See [timing measurements](validation.md#performance)
+for examples.
 
 ### Single precision coordinates
 
@@ -478,7 +488,7 @@ double precision. It also retries if the single precision factorization fails.
 With active CHIEF rows, the GPU uses a single precision QR factorization of
 the tall matrix A. The equation W A = t alone does not determine W uniquely.
 The minimum-norm solution also satisfies Wᴴ = A Z for some Z. Starting with
-Z = 0 and E = t, each step solves two triangular systems and updates W:
+Z = 0 and E = t, each step solves two triangular systems to update W.
 
     Rᴴ Y = Eᴴ
     R ΔZ = Y
@@ -598,7 +608,7 @@ single-layer entry. The same boundary operator enters the CHIEF probe and receiv
 inconsistent and ‖A x − b‖ levels off at the residual of the CHIEF
 rows (10⁻⁵ to 10⁻³ of ‖b‖), so LSQR per direction stops on the normal-equation residual relative to its start,
 
-    ‖Bᴴ r‖ / ‖Bᴴ b‖ ≤ tol,        r = b − B y,  B = A P⁻¹ (preconditioned, below);
+    ‖Bᴴ r‖ / ‖Bᴴ b‖ ≤ tol,        r = b − B y,  B = A P⁻¹.
 
 The least-squares test in SciPy's `lsqr` compares ‖Bᴴ r‖ with atol ‖B‖ ‖r‖.
 The two tests can stop at different iterations. The square CBIE
@@ -796,14 +806,17 @@ operator. The retry must pass the same residual and pressure tests. The
 iteration budget is reduced by the maximum number of steps in the first
 attempt. The solver keeps the first solution whenever it passes all tests.
 
-**Preconditioner.** Right preconditioning by an incomplete LU of the near-field matrix S, S_ij = A_ij for elements
-whose centroids are closer than 2 mean edges (about 35 per row) and S_ii = ½ + V_ii d_i
-(½ for rigid elements). LSQR runs on A P⁻¹ with x = P⁻¹ y per
-direction, on P⁻ᴴ Aᴴ w = P⁻ᴴ tᴴ per receiver (same solutions as Aᴴ w = tᴴ, so LSQR from zero still returns the
-minimum-norm one). Only the near pairs are evaluated; the factorization is SuperLU's `spilu` on the CPU (drop
-tolerance 10⁻³, fill factor 1, minimum-degree ordering of S + Sᵀ: factors about as large as S), and each
-application moves the k columns to the CPU and back. It cut the iterations by 20-45 % on the gallery star and
-changes nothing on a rigid sphere. Jacobi scaling would do nothing on a rigid body.
+**Preconditioner.** The sparse matrix S contains entries of A for
+centroids within two mean edge lengths. Its diagonal is ½ + V_ii d_i,
+or ½ on rigid elements. The initial preconditioner P is an incomplete LU
+factorization of S computed on the CPU using `spilu`, a drop tolerance of
+10⁻³, a fill factor of one and minimum-degree ordering on S + Sᵀ.
+
+For direction solves LSQR uses A P⁻¹ and recovers x = P⁻¹ y. For receiver
+solves it uses P⁻ᴴ Aᴴ w = P⁻ᴴ tᴴ. The latter system has the same solution
+set as Aᴴ w = tᴴ, preserving the minimum-norm solution from a zero start.
+GPU solves transfer the active columns to the CPU and back for each
+application of the preconditioner.
 
 **Cost.** For a block of k right-hand sides, let n_it be the iteration count
 and s be 1 in single precision or 2 in double precision.
@@ -812,7 +825,7 @@ and s be 1 in single precision or 2 in double precision.
 |---|---|
 | LSQR products | two per iteration, each with m N k multiply-adds and a preconditioner solve. A paired step shares the entry evaluations between the two products |
 | GMRES products | one per iteration and one residual check per restart cycle, plus a probe when CHIEF points are present |
-| GPU memory | 16 (3m + 5N) k + 16 s (m + N + R) k bytes (Krylov vectors in double precision, product buffers) + 8 s R (N + m) (receiver rows and W) + the directions evaluated at once (their W b inputs limited by `budget_mb`; with the temporaries of the incident fields about three times that for plane waves); no N² term |
+| GPU memory | 16 (3m + 5N) k + 16 s (m + N + R) k bytes for Krylov vectors and product buffers. Receiver solves add 8 s R (N + m) bytes for the rows and W plus a block of incident fields limited by `budget_mb`. |
 | RAM | near-field matrix and factors, about 2 kB per 38 entries before factorization |
 
 For a GMRES cycle of up to j steps, add 16 N k (j + 1) bytes for the basis
@@ -836,43 +849,35 @@ uses that count for setup, triangular solves and storage. For double precision
 LSQR, `nearfield_gb` includes another 20 bytes per entry for a complex value
 and a row index. The actual size depends on fill during factorization.
 
-**Iterations.** They grow with ka (a = half the largest dimension) and near interior resonances; `estimate_cost` and
-the dry run assume 12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), which fits the gallery star and
-overestimates a sphere about twice. The real count depends on the body; `estimate_cost(..., iterations=n)` takes a
-count known from an earlier table of the same body (`solver_iterations`), and the estimate of the total time is then
-within −26 % to +1 % on the runs it was fitted to and −24 % to −10 % on other runs
-(validation.md#accuracy-of-the-resource-estimate). Thin walls make LSQR slow: it follows
-the spread of the singular values of A, which nearly coincident faces widen, whereas GMRES follows the eigenvalues of
-the second-kind operator. On the gallery (examples/benchmark/thin_walls.json) LSQR took 70-714 iterations on the boat,
-94-902 on the mug and 90-376 on the bell, alike with 0, 20 or 60 CHIEF points and with an exact LU of S; GMRES on the
-square CBIE took 14-41, 19-54 and 21-41 at the frequencies the check below accepts (two products per LSQR iteration,
-one per GMRES iteration).
+**Iterations.** The iteration count depends on the geometry, frequency,
+resonances and stopping tolerance. `estimate_cost` assumes 12 + 3 ka
+iterations at a tolerance of 10⁻⁵, scaled by log(1/tol). Here a is half
+the largest dimension and k is evaluated at half the maximum frequency
+in the band. Supply `iterations=` with a measured count from
+`solver_iterations` on the same mesh for a closer estimate.
+See [calibration results](validation.md#accuracy-of-the-resource-estimate).
 
-**Krylov method.** GMRES solves the square CBIE without the CHIEF rows, so close to an interior resonance of the
-body it returns the contaminated CBIE solution. `krylov="auto"` (default) therefore uses
+**Krylov method.** Nearly coincident faces can spread the singular values
+of A and slow LSQR. GMRES uses the square CBIE, which can give unreliable
+pressures near irregular frequencies. The automatic method (`krylov="auto"`)
+chooses a solver at each frequency.
 
-* GMRES when there are no CHIEF points (the same CBIE alone as the direct solver);
-* GMRES with the CHIEF rows as a check when the body has thin walls, i.e. at least 25 % of the elements have a
-  near-field partner (closer than 2 mean edges) facing the other way behind them (star 8 %, boat 35 %, mug 83 %,
-  bell 92 %, bottle and pipe 97-98 %, convex bodies 0): a probe field of four plane waves is solved first, and when
-  its solution misses the CHIEF rows by ρ = ‖M_c x − b_c‖ / ‖b_c‖ > 2 × 10⁻³, or needs more than 200 iterations,
-  that frequency is solved by LSQR;
-* LSQR otherwise.
+* Without active CHIEF rows, use GMRES.
+* With CHIEF rows, use LSQR unless at least 25% of the elements lie in thin
+  walls. An element counts as thin if a near-field neighbor lies behind
+  it across the material and their normals differ by more than 120°.
+* For thin walls with CHIEF rows, first solve a GMRES probe combining four
+  plane waves. Switch to LSQR if the probe fails to converge within the
+  smaller of 200 and `maxiter` steps, or if the relative residual
+  ‖M_c x − b_c‖ / ‖b_c‖ at the interior points exceeds 0.002.
 
-A table from the GMRES branch is the CBIE solution, not the CHIEF least-squares one. At the frequencies the check
-accepted, the two differed by at most 6 × 10⁻⁴ of the largest value on the gallery bodies (usually 10⁻⁵ to 10⁻⁴),
-below the discretization error of these meshes; at the rejected ones by up to 2.7 × 10⁻² (boat), and 3.6 × 10⁻² on
-a sphere at ka = π. That difference was 0.01 to 5 times ρ, so the threshold is empirical. The probe is one excitation:
-near interior resonances of a box with a thin plate and of the boat, the worst of 16 plane waves missed the CHIEF
-solution by 0.5 to 14 times ρ. In forced-GMRES runs at 70 frequencies near and away from these resonances the ρ
-criterion passed at 3, all far from the resonances, where every direction was within 8.3 × 10⁻⁵ of the direct CHIEF
-table, and failed at the other 67. Whether the probe converged was not recorded in these runs. This supports the
-criterion as a conservative filter on these cases; it is not a certificate for other right-hand sides.
-On the boat the check rejected 5 kHz and every frequency from 6 to 9.5 kHz, where `auto` fell back to LSQR, and LSQR
-remains slow there; no preconditioner tried (near-field ILU or exact LU, wider near field) helped there. `krylov="lsqr"` always gives the CHIEF least-squares table,
-`krylov="gmres"` always the CBIE one. The table stores, per frequency, the method, iterations, final residual
-estimate, products, convergence and probe residual (`solver_krylov`, `solver_iterations`, `solver_residual`,
-`solver_products`, `solver_converged`, `solver_chief_residual`).
+The probe tests a single excitation. Its residual cannot bound the error
+for all incident fields. The [thin-wall tests](validation.md#thin-walls)
+compare the two solvers near resonances. Forcing `krylov="gmres"` retains
+the square system even if the probe fails. With `krylov="lsqr"` the solve
+includes all active CHIEF rows. The [HDF5 diagnostics](usage.md#hdf5-datasets)
+record the method, iterations, residuals, product count and convergence
+at each frequency.
 
 #### Mixed precision GMRES
 
@@ -932,16 +937,19 @@ For a plane wave with direction d towards the source, the right-hand side
 is (1 + γ nᵀd) p_inc. For a point source at s with r = |x − s|, it is
 [1 + γ (j/(kr) − 1) (x − s)ᵀn/r] p_inc.
 
-With constant elements the hypersingular operator N is collocated at the centroids:
+For constant elements, collocate the hypersingular operator N at the centroids.
 
-* static part, exactly: ∂/∂n_x [Ω_j(x)/4π] = n_x·∇Ω_j(x)/4π. The gradient of the solid angle of a triangle is a sum
-  over its edges, (u₁×u₂)(|u₁|+|u₂|) / (|u₁||u₂|(|u₁||u₂| + u₁·u₂)) with u the vectors from x to the edge ends (the
-  Biot-Savart field of the edge loop). It is continuous across the element, so the self term is the finite-part
-  value directly. Near an edge the denominator is evaluated as |u₁×u₂|² / (|u₁||u₂| - u₁·u₂) to stay accurate in
-  single precision on sliver triangles;
-* dynamic part: ∫ [B (n_x·n_y) - A (R·n_x)(R·n_y)/r²] dS with B = f/(4πr³), A = (3f - z²e^z)/(4πr³),
-  f = (z-1)e^z + 1, z = -jkr, 7-point rule. Both A and B behave like -k²/(8πr); on the element itself the 1/r part
-  is integrated analytically (∫ dS/r from the centroid, a sum over the edges) and the bounded rest numerically.
+* The static term is $\mathbf n_x \cdot \nabla\Omega_j(x)/(4\pi)$. The gradient of the solid angle sums
+  the contributions $(u_1 \times u_2)(|u_1|+|u_2|)/[|u_1||u_2|(|u_1||u_2| + u_1 \cdot u_2)]$
+  over all edges, where u₁ and u₂ point from x to the edge endpoints.
+  The expression is continuous across the element and gives the finite
+  part of the self term directly. Near an edge, the solver evaluates
+  $|u_1||u_2| + u_1 \cdot u_2$ as $|u_1 \times u_2|^2/(|u_1||u_2| - u_1 \cdot u_2)$ to reduce cancellation.
+* The dynamic term uses a seven-point rule for
+  $\int [B (n_x \cdot n_y) - A (R \cdot n_x)(R \cdot n_y)/r^2] \,dS$ with B = f/(4πr³),
+  A = (3f − z²e^z)/(4πr³), f = (z−1)e^z + 1 and z = −jkr.
+  Both A and B behave like −k²/(8πr). On the element itself, the solver
+  integrates the 1/r part analytically and the bounded remainder numerically.
 
 With `--integration near`, neighbouring triangles receive a correction
 to the leading dynamic term of N as well as M. Write h = (x - y)ᵀn_y
@@ -1012,10 +1020,10 @@ or the shift of a resonance under refinement.
 
 ## Accuracy guidelines
 
-* Element size ≤ λ/6 for every element, measured by its longest edge. The report prints the resulting frequency
-  limit, the 95th percentile and how many elements are larger at the highest frequency: a mean edge below λ/6 can
-  hide a few large triangles, which CAD exports often have. The [validation cases](validation.md) show nearly
-  second-order convergence on the sphere and order 1.3 on the box at ka = 2 under uniform refinement.
+* Start with a longest edge of at most λ/6 on every triangle. A short mean
+  edge can hide a few large triangles. The [validation cases](validation.md)
+  show nearly second-order convergence on the sphere and order 1.3 on the
+  box at ka = 2 under uniform refinement.
 * Use closed, consistently oriented surfaces. For [hollow bodies](usage.md#hollow-bodies),
   keep walls facing the exterior air, including those inside open cavities. To merge overlapping
   CAD parts, use [voxel union](usage.md#preparing-cad). Features near the grid spacing can disappear.
@@ -1051,16 +1059,16 @@ or the shift of a resonance under refinement.
   `w/n + 0.7 max(d - radius, 0)`. At each edge midpoint the smallest applicable limit
   wins. A wavelength can be much larger than a resonant cavity. Tighten the global
   limit independently of the port limit and compare microphone responses.
-* Thin plates: with exact static integration a plate thinner than the elements is no longer singular, but the CBIE
-  of a body of vanishing thickness becomes ill-conditioned; check with two meshes.
-* Sharp resonances: single precision (the default) loses accuracy where the response peaks strongly, because small
-  rounding errors in the matrix are amplified there. Use `--precision double` near such peaks (twice the matrix
-  memory).
-* Microphones within about one element of an edge are not accurate with any of the three evaluations; at a re-entrant
-  corner the correction brings no gain over the element value, and where a re-entrant edge ends on a face the accuracy
-  is not resolved.
-* The default CHIEF count follows the depth of one part: bodies with several thick parts of similar size (two, three
-  or six equal blocks in the tests) need `--chief_rule parts` or more points.
+* For a thin plate, exact static integration helps with nearly coincident
+  panels. The CBIE still becomes ill-conditioned as the thickness approaches
+  zero. Check the solution on a finer mesh.
+* Near a sharp resonance, small rounding errors in the matrix can be
+  amplified. Use `--precision double` and check the [memory estimate](#memory-and-time).
+* At an edge or re-entrant corner, pressure gradients can be singular.
+  Check the microphone position after each refinement and compare the
+  complex response across meshes.
+* The default CHIEF count follows the depth of one part. For several thick
+  parts of similar size, test `--chief_rule parts` or additional points.
 
 ### Comparing pressure tables
 
