@@ -63,8 +63,9 @@ Here jₙ and hₙ are the spherical Bessel and first-kind Hankel functions.
 At r = a the Wronskian reduces the bracket to j / [(ka)² hₙ′(ka)].
 The solver convention uses the complex conjugate of this series with **u** = −**d**.
 
-At small ka, hₙ′(ka) can overflow at high orders. The implementation checks that
-the last retained terms have converged before discarding any terms affected by overflow.
+For a rigid sphere, the solver uses ratios of successive outgoing Hankel
+functions. At small ka this avoids forming individual terms that can
+overflow at high orders. At zero frequency the plane-wave response is one.
 
 ## Boundary integral equations
 
@@ -83,8 +84,20 @@ the total pressure satisfies (rigid body, Kirchhoff-Helmholtz representation):
 The CBIE alone is not uniquely solvable at the interior Dirichlet eigenfrequencies of the body (*irregular
 frequencies*; for a sphere of radius a: zeros of j_n(ka), first ka = π). **CHIEF** (Schenck 1968) appends the
 interior equation at points inside the body; the over-determined system is solved in the least-squares sense.
-Candidate points are sampled uniformly in the bounding box, kept when a majority of three rays finds them inside,
-filtered by their distance from the surface and spread by farthest-point sampling.
+Candidate points are sampled uniformly in the bounding box. For separated
+closed shells, the solver uses individual boxes if their combined volume is
+less than half that of the full box. It selects a box in proportion to its
+volume and accepts points in overlaps only from the first box covering them.
+This preserves a uniform sampling density. Small components can still
+receive few candidates. Three rays from each
+point test whether the number of surface crossings is odd. Rays that meet a triangle
+edge or vertex are excluded. A tied vote is resolved by the parity of the winding
+number. The solver filters interior candidates by distance from the surface and
+spreads the selected points by farthest-point sampling.
+
+User-supplied CHIEF points must lie strictly inside the body, including after
+rounding to the solver precision. The clearance rule below applies to automatic
+selection.
 
 The default minimum clearance is 0.75 times the mean edge length. The solver uses
 distance to the nearest centroid to estimate depth and rank candidates. For the
@@ -191,7 +204,7 @@ static 1/r integral is evaluated by edge integrals and the solid angle. The rema
 the triangle rule with the limit −jk for (exp(−jkr) − 1)/r at r = 0. More distant pairs use
 the triangle rule for the full kernel.
 
-Choose `formulation="chief"` with either `integration="analytic"` or `integration="near"`.
+Choose `formulation="chief"` with `integration="auto"`, `"analytic"` or `"near"`.
 For impedance input, `backend="auto"` and `"numpy"` use the double-precision CPU path.
 Explicit `backend="cupy"` supports single and double precision. The GPU direct solver
 adds V diag(d) in place. Matrix-free kernels add each contribution before conjugation and
@@ -210,11 +223,23 @@ row for the complete operator carries the same factor 1 + Σ wₗ.
 
 When the lateral distance to a seam on a flat face is comparable to the evaluation
 height h, the solid angles can differ substantially from their limits at h = 0.
-With `resolve_seams=True`, the candidate radius is the larger of the contact tolerance
-and √(hL), where L = √(2 area) for the closest triangle. If the nearby triangles lie in
-one oriented plane, their solid angles at the evaluation point are normalized to sum
-to one in the weights (S = ½). At noncoplanar edges the tangent-cone rule below still
-applies. The receiver coordinates are unchanged.
+By default the correction follows shared edges across the flat face. The search
+radius is the larger of the contact tolerance and √(hL), where L = √(2 area) for
+the closest triangle. A small tilt from STL rounding is allowed if the change
+in height across this radius is at most h and the difference in unit normals
+is at most √ε, where ε is single precision machine epsilon. The solid angles
+at the evaluation point give weights that sum to one (S = ½). A nearby side
+wall does not contribute to this average. At a sharp edge the tangent cone
+determines S. Use `resolve_seams=False` to include only touching triangles.
+
+For a binary STL, the input microphone coordinates are also compared with
+the vertices in the original file units. Each stored coordinate represents
+an interval bounded by the midpoints to its two neighbours in single precision.
+An edge matches if a single interpolation fraction places the input inside all
+three interpolated intervals. The correction uses all elements incident on a
+matched vertex or a uniquely identified edge. After subdivision the test
+uses the original STL triangle containing the nearest child. New vertices
+and edges use mesh coordinates.
 
 ## Discretization
 
@@ -240,7 +265,7 @@ Flat triangles, constant pressure per element, collocation at the element centro
 **Narrow gaps.** Let h be the signed distance from the target to the source
 triangle's plane, positive on the side of its outward normal. The radial
 derivative above is bounded, but the factor h/r in the double layer varies
-rapidly across a triangle facing a nearby target. The default `analytic` rule
+rapidly across a triangle facing a nearby target. The `analytic` rule
 samples their product. With `--integration near`, the solver replaces the
 quadrature of the leading term of M by its integral,
 
@@ -253,9 +278,21 @@ the selected triangle rule. Both solvers reuse the geometric coefficients
 across frequencies. This correction leaves the pressure constant on each
 element. Check [mesh refinement](usage.md#refining-a-closed-mesh) separately.
 
+The default `--integration auto` checks for opposing faces once per mesh.
+For each triangle of area S, the solver looks for another centroid within
+√(2S)/16 of the triangle with a normal pointing within 30 degrees of the
+opposite direction. It measures distance to the triangle itself, including
+its edges. For the conventional equation, at least 1% of the triangles
+in one component must meet this test to select `near` for the whole sweep.
+For Burton-Miller, a single pair suffices. The solver also checks tilted
+edges. Within the same distance limit it accepts any angle if the distance
+is less than a quarter of the shortest altitude of the triangle containing
+the target centroid. The default elsewhere is `analytic`. Choosing `near`
+explicitly keeps the rule fixed when comparing meshes.
+
 With `--integration centroid`, one sample at the triangle centroid represents the
 entire kernel. The approximation loses accuracy when the source and target
-separation is comparable to the element size. Surface receivers accept `analytic` and `near`.
+separation is comparable to the element size. Surface receivers accept `auto`, `analytic` and `near`.
 
 **Receivers.** After solving for the element pressures p_j:
 
@@ -283,7 +320,10 @@ separation is comparable to the element size. Surface receivers accept `analytic
   edge or a vertex of the body it is not: S = ¼ on a 90-degree convex edge and ⅛ at the vertex of a box, seen from
   1 nm above one face (the other faces are seen edge-on). The fractions are the limits for a vanishing height, from
   the tangent cone of each triangle at x (the whole plane, a half-plane or a sector, Van Oosterom & Strackee for the
-  sector), so that a point inside an element gets exactly ½. `surface_receivers` returns them as weights
+  sector), so that a point inside an element gets exactly ½. At a shared edge
+  or vertex, the solver splits this limiting S in proportion to the signed solid
+  angles at the actual evaluation point. This accounts for rounding of the
+  offset at large coordinates. `surface_receivers` returns the weights
   w_j = s_j / (1 − S) and the solver evaluates (1 + Σ w_j) [p_inc − M p] − Σ w_j p_j; a single index per microphone
   means w = 1. Up to version 0.2.2 the weights were the solid angles normalized to 1 with the factor 2 kept, i.e.
   S = ½ assumed everywhere, which leaves half of the element-value error on edges and vertices of the body. At such
@@ -310,14 +350,51 @@ separation is comparable to the element size. Surface receivers accept `analytic
 * *Nearest centroid* (`--receivers snap`): each receiver takes the pressure of the
   element whose centroid is closest. The position error is first order in the element size.
 
-**Linear algebra.** For every frequency: assemble ½I + M (N×N) and the CHIEF rows (N_c×N) into one matrix A (on the
-GPU in one CUDA kernel, a thread per pair of target and element), then
-* GPU: Householder QR in place (cuSOLVER geqrf). Q is never formed; it is applied to the few columns that need it
-  (unmqr, in blocks of 256 reflectors);
-* CPU: normal equations AᴴA x = Aᴴb in double precision, Cholesky. Rounding error cond(A)²·10⁻¹⁶ stays far below the
-  error of the single-precision matrix for the moderate condition numbers of CHIEF-augmented systems. AᴴA is a
-  Hermitian rank-k update (herk);
-* without CHIEF: LU.
+**Linear algebra.** Let B denote the square boundary matrix and D the
+weighted CHIEF rows. Without CHIEF the direct solver uses LU. With CHIEF
+the GPU factors A = [B; D] by Householder QR in place. It applies the
+reflectors to the required columns in blocks of 256 without storing Q.
+
+For at least 512 elements and at most one CHIEF row per 16 elements
+(up to 64 rows), the CPU factors B in place. It solves U B = D and
+forms H = I + U Uᴴ. For boundary and interior data b and g, the
+least-squares solution satisfies B x = b + Uᴴ H⁻¹ (g − U b). For a
+receiver row t, set w B = t and y H = w Uᴴ. The corresponding row of
+t A⁺ is [w − y U, y].
+
+Near an interior resonance B alone may be singular. A large U can also
+cause cancellation in w − y U. The CPU rebuilds A and uses column-pivoted
+QR if LU fails or the estimated reciprocal condition number of B in
+the 1-norm is at most 64 √ε (1 + ‖U‖<sub>F</sub>²). Here ε is double
+precision machine epsilon and the subscript F denotes the Frobenius norm.
+This threshold is a heuristic. For a single precision input the CPU
+reassembles A from the original geometry in double precision. The incident
+fields and receiver rows keep their requested precision.
+
+For other sizes the CPU forms the upper triangle of G = AᴴA in double
+precision and tries Cholesky factorization. The condition number of G in
+the Euclidean norm is the square of that of A. If Cholesky fails or the
+estimated reciprocal condition number of G in the 1-norm is at most √ε,
+the solver switches to column-pivoted QR of A.
+For A P = Q R, it permutes the receiver rows to t P and undoes the
+permutation on the forward solution.
+
+With Numba on the CPU, systems of at least 1,024 elements can use column
+assembly when the coordinates and matrix entries have matching precision.
+A worker holds the source triangle fixed and evaluates consecutive target
+centroids. For Burton-Miller in double precision it adds the normal
+derivative in the same columns. The inner loop visits the targets for one
+quadrature point at a time. The array implementation handles larger phase
+arguments and systems with too little workspace for one column per worker.
+
+For single precision the CPU also estimates the work across the requested
+frequencies to limit the cost of first-time compilation. With q dynamic
+quadrature points and F frequencies requiring a solve, the threshold is
+N² F [1 + (q − 1)/4] ≥ 128 million. The estimate counts the extra dynamic
+terms at a quarter of the cost of the first point, which includes the
+static integral. A resumed calculation uses the original frequency list.
+Splitting that list into separate files can change the assembly method and
+roundoff. The actual break-even point depends on the CPU and thread counts.
 
 ## Solves per receiver
 
@@ -340,6 +417,47 @@ Unlike reciprocity, no source is modelled at the receiver. This is the adjoint, 
 frequency instead of D. It is chosen when there are fewer receivers than directions and the R×N rows fit the memory
 budget (`adjoint="auto"`, `--solve_per auto`); field maps with many points are solved per direction. Both give the
 same table up to rounding (validation.md#performance). Only receiver rows are stored.
+
+### Single precision coordinates
+
+A large common translation can round nearby vertices to the same point.
+The solver can subtract the centre of the bounding box before assembly.
+For a translation a and a direction d, multiplying by exp(+j k dᵀa) restores
+the original phase. Point sources retain their original distances to the
+origin. A saved `operator_origin` records the translation used by the solver.
+
+One translation may leave small parts far apart. The solver checks the largest
+absolute coordinate against 256 times the smaller of the typical element size
+√(2 median area) and 1/k at the highest frequency. It also checks the shortest
+altitude of each triangle. A triangle is flagged if its longest edge exceeds
+32 times this altitude, or the combined rounding displacements of the centroid
+and worst vertex exceed 256 single precision machine epsilons times the altitude.
+The solver checks the centred coordinates before increasing precision. A scale
+violation or flagged triangles covering at least 1% of a component by count
+select double precision coordinates. These thresholds are empirical.
+
+With double precision coordinates the solver computes incident phases and
+accumulates receiver products in double precision. Rigid direct solves
+also check for slender triangles and small gaps. The solver flags a
+triangle of area S if it fails the aspect ratio test above or an opposing
+centroid lies within √(2S)/16 of its centroid. For Burton-Miller the
+distance is measured to the closest point on the triangle. This catches
+staggered panels where the opposing centroid lies close to a quadrature
+point. The precision check also runs with an explicit integration rule.
+If at least 1% of a component is flagged, the solver uses a complex128
+matrix and saves complex128 receiver rows. Burton-Miller also uses double
+precision for a single pair within √(2S)/16 if its separation is less
+than 1/32 of the target triangle's shortest altitude, at any angle.
+Other single precision solves keep complex64 matrix entries and rows.
+These empirical tests do not bound the pressure error near a resonance.
+
+For promoted receiver solves with active CHIEF rows, the GPU can use
+the QR refinement below without keeping two matrices. It computes the
+products A Z and Aᴴ(A Z) from the same block of double precision entries.
+This requires at least 1,280 elements and enough workspace for a block.
+If the residual test fails, the solver discards the single precision
+factors, assembles the full double precision matrix and factors it again.
+The memory estimate allows for this retry.
 
 ### Mixed precision adjoint solves
 
@@ -388,21 +506,79 @@ same discrete system without forming it. A = [½I + M; M_c] has m = N + N_c rows
 minimum-norm solutions of Aᴴ w_r = t_rᴴ (A has full column rank, so the system is consistent, and (t A⁺)ᴴ =
 A (AᴴA)⁻¹ tᴴ lies in the range of A). Both are solved by LSQR (Paige & Saunders 1982), which needs only products
 with A and Aᴴ. Without CHIEF rows, or by choice (below), the square CBIE C = ½I + M is solved by restarted GMRES
-instead: C x = b per direction, Cᴴ w_r = t_rᴴ per receiver (restart length within `budget_mb`, 10 to 60). The k
-right-hand sides of a solve (the R receiver rows, or a block of directions) iterate in lockstep so that each product
-serves all of them; converged columns drop out of the products.
+instead. The equations are C x = b per direction and Cᴴ w_r = t_rᴴ per receiver.
+Within a block, the right-hand sides share each matrix product. GMRES drops
+converged columns at the next restart.
 
-**Products on the fly.** Each product evaluates the entries again, exactly as the assembly does (solid angle,
-1/3/7-point remainder, zero self term plus ½). The GPU computes A X with one thread per row and Aᴴ Y with
+GMRES stores the basis vectors for each right-hand side in consecutive rows.
+Each of the two Gram-Schmidt passes projects the new vector onto these rows
+without copying the full basis. The CPU uses batched matrix products. On the
+GPU, threads sum the projections in parallel across rows and right-hand sides.
+The solver recomputes the residual with the original operator at each restart.
+
+The restart length ranges from 10 to 60 steps, limited by the remaining
+iteration count. If the bases for all receivers would exceed `budget_mb`,
+GMRES processes consecutive blocks of receivers, with at least one receiver
+per block. On the GPU the solver can shorten a block to avoid an extra pass
+over the mesh. A single basis at the minimum restart length can exceed a
+very small budget.
+
+At each restart in full precision, GMRES checks the reduction in residual
+against the progress needed to meet the tolerance within the iteration limit.
+If progress is slow, it can use fewer columns and keep a longer basis for
+each one. The current solutions and iteration counts carry over. The time
+estimate uses the initial block sizes, so it can miss the additional products
+in these longer cycles.
+
+**Products on the fly.** The iterative solver evaluates entries in blocks using the
+same integration as the direct solver (solid angle, 1/3/7-point remainder, zero self
+term plus ½). The GPU computes A X with one thread per row and Aᴴ Y with
 one thread per element. Each thread sums in chunks of 64 terms to limit rounding error. In single precision
-with the default integration, CuPy compiles a kernel for each of 8, 9, 16 and 17 active columns on first use
-and caches it. This lets 17 columns share one evaluation of each entry. Other configurations use passes of
-up to 16 columns.
+with the default integration, CuPy compiles and caches kernels for blocks
+of 8, 9, 16 and 17 columns. For example, 33 active columns use one pass of
+17 and one of 16. Other configurations use up to 16 columns per pass.
 
-On the CPU, with Numba installed, each thread fills a tile of up to 64 rows (Aᴴ Y uses 64 conjugated columns)
-with compiled code and multiplies it by BLAS. Without Numba, row tiles are assembled with NumPy,
-multiplied and discarded. A product costs m N entry evaluations per pass plus m N k multiply-adds and
-O((m + N) k) memory. Receivers per direction (p = p_inc − M p) are products too.
+With Numba, each CPU thread fills a tile of up to 64 rows or conjugated
+columns and calls BLAS. Without Numba, NumPy assembles one row block at a
+time. For k < N it computes Aᴴ Y as the conjugate of Aᵀ conj(Y), so the
+temporary copy has k columns. An independent product evaluates m N entries
+per pass and performs m N k multiply-adds.
+
+For rigid systems, double precision LSQR can reuse a row block for two
+consecutive products with analytic or near integration. With u = A x − α v,
+each block supplies part of u and the corresponding contribution to Aᴴ u.
+The solver sums the contributions and divides
+both vectors by the column norms of u. In an adjoint solve, the second product
+starts the next iteration. Once the receiver rows meet the stopping criteria,
+LSQR skips the next pair of products. If a block does not fit, the products
+run separately and the solver skips the last basis update. The product count
+includes checks against the original equations.
+
+On the CPU this requires Numba, at least 1,024 elements and room for the
+partial sums and at least eight rows per worker. When all workers can use
+64-row blocks, they retain as many complete blocks as fit for later
+iterations. The total is limited to half the surface rows and the space
+left in `budget_mb` after reserving work arrays and contiguous copies of the
+inputs. The blocks belong to one solve at one frequency. Converged columns
+drop out without changing the row partition. Near corrections and CHIEF
+weights are applied at each step.
+
+With `dyn_quad=3`, the paired CPU products can evaluate the sine and cosine
+at the first quadrature point and use angle addition for the other two.
+The distance between two quadrature points bounds the difference in their
+distances to any target. At each frequency the solver multiplies the largest
+separation from the first point by the wavenumber. If the result exceeds
+1/8 radian or leaves too little room for rounding, the solver evaluates
+each phase separately. The small phase differences use Taylor polynomials
+of degree nine for the sine and ten for the cosine.
+
+On the GPU, LSQR reuses a block immediately and releases it before the next
+iteration. The minimum is 512 rows for 1,280 to 4,095 elements and 256 rows
+for larger systems. The maximum is 1,024 rows. For k columns and r rows the
+workspace estimate is 16 [(N + 1) k + r (N + 2k + 2)] bytes, excluding the
+two output arrays. The command line also uses the active GPU's streaming
+multiprocessor count to estimate partial sums for separate products. Supply
+that count as `gpu_multiprocessors` when calling `estimate_cost` directly.
 
 For impedance boundaries, the compiled CPU kernel shares distances and trigonometric
 values between the two layers. At each frequency it caches the near entries of V for
@@ -420,13 +596,172 @@ rows (10⁻⁵ to 10⁻³ of ‖b‖), so LSQR per direction stops on the normal
 The least-squares test in SciPy's `lsqr` compares ‖Bᴴ r‖ with atol ‖B‖ ‖r‖.
 The two tests can stop at different iterations. The square CBIE
 (no CHIEF points) and the solve per receiver are consistent and stop on ‖b − B y‖ / ‖b‖ ≤ tol. Both are LSQR's
-recurrence estimates (no extra product). Single-precision products level the true residual off near 10⁻⁶: smaller
-tolerances need `--precision double`.
+recurrence estimates. Single precision products can leave a residual near
+10⁻⁶ even when the estimate is smaller.
+
+For rigid bodies, double precision LSQR with `tol < 1e-5` checks the
+original equations when CHIEF points are active or the square system
+has closely spaced opposing panels. Each receiver row must satisfy
+‖w A − t‖ ≤ tol ‖t‖. Each incident direction must satisfy
+‖Aᴴ(Ax − b)‖ ≤ tol ‖Aᴴb‖ with active CHIEF points or
+‖Ax − b‖ ≤ tol ‖b‖ for a square system. A zero reference norm gives
+an absolute test. Columns that miss the limit keep iterating within
+the original iteration budget. `solver_equation_residual` records the
+largest relative or absolute residual. With `check_pressure=True`,
+the separate pressure and row limits apply instead.
+
+**Initial receiver solutions.** With `reuse_adjoint=True`, the solver
+retains up to three vectors per receiver in double precision. The storage
+limit is `budget_mb`. For a constant frequency step, let v₁ be the most
+recent vector and v₂ and v₃ the preceding ones. The prediction is v₁,
+2v₁ − v₂ or 3(v₁ − v₂) + v₃, depending on the number available.
+
+GMRES retains the receiver solution w. In LSQR with CHIEF points, the
+minimum-norm solution of Aᴴw = tᴴ lies in the column space of A.
+Reusing w directly can leave a component in the null space of the new
+Aᴴ even at zero residual. LSQR tracks y such that w = Ay by applying
+the same rotations to the vectors before multiplication by A. It
+retains y and multiplies the prediction by A at the new frequency.
+
+A receiver starts from zero unless the prediction reduces the initial
+residual by more than half. LSQR uses the preconditioned residual and
+scales it by the norm of the original preconditioned right-hand side.
+The product count includes both forming and checking the initial guess.
+
+The thresholds are empirical. A better initial residual can still lead
+to more iterations. If the previous receiver solve took over half of
+`maxiter`, the next one starts independently. The solver stops predicting
+on the current grid after a rejected guess or if the cost in products
+exceeds that of the first independent solve. While the history fills,
+the cost comparison excludes one product per GMRES block or two for LSQR. Very short
+independent solves can skip prediction altogether.
+
+A new mesh, a change of spacing, impedance or CHIEF weight, a switch
+between methods, a failed check or a gap in the computed indices clears the history.
+Each run starts independently, including after a pause. No solution is
+carried across zero frequency.
+
+**Pressure accuracy.** A small residual relative to the incident field
+can hide a large pressure error at a microphone, especially where the
+incident and scattered fields nearly cancel. GMRES and LSQR limit the
+relative residual target to 10⁻⁷ in double and mixed precision.
+A tighter user tolerance still applies.
+
+**Single precision GMRES.** The relative residual target is at most 10⁻⁶.
+
+For a single precision solve per direction, let p be the smallest pressure magnitude among
+the requested receivers for one direction, x the boundary solution,
+b the incident field at the surface centroids and r the relative residual.
+The solver checks that direction again when
+
+    4 max(‖b‖₂, ‖x‖₂) max(r, ε) ≥ 10⁻⁵ + 10⁻³ p
+
+where ε is single precision machine epsilon. The factor of four is empirical.
+This test can miss errors and can also select accurate solutions. Two
+consecutive restarts with an optimistic convergence estimate also trigger
+a correction if there are iterations left.
+
+A receiver row w can be applied to directions outside the current grid.
+Its check therefore uses the row itself. The solver selects a row when
+‖w‖₂ > 4 max(1, ‖t‖₂), where t is the corresponding receiver functional,
+or when two restarts overestimate convergence. This threshold is empirical.
+
+A correction starts from the current solution. It recomputes the residual
+using the original geometry and any boundary impedance in double precision.
+The basis products can still use single precision. GMRES discards an initial column whose
+residual is at least as large as the residual at zero. The original iteration
+limit covers both stages.
+
+Let h be the square root of twice the mean triangle area. A point source
+less than 2h from a surface centroid always triggers a second check in
+single precision GMRES. For these sources let B be the largest incident
+magnitude at a centroid. The relative tolerance for corrections and
+for double and mixed precision solves is at most
+min(10⁻¹⁰, max(10⁻¹³, 10⁻⁵ / (4 B))). For plane waves and more distant
+sources the correction uses at most 10⁻¹⁰ per direction or 10⁻⁸ per receiver.
+Check mesh resolution separately when a source is close to the body.
+
+Single precision GMRES receiver solves compute plane-wave phases in double
+precision. At frequencies with corrected rows the solver also sums their
+contributions in double precision. The recorded residual is measured
+before rounding the rows to complex64. It does not bound pressure errors
+at new directions.
+
+**Near-field inverse gain.** On rigid bodies, the solver can test how much
+the inverse of the near-field preconditioner P amplifies two fixed vectors of
+random signs. The larger value of ‖P⁻¹q‖₂ / ‖q‖₂ is a diagnostic. It can miss
+sensitive directions. Inverting the diagonal alone would give a gain of 2.
+
+**GMRES on closely spaced surfaces.** For panels whose normals differ by more
+than 150 degrees, the solver measures the distance from one centroid to the
+other triangle. This search uses each triangle's size. The near-field matrix
+uses the mean edge length and can miss a pair of large, staggered panels.
+
+A distance below √(area / π) triggers the inverse gain test. GMRES tightens
+the tolerance if the gain exceeds 4 or if at least 1% of a shell's triangles
+have an opposing centroid within √(2 area) / 16. The second test also applies
+with an explicit integration rule. The residual limit is then min(tol, 10⁻¹⁰)
+per direction or min(tol, 10⁻⁸) per receiver. Mixed precision uses double
+precision throughout that frequency. Single precision leaves it incomplete.
+
+For a gap between facing panels and a gain above 4, the solver refactors the
+rigid near field before computing pressures. It omits off-diagonal entries
+of magnitude at most 0.01 from the preconditioner and allows more fill during
+elimination. The drop tolerance is 10⁻⁴. The fill factor is the original entry
+count divided by the retained count, capped at 4. If the factorization fails,
+the solver restores the original preconditioner. The boundary equation,
+residual check and iteration limit are unchanged.
+
+**Point sources and LSQR.** If any source lies less than 2h from a
+centroid, LSQR uses the near-source tolerance above. The solver then
+runs the entire sweep in double precision even if single precision was
+requested. This applies to `krylov="lsqr"` and to `krylov="auto"` with
+available CHIEF points. A large incident pressure near the source can
+otherwise mask a weak response at a distant microphone.
+
+**LSQR on rigid bodies.** With active CHIEF points, LSQR tests the inverse
+gain when solving only per direction or only per receiver. With no active
+CHIEF points, the system is square. This includes zero CHIEF weight.
+Automatic selection uses GMRES on the square system. Selecting LSQR
+explicitly on closely spaced opposing panels enables the inverse gain
+test even on a square system.
+
+In single precision the target for either solve is
+min(tol, max(10⁻⁶, tol / 10)), giving 10⁻⁶ at the default `tol=1e-5`.
+A gain above 4 leaves the frequency incomplete in single precision.
+In double precision a gain above 4 clears the receiver history and
+changes the preconditioner as follows.
+
+- With active CHIEF points the solver compares P with the shifted
+  factorization described below and keeps the one with lower gain.
+  The target is at most 10⁻¹³ per direction or 10⁻¹⁰ per receiver.
+- For a square system the solver retains the original diagonal and
+  refactors with a drop tolerance of 10⁻⁴ and a fill factor of 2.
+  If this fails, it restores P. The target is at most 10⁻¹⁰ in either
+  direction.
+
+The iteration limit stays the same. When the gain exceeds 4, a solve
+without `check_pressure` must also satisfy the original equations.
+
+| Solve | Relative residual | Double precision limit |
+|---|---|---:|
+| Per direction, active CHIEF points | ‖Aᴴ(Ax − b)‖₂ / ‖Aᴴb‖₂ | 10⁻⁸ |
+| Per direction, square system | ‖Ax − b‖₂ / ‖b‖₂ | 10⁻⁸ |
+| Per receiver | ‖Aᴴw − tᴴ‖₂ / ‖t‖₂ | 10⁻⁵ |
+
+Here w denotes the column of adjoint weights for row t. A zero denominator
+gives an absolute test. If a tighter limit applies, the solver uses the
+smaller of the two. A failed check leaves the frequency incomplete.
+
+The gain threshold can reject usable single precision results. Passing
+the tests gives no bound on the error at a microphone. Use double precision
+and the pressure check to compare both solve directions.
 
 **Pressure check.** A small normal-equation residual can hide error in a solution
 component associated with a small singular value. With `check_pressure=True`,
-the forward and adjoint solves use tolerances min(tol, 10⁻¹⁰) and min(tol, 10⁻⁸).
-The file records both tolerances as `forward_tol` and `adjoint_tol`.
+the forward and adjoint targets are at most min(tol, 10⁻¹⁰) and
+min(tol, 10⁻⁸). The file records the limits for the sweep as `forward_tol`
+and `adjoint_tol`. A tighter target from the square system check still applies.
 For each frequency the solver compares the complex pressures at storage precision
 and takes the maximum over all microphones and directions,
 
@@ -434,7 +769,25 @@ and takes the maximum over all microphones and directions,
 
 Both solves must converge and the maximum must be at most one. The absolute
 term limits the effect of a near-zero pressure. The table keeps the result
-selected by `adjoint`. Both solves can share an error in the operator or mesh.
+selected by `adjoint`. The solver compares each block of directions before
+reusing the output buffer.
+
+In LSQR the adjoint residual estimate refers to the preconditioned equations.
+A small estimate can hide a large error in a receiver row. The pressure check
+therefore applies the original operator once more and requires
+‖w A − t‖₂ / ‖t‖₂ ≤ 10⁻⁵ for each receiver row t and its computed weights w.
+For a zero row it uses the absolute residual. A includes the weighted CHIEF
+equations. These tests do not bound the pressure error against a direct
+solve or account for errors in the mesh.
+
+For a rigid body with CHIEF points, LSQR can meet both residual tolerances
+while the pressures disagree or a receiver row fails this test. The solver spends the remaining
+iteration budget on one retry. It factors S + 0.001j I with an ILU drop
+tolerance of 10⁻⁴ and a fill factor of 2. The shift applies only to the
+preconditioner. Both solves start from zero and use the original boundary
+operator. The retry must pass the same residual and pressure tests. The
+iteration budget is reduced by the maximum number of steps in the first
+attempt. The solver keeps the first solution whenever it passes all tests.
 
 **Preconditioner.** Right preconditioning by an incomplete LU of the near-field matrix S, S_ij = A_ij for elements
 whose centroids are closer than 2 mean edges (about 35 per row) and S_ii = ½ + V_ii d_i
@@ -445,18 +798,36 @@ tolerance 10⁻³, fill factor 1, minimum-degree ordering of S + Sᵀ: factors a
 application moves the k columns to the CPU and back. It cut the iterations by 20-45 % on the gallery star and
 changes nothing on a rigid sphere. Jacobi scaling would do nothing on a rigid body.
 
-**Cost.** Per frequency, with n_it iterations and s = 1 (single) or 2 (double precision):
+**Cost.** For a block of k right-hand sides, let n_it be the iteration count
+and s be 1 in single precision or 2 in double precision.
 
 | | |
 |---|---|
-| time | setup O(N) + n_it × 2 × (m N entry evaluations + m N k multiply-adds + a preconditioner solve O(35 N k)) |
+| LSQR products | two per iteration, each with m N entry evaluations, m N k multiply-adds and a preconditioner solve |
+| GMRES products | one per iteration and one residual check per restart cycle, plus a probe when CHIEF points are present |
 | GPU memory | 16 (3m + 5N) k + 16 s (m + N + R) k bytes (Krylov vectors in double precision, product buffers) + 8 s R (N + m) (receiver rows and W) + the directions evaluated at once (their W b inputs limited by `budget_mb`; with the temporaries of the incident fields about three times that for plane waves); no N² term |
 | RAM | near-field matrix and factors, about 2 kB per 38 entries before factorization |
 
+For a GMRES cycle of up to j steps, add 16 N k (j + 1) bytes for the basis
+and 16 N k bytes for the current vectors during orthogonalization. The
+preconditioner is shared across blocks at the same frequency.
+
+With `reuse_adjoint`, allow 16 R m bytes per previous frequency. GMRES
+uses up to 32 N k additional bytes for the next block. The LSQR estimate
+reserves another 8 arrays of 16 R m bytes for the prediction and recurrence.
+The previous vectors remain in memory during a forward pressure check.
+
+Large field maps can use more memory during receiver evaluation than during
+the boundary solve. The estimate includes receiver coordinates, the incident
+field, the double-layer product and its partial sums or near correction.
+GPU near corrections sum each row in a fixed order for a given block width.
+Different widths can still change the rounding of a sum.
+
 For a locally refined mesh, the number of neighbours can vary widely. The command
 line counts the diagonal and both orientations of each near pair. The estimate
-uses that count for setup, triangular solves and storage. The size of the factors
-also depends on fill during factorization.
+uses that count for setup, triangular solves and storage. For double precision
+LSQR, `nearfield_gb` includes another 20 bytes per entry for a complex value
+and a row index. The actual size depends on fill during factorization.
 
 **Iterations.** They grow with ka (a = half the largest dimension) and near interior resonances; `estimate_cost` and
 the dry run assume 12 + 3 ka per solve at tol = 10⁻⁵ (proportional to log(1/tol)), which fits the gallery star and
@@ -501,7 +872,9 @@ estimate, products, convergence and probe residual (`solver_krylov`, `solver_ite
 With `--solver iterative --precision mixed`, the matrix product in an Arnoldi
 step uses single precision geometry and complex values. The near correction,
 preconditioner, orthogonalization and solution update use double precision.
-The CHIEF probe and any LSQR solve also use double precision.
+The CHIEF probe and any LSQR solve also use double precision. On closely
+spaced surfaces the GMRES checks above can require double precision for
+all products at a frequency.
 
 For each right-hand side, a restart cycle aims to reduce the relative residual
 to the larger of `tol` and one ten-thousandth of its value at the start of the
@@ -511,22 +884,48 @@ nonfinite norm. If any column fails to halve its residual, all remaining
 steps in this block use double precision. The iteration limit still applies.
 Only the recomputed residual determines convergence.
 
-**Direct or iterative.** The direct solver pays one O(N³) factorization and 8 N² bytes, after which receivers and
-directions are cheap; while the matrix fits it is usually as fast or faster, and it gives the CHIEF least-squares
-table at every frequency. The iterative solver needs no N² memory and reaches far larger meshes, but each product still
-costs O(N²) (no fast multipole method), and solving per direction repeats the iterations for every block of
-directions. Burton-Miller is not supported: its hypersingular kernel has no fused product kernel and would cost
-several times more per product.
+**Direct or iterative.** The direct solver factors a dense system at each
+frequency. The factorization costs O(N³) operations. Each complex matrix
+entry takes 8 bytes in single precision or 16 in double precision. The CPU
+uses double precision for the CHIEF factorization even when the input is
+single precision. Use `--dry_run` to include workspace and other arrays.
+
+The iterative solver avoids storing the full matrix. Each product still
+costs O(N²) operations. The number of iterations depends on the geometry,
+frequency and tolerance. For large meshes, compare both solvers at a few
+frequencies where the direct solve fits in memory. Solving per direction
+repeats the iterations for every block of directions. Burton-Miller
+requires the direct solver.
 
 ## Burton-Miller (experimental option)
 
-`--formulation burton-miller` (`solve_table(..., formulation="burton-miller")`) replaces CHIEF by the
-Burton-Miller combination of the CBIE with the normal-derivative equation N p = ∂p_inc/∂n,
+`--formulation burton-miller` (`solve_table(..., formulation="burton-miller")`)
+combines the CBIE and its normal derivative without interior points.
+For positive wavenumbers k, the equation at each centroid is
 
-    (½ I + M) p + α N p = p_inc + α ∂p_inc/∂n,        α = -j/k,        (N p)(x) = ∂/∂n_x (M p)(x),
+    (½ I + M) p + α N p = p_inc + α ∂p_inc/∂n,      (N p)(x) = ∂/∂n_x (M p)(x).
 
-which is uniquely solvable at every frequency without interior points (square system, LU). With constant elements
-the hypersingular operator N is collocated at the centroids:
+The usual coefficient −j/k grows without bound at low frequencies.
+It can amplify discretization errors even in double precision, especially
+for a nearby point source. For background see [Kreuzer (2024)](https://arxiv.org/abs/2405.10722).
+Here each closed surface has its own length L, the diameter of a sphere
+of the same area S. A large body then leaves the coefficient on a nearby
+small body unchanged. The solver uses the following rule on both sides
+of the equation, with L measured in metres.
+
+    L = √(S/π),     γ = min(1, (kL)²),     α = −j γ/k.
+
+For kL ≥ 1 this gives −j/k. Below this threshold α tends to zero with k.
+At zero frequency the point-source problem uses the conventional equation.
+The choice of L is empirical. For thin walls and cavities, check convergence
+on a finer mesh, particularly around resonances.
+
+The solver computes the incident field once per block of directions.
+For a plane wave with direction d towards the source, the right-hand side
+is (1 + γ nᵀd) p_inc. For a point source at s with r = |x − s|, it is
+[1 + γ (j/(kr) − 1) (x − s)ᵀn/r] p_inc.
+
+With constant elements the hypersingular operator N is collocated at the centroids:
 
 * static part, exactly: ∂/∂n_x [Ω_j(x)/4π] = n_x·∇Ω_j(x)/4π. The gradient of the solid angle of a triangle is a sum
   over its edges, (u₁×u₂)(|u₁|+|u₂|) / (|u₁||u₂|(|u₁||u₂| + u₁·u₂)) with u the vectors from x to the edge ends (the
@@ -537,7 +936,20 @@ the hypersingular operator N is collocated at the centroids:
   f = (z-1)e^z + 1, z = -jkr, 7-point rule. Both A and B behave like -k²/(8πr); on the element itself the 1/r part
   is integrated analytically (∫ dS/r from the centroid, a sum over the edges) and the bounded rest numerically.
 
-Comparison with the default on the gallery, both against bempp-cl
+With `--integration near`, neighbouring triangles receive a correction
+to the leading dynamic term of N as well as M. Write h = (x - y)ᵀn_y
+and r = |x - y|. The term in N is
+
+    -k²/(8π) ∂/∂n_x [h ∫ dS/r].
+
+The solver replaces the seven-point estimate of this derivative by the
+integral evaluated from the triangle edges. Both corrections use the
+same distance weights and the same pairs of triangles. The coefficients
+are computed once per mesh and multiplied by k² at each frequency.
+The diagonal still uses the self integral above.
+
+The original gallery comparison used α = −j/k throughout. Both solvers
+were compared with bempp-cl
 (examples/crosscheck_bempp/formulations.py, results_formulations.json):
 
 | | default (CBIE + CHIEF; CBIE alone for the bottle and the pipe, which have no room for CHIEF points) | Burton-Miller |
@@ -555,6 +967,52 @@ at the peak); bempp-cl uses Burton-Miller with piecewise-linear elements and Gal
 show it. Which ingredient causes the damping was not isolated. CBIE + CHIEF therefore remains the default.
 Burton-Miller is kept for thick bodies at high ka, where CHIEF points may fall on nodal surfaces of an interior
 mode: if CHIEF results look suspicious at some frequencies, solving with both formulations is a quick check.
+
+## Vented housings
+
+`simulate_vented` closes the port with a virtual plane and couples the
+exterior boundary integral to the two air columns inside the housing.
+The opening remains acoustically connected to the exterior. The bounding
+box gives a lower bound on the first interior Dirichlet frequency of the
+closed exterior surface. The solver stays below this bound.
+
+On each polygonal cross section, quadratic triangular finite elements
+give the transverse Neumann eigenvalues λ and mass-normalized modes.
+For each mode the pressure along the vertical axis satisfies
+
+    p″ = γ² p,     γ² = λ − k².
+
+Let w and g be the upward pressure derivatives at the bottom and top
+of the port. Over a length L, the bottom and top pressures are
+
+    p_bottom = B g − D w,     p_top = D g − B w,
+    D = coth(γ L)/γ,          B = csch(γ L)/γ.
+
+Each coefficient acts on one mode. To apply it to the aperture,
+project the piecewise constant derivative onto the modes and average
+the resulting pressure over each triangle. The projection uses the
+triangle areas. For the cavity, the floor derivative is zero. Let C
+denote the corresponding D for the cavity depth, restricted to the
+opening. Pressure continuity gives (C + D) w = B g.
+
+Near a pole of an isolated section the solver retains its modal
+amplitude in the interface system. For a port pole, let s be the sign
+of cos(Im(γ) L). The finite difference B − s D can be evaluated using
+exp(−γ L) without subtracting the two large coefficients. At low
+frequencies the uniform pressure for a given derivative grows as
+1/k². When k times the larger column height is below 10⁻³, the
+solver instead prescribes the top pressure and solves for the two
+derivatives. The plane-wave solution at zero frequency is one.
+
+The virtual plane contributes M p_top + V g to the exterior equation,
+where M is the negative double layer and V the single layer. The
+principal value of M vanishes between coplanar points. On the opening,
+the remaining surface limit is p_top / 2. The solver averages the
+equation over each aperture triangle and evaluates the same exterior
+representation at the flush microphones. It checks the interface
+residual, area-weighted reciprocity and the adjoint receiver rows.
+These algebraic checks do not measure discretization error near the rim
+or the shift of a resonance under refinement.
 
 ## Accuracy guidelines
 
@@ -652,27 +1110,43 @@ Check the rest of the surface separately.
 
 ## Memory and time
 
-Dense matrices: memory ~ N² × 8 bytes on the GPU (A, factorized in place), ~ N² × 40 bytes on the CPU (A in single, A
-and AᴴA in double). Time per frequency grows as N³ (factorization) + R·N·D for R receivers and D directions (N²·D when
-solving per direction). Memory for N elements with CHIEF points (single precision): GPU about 0.7 GB + 8 bytes × N²,
-CPU about 0.5 GB + 40 bytes × N², or the block of directions if that is larger (below); Burton-Miller needs 8
-bytes × N² more on the GPU (`estimate_cost`, validation.md#performance). 24,300 elements take 5.1 GB.
+With N elements and p CHIEF points, A has M = N + p rows. The GPU factors
+A in place using 8 M N bytes in single precision. On the CPU the boundary
+LU and the two factors U and H occupy 16 (M N + p²) bytes, excluding
+workspace and pivots. If this approach fails the conditioning check, the
+CPU releases those arrays before rebuilding A for pivoted QR. For sizes
+that use the normal equations, A and AᴴA occupy 16 M N + 16 N² bytes.
+Conversion from single precision uses up to 64 temporary columns.
+Without CHIEF points the CPU factors A in place. Burton-Miller assembly
+adds the hypersingular term directly to A. On the GPU one thread evaluates
+all seven quadrature points of an off-diagonal entry. The diagonal is
+computed separately.
+The factorization takes O(N³) work per frequency.
+Evaluating D directions at R receivers adds O(R N D) work with the adjoint
+or O(N² D) for a solve per direction. See [resource estimates](validation.md#performance).
 
-The solve per receiver has two phases that never hold their arrays at the same time: the matrix phase (the system
-matrix 8 M N bytes for M = N + N_c rows, the QR workspace, the receiver rows) and the direction phase (W, R × M, and
-the incident fields of a block of B = `doa_chunk` directions with their temporaries). `solve_table` frees the
-factorization, and on the GPU returns it to the device, before the directions; otherwise CuPy's memory pool keeps the
-matrix block, which the fields can reuse only in pieces that fit, and the two phases partly add up. The peak is
-therefore the larger phase. The fields take about 24 bytes × N B for plane waves in single precision and about
-104 bytes × N B for point sources, whose differences, distances and phases are computed in double precision so that
-r − r₀ keeps its digits for distant sources (88 bytes of arrays, the rest pieces of the pool). The direction phase
-of point sources exceeds the matrix phase when 104 B > 8 M, i.e. for blocks of more than about N / 13 sources:
-`--doa_chunk` sets that block and does not change the table. Solving per direction keeps the factorization, the
-right-hand sides and the fields together, so they add up.
+On the GPU the solve per receiver has two phases. The first holds the
+system matrix, QR workspace and receiver rows. Then `solve_table` releases
+the factors and returns their storage to the device. The second phase holds
+the R × M matrix W and the incident fields for B = `doa_chunk` directions
+with their temporary arrays. The larger phase determines the peak.
+Plane waves take about 24 bytes × N B in single precision. For point
+sources the GPU computes each distance and phase in double precision
+and writes one complex value per pair, 8 or 16 bytes × N B. It stores
+coordinates and source radii separately. To retain phase for a distant
+source s, the kernel evaluates the path difference at x as
 
-Point sources also cost time that grows with N D: their fields (in double precision, at every frequency) and, once
-per table, a ray cast per source against the triangles that checks that no source lies inside the body. With many
-sources and few elements these dominate (validation.md#accuracy-of-the-resource-estimate).
+    |x − s| − |s| = (xᵀx − 2 xᵀs) / (|x − s| + |s|).
+
+`--doa_chunk` sets B. The last digits of the pressure can change with
+the block size because matrix products can sum terms in a different
+order. Solving per direction keeps the factorization, right-hand sides
+and receiver rows in memory together.
+
+Evaluating the incident fields costs O(N D) work per frequency. The
+solver checks source positions once per table. It skips the interior
+test for sources outside the bounding box. See the
+[resource estimates](validation.md#accuracy-of-the-resource-estimate).
 
 The iterative solver (above) needs no N² memory but still O(N²) time per product. Large
 bodies at high frequencies need fast multipole methods (e.g. NumCalc in Mesh2HRTF), which this package does not
