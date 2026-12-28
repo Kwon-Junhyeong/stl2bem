@@ -856,7 +856,18 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None, basi
             jc = int(steps[c])
             if jc:
                 try:
-                    y = np.linalg.solve(np.triu(H[:jc, :jc, c]), g[:jc, c])
+                    R = np.triu(H[:jc, :jc, c])
+                    rhs = g[:jc, c]
+                    # Some complex solves square the pivot during division.
+                    # Rescale extreme rows by powers of two before back substitution.
+                    exponent = np.frexp(np.abs(R.diagonal()))[1]
+                    extreme = np.abs(exponent) > 500
+                    if extreme.any():
+                        shift = np.where(extreme, -exponent, 0)
+                        factor = np.ldexp(1., np.clip(shift, -1022, 1022))
+                        R *= factor[:, None]
+                        rhs = rhs * factor
+                    y = np.linalg.solve(R, rhs)
                 except np.linalg.LinAlgError:
                     if inner is None:
                         raise
