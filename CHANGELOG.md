@@ -30,6 +30,8 @@
 - `Backend.lstsq_solve` retains fractional solutions for integer inputs.
   `interior_dirichlet_ka` searches for all requested sphere resonances.
 - `stl2bem-prep` rejects an output path that points to an input mesh.
+  The solver checks for input and output files that share a path or
+  point to the same file. SOFA export protects the input pressure table.
   The pad example checks for existing output files before writing.
 - SOFA comments distinguish free-field responses from scattering results.
 
