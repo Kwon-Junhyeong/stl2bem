@@ -1153,3 +1153,23 @@ def test_boundary_geometry_budget():
     el._cache_boundary = True
     double_layer(2., el.centroids, el, np.complex128, exclude_self=True, budget_mb=.1)
     assert el._boundary_geometry is None
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8])
+def test_sphere_roots_at_integer_limit(dtype):
+    from stl2bem.analytic import interior_dirichlet_ka
+
+    last = np.iinfo(dtype).max
+    roots = interior_dirichlet_ka(dtype(last), dtype(2))
+    orders = np.bincount([n for _, n in roots])
+    np.testing.assert_array_equal(orders, np.full(last + 1, 2))
+
+
+@pytest.mark.parametrize("bad", [-1, 1.5, True, np.bool_(False)])
+def test_sphere_root_counts(bad):
+    from stl2bem.analytic import interior_dirichlet_ka
+
+    with pytest.raises(ValueError, match="n_max"):
+        interior_dirichlet_ka(bad, 1)
+    with pytest.raises(ValueError, match="count"):
+        interior_dirichlet_ka(1, bad)

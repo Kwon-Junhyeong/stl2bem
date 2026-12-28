@@ -497,3 +497,20 @@ def test_quadrature_count_in_memory_estimate(dtype):
                              budget_mb=256, dyn_quad=q)["memory_gb"]
 
     assert memory(dtype(1)) == memory(1)
+
+
+@pytest.mark.parametrize("solver", ["direct", "iterative"])
+@pytest.mark.parametrize("dtype, pairs", [(np.int8, 100), (np.uint16, 4000)])
+def test_small_integer_cost_inputs(solver, dtype, pairs):
+    def cost(cast):
+        return estimate_cost(80, 3, 10, 200, 3, 10, n_free=cast(1), itemsize=16, gpu=False,
+                             integration="near", correction_nnz=cast(pairs), solver=solver,
+                             krylov="gmres", maxiter=cast(10), nearfield_nnz=cast(pairs))
+
+    assert cost(dtype) == cost(int)
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1.9, True, np.bool_(True)])
+def test_cost_rejects_invalid_iteration_limit(limit):
+    with pytest.raises(ValueError, match="maxiter"):
+        estimate_cost(80, 2, 8, 2, 3, 8, solver="iterative", maxiter=limit)
