@@ -404,7 +404,7 @@ double-precision CPU tests in v0.2.1, the saved results from the per-microphone 
 less than 10⁻⁹ of the largest reference magnitude. In a 1 kHz benchmark on a box with 8 microphones, the default
 solver reduced time per frequency by factors of about 7–17 on the GPU and 5–19 on the CPU compared with v0.1.1. Both
 backends were profiled with 4,800 and 7,500 triangles, and the GPU was also profiled with 10,800. Each mesh was tested
-with 6,840 and 65,160 plane-wave directions. The hardware was an RTX 4060 Ti and an Intel Core i5-13500 (20 threads).
+with 6,840 and 65,160 plane-wave directions.
 See the [solver validation](docs/validation.md#performance) and
 [timing profiles](examples/benchmark/profile.json).
 
