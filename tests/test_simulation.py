@@ -157,6 +157,11 @@ def test_misplaced_microphone_input_order(device, tmp_path, mode, advice):
     assert "microphone 2 at CAD coordinates (23, -11, 20) m " in message
     assert "limit 50 mm" in message and "Check the coordinates and units" in message
     assert advice in message and "19.99" not in message
+    with pytest.raises(ValueError) as error:
+        bem.inspect_microphones(body, mics, units="mm", mic_units="m", receivers=mode)
+    message = str(error.value)
+    assert "--" not in message
+    assert ('receivers="field"' if mode == "surface" else "max_receiver_dist") in message
     assert not path.exists()
 
 
