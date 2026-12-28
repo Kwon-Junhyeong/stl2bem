@@ -1,10 +1,12 @@
 """Microphone responses at stored frequencies and source angles."""
+import warnings
+
 import numpy as np
 import pytest
 
 from stl2bem import (Table, compare_tables, direction_grid, join_frequencies, load_table,
                      write_free_field)
-from stl2bem.analysis import free_field
+from stl2bem.analysis import doa_error, free_field
 
 
 def test_angles_and_channel_order(tmp_path):
@@ -34,6 +36,60 @@ def test_source_range(tmp_path):
     with pytest.raises(ValueError, match="Nearest distance.*0.5 m"):
         t.response(500, az, distance=.4)
     np.testing.assert_array_equal(t.response(500, az, distance=1), t.p[:, 1, 0])
+    np.testing.assert_array_equal(t.spectrum(az, distance=1), t.p[:, 1, :])
+    with pytest.raises(ValueError, match="Specify distance"):
+        t.spectrum(az)
+    with pytest.raises(ValueError, match="Nearest distance"):
+        t.spectrum(az, distance=.4)
+
+
+def test_spectrum_preserves_both_axes(tmp_path):
+    path = tmp_path / "array.h5"
+    grid = direction_grid([0, 270], [-20, 0, 90])
+    write_free_field([[.04, 0, 0], [0, .05, 0]], grid, [0, 500, 2000], path, verbose=False)
+    t = load_table(path, receivers=[1, 0]).select(freqs=[2, 0, 1, 2])
+    spectrum = t.spectrum(-90, -20)
+    assert spectrum.shape == (2, 4) and spectrum.dtype == t.p.dtype
+    np.testing.assert_array_equal(spectrum, t.p[:, 3, :])
+    for i, hz in enumerate(t.freqs):
+        np.testing.assert_array_equal(spectrum[:, i], t.response(hz, -90, -20))
+    np.testing.assert_array_equal(t.spectrum(120, 90), t.p[:, 2, :])
+    with pytest.raises(ValueError, match="Nearest direction"):
+        t.spectrum(45)
+    with pytest.raises(ValueError, match="only to point sources"):
+        t.spectrum(0, distance=1)
+    with pytest.raises(ValueError, match="no frequencies"):
+        t.select(freqs=[]).spectrum(0)
+    t.p[0, 5, 2] += 1j
+    with pytest.raises(ValueError, match="duplicate"):
+        t.spectrum(0, 90)
+    np.testing.assert_array_equal(t.response(2000, 0, 90), t.p[:, 2, 0])
+
+
+@pytest.mark.parametrize("method", ["srp-phat", "music"])
+def test_permuted_microphones(method):
+    mics = np.array([[.025, 0, 0], [-.025, 0, 0], [0, .04, 0]])
+    grid = Table(None, direction_grid([0, 90, 180, 270]), np.array([500, 1000, 2000]), mics)
+    truth = free_field(grid)
+    for model in (truth.select(receivers=[1, 0, 2]),
+                  free_field(grid, positions=mics[[1, 0, 2]].astype(np.float32))):
+        with pytest.warns(UserWarning, match="channel order"):
+            result = doa_error(truth, model, method=method)
+        np.testing.assert_allclose(result["angle"], [180, 0, 180, 0], atol=1e-12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        np.testing.assert_allclose(doa_error(truth, truth, method=method)["angle"], 0)
+        moved = mics[[1, 0, 2]] + [.8e-6, .8e-6, 0]
+        doa_error(truth, free_field(grid, positions=moved), method=method)
+
+
+def test_ambiguous_microphone_positions():
+    mics = np.array([[.025, 0, 0], [.025, 0, .5e-6], [0, .04, 0]])
+    grid = Table(None, direction_grid([0, 180]), np.array([500]), mics)
+    truth = free_field(grid)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        doa_error(truth, truth.select(receivers=[2, 1, 0]))
 
 
 @pytest.mark.parametrize("radius, dtype", [(.5, np.float32), (.3, np.float32), (.3, float)])
@@ -191,6 +247,8 @@ def test_level_and_duplicate_frequencies():
     t.p[0, 0, 2] = 1
     with pytest.raises(ValueError, match="duplicate"):
         t.response(500, 0)
+    with pytest.raises(ValueError, match="duplicate"):
+        t.spectrum(0)
 
 
 def test_plane_wave_arrival_times():
