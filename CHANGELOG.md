@@ -6,8 +6,16 @@
 
 - `rigid_sphere_point` accepts receivers at or beyond the source radius.
 
+### Changed
+
+- `surface_receivers` shares the correction across nearby triangles on a
+  flat face by default. Use `--no_resolve_seams` to restrict it to touching
+  triangles.
+
 ### Fixed
 
+- `surface_receivers` accounts for rounding at binary STL edges and vertices,
+  including after mesh refinement. It rejects offsets that cross another wall.
 - `rigid_sphere` and `rigid_sphere_point` handle zero frequency, including
   the static scattered field of a point source.
 

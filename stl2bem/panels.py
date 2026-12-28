@@ -13,8 +13,22 @@ from typing import NamedTuple
 
 import numpy as np
 
-from ._inputs import coordinates
+from ._inputs import ReceiverError, coordinates, surface_vertices
 from ._metadata import file_label
+
+
+def _mic_row(fields, label):
+    """Read three coordinates from a text line or a JSON array."""
+    try:
+        if (not isinstance(fields, list) or len(fields) != 3
+                or any(isinstance(v, bool) for v in fields)):
+            raise ValueError
+        xyz = tuple(map(float, fields))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{label}: expected x, y, z") from None
+    if not np.isfinite(xyz).all():
+        raise ValueError(f"{label}: coordinates must be finite")
+    return xyz
 
 
 def load_mic_positions(path: str | Path, scale: float = 1.0,
@@ -47,11 +61,19 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
         If a microphone row does not contain three finite coordinates.
     """
     path = Path(path)
+    label = file_label(path)
+    rows = []
     if path.suffix.lower() == ".json":
-        obj = json.loads(path.read_text())
-        pts = np.asarray(obj["mics"] if isinstance(obj, dict) else obj, dtype=np.float64)
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8-sig"))
+        except ValueError as exc:
+            raise ValueError(f"{label}: invalid JSON ({exc})") from None
+        data = obj.get("mics") if isinstance(obj, dict) else obj
+        if not isinstance(data, list):
+            raise ValueError(f'{label}: expected a JSON array or an object with a "mics" array')
+        for number, fields in enumerate(data, 1):
+            rows.append(_mic_row(fields, f"{label} microphone {number}"))
     else:
-        rows = []
         header = True
         for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
             line = line.strip()
@@ -62,21 +84,14 @@ def load_mic_positions(path: str | Path, scale: float = 1.0,
                 header = False
                 continue
             header = False
-            try:
-                x, y, z = map(float, fields)
-            except ValueError:
-                raise ValueError(f"{file_label(path)} line {number}: expected x, y, z") from None
-            if not np.isfinite([x, y, z]).all():
-                raise ValueError(f"{file_label(path)} line {number}: coordinates must be finite")
-            rows.append((x, y, z))
-        pts = np.asarray(rows, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) == 0:
-        raise ValueError(f"could not read microphone positions from {file_label(path)}")
-    pts = pts * scale
+            rows.append(_mic_row(fields, f"{label} line {number}"))
+    if not rows:
+        raise ValueError(f"could not read microphone positions from {label}")
+    pts = np.asarray(rows, dtype=np.float64) * scale
     if shift is not None:
         pts = pts - shift
     if not np.isfinite(pts).all():
-        raise ValueError(f"{file_label(path)}: microphone coordinates must be finite")
+        raise ValueError(f"{label}: microphone coordinates must be finite")
     return pts
 
 
@@ -107,6 +122,16 @@ def auto_panel_targets(mesh, n: int = 24) -> np.ndarray:
         idx.append(i)
         d = np.minimum(d, np.linalg.norm(c - c[i], axis=1))
     return c[idx]
+
+
+def _distance_error(distance, limit, target):
+    """Keep an exceeded limit distinguishable from the measured distance."""
+    for digits in (6, 12, 17):
+        measured = f"{distance * 1000:.{digits}g}"
+        maximum = f"{limit * 1000:.{digits}g}"
+        if float(measured) > float(maximum):
+            return f"is {measured} mm from the {target} (limit {maximum} mm)."
+    return f"is {distance} m from the {target} (limit {limit} m)."
 
 
 def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
@@ -144,10 +169,9 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
             if int(idx) in used:
                 continue
             if d[t, idx] > max_dist:
-                raise ValueError(
-                    f"receiver[{t}] {np.round(targets[t], 4)}: closest element centroid is "
-                    f"{d[t, idx] * 1000:.1f} mm away (limit {max_dist * 1000:.0f} mm). "
-                    f"Check the coordinates and units, or --max_receiver_dist")
+                reason = _distance_error(d[t, idx], max_dist, "closest free element centroid")
+                raise ReceiverError(t, f"{reason} Check the coordinates and units, "
+                                    "or --max_receiver_dist", targets[t])
             out[t] = idx
             used.add(int(idx))
             break
@@ -238,7 +262,8 @@ def receiver_projections(points, mesh) -> list[ReceiverProjection]:
     from .chief import points_inside
 
     points = coordinates(np.atleast_2d(points), "points")
-    lo, hi = mesh.verts.min(0), mesh.verts.max(0)
+    used = surface_vertices(mesh.verts, mesh.tris)
+    lo, hi = used.min(0), used.max(0)
     spacing = np.spacing(np.maximum(np.abs(lo), np.abs(hi))).max()
     tol = max(64 * np.finfo(float).eps * np.max(hi - lo), 2 * spacing)
     closed = not mesh.info["open_edges"] and mesh.info["winding_consistent"]
@@ -351,33 +376,106 @@ def tangent_solid_angle_fraction(q, u, tri, normal, tol):
     return side * 0.5  # inside: the whole plane
 
 
-def _points_into_triangle(q, u, tri, tol):
-    """Whether the evaluation point ``q + eps u`` lies on a triangle that contains q.
+def _face_patch(mesh, near, j, radius, height):
+    """Follow shared edges on the face containing j, allowing for STL rounding."""
+    # A tilt within the evaluation height over the patch is unresolved.
+    tilt = min(height / radius, np.sqrt(np.finfo(np.float32).eps))
+    delta = np.linalg.norm(mesh.normals[near] - mesh.normals[j], axis=1)
+    flat = near[delta <= tilt]
+    if len(flat) < 2:
+        return flat
+    edges = {}
+    for t in flat:
+        i, k, l = mesh.tris[t]
+        for a, b in ((i, k), (k, l), (l, i)):
+            edges[a, b] = t
+    seen = {j}
+    todo = [j]
+    while todo:
+        i, k, l = mesh.tris[todo.pop()]
+        for edge in ((k, i), (l, k), (i, l)):
+            t = edges.get(edge)
+            if t is not None and t not in seen:
+                seen.add(t)
+                todo.append(t)
+    return np.array(sorted(seen))
 
-    `u` is a unit vector in the plane of the triangle. The result is true when u points from q
-    into the triangle or along its boundary, that is into its tangent cone at q (the whole plane, a
-    half-plane or a sector, boundary included).
-    """
-    tri = np.asarray(tri, np.float64)
-    dv = np.linalg.norm(tri - q, axis=1)
-    if dv.min() <= tol:  # vertex: the sector between r1 and r2
-        i = int(np.argmin(dv))
-        r1, r2 = tri[(i + 1) % 3] - tri[i], tri[(i + 2) % 3] - tri[i]
-        r1, r2 = r1 / np.linalg.norm(r1), r2 / np.linalg.norm(r2)
-        g = np.array([[1.0, np.dot(r1, r2)], [np.dot(r1, r2), 1.0]])
-        a, b = np.linalg.solve(g, [np.dot(u, r1), np.dot(u, r2)])  # u = a r1 + b r2
-        return bool(a >= -1e-9 and b >= -1e-9)
-    for i in range(3):  # edge: the half-plane
-        p0, p1, p2 = tri[i], tri[(i + 1) % 3], tri[(i + 2) % 3]
-        if _point_on_segment_distance(q, p0, p1) <= tol:
-            e = (p1 - p0) / np.linalg.norm(p1 - p0)
-            m = (p2 - p0) - np.dot(p2 - p0, e) * e
-            return bool(np.dot(u, m) >= -1e-9 * np.linalg.norm(m))
-    return True  # inside: the whole plane
+
+def _stl_edges(point, corners):
+    """Test whether a CAD point could lie on each edge before binary STL rounding."""
+    stored = corners.astype(np.float32)
+    values = stored.astype(np.float64)
+    lo = (values + np.nextafter(stored, np.float32(-np.inf))) / 2
+    hi = (values + np.nextafter(stored, np.float32(np.inf))) / 2
+    # All six bounds must hold at the same fraction along the edge.
+    rounding = 8 * np.finfo(float).eps * np.maximum(1., np.abs(point))
+    bounds = np.hstack((lo - point - rounding, point - hi - rounding))
+    slope = np.roll(bounds, -1, axis=0) - bounds
+    cut = np.divide(-bounds, slope, out=np.zeros_like(bounds), where=slope != 0)
+    start = np.where(slope < 0, cut, 0).max(axis=1, initial=0)
+    stop = np.where(slope > 0, cut, 1).min(axis=1, initial=1)
+    return (start <= stop) & ~np.any((slope == 0) & (bounds > 0), axis=1)
+
+
+def _refined_stl_contact(mesh, j, q, point, rounded):
+    """Match only the original STL face of the nearest child triangle."""
+    numbers, faces = mesh._stl_faces
+    source = mesh.source_triangle_indices[j]
+    corners = mesh.verts[faces[np.searchsorted(numbers, source)]]
+    if np.any(np.all(corners == rounded, axis=1)):
+        anchor = q = rounded
+    else:
+        native = (corners + mesh.info["origin_shift"]) / mesh.info["scale_to_m"]
+        edges = _stl_edges(point, native)
+        if np.count_nonzero(edges) != 1:
+            return q, q, j
+        i = int(np.argmax(edges))
+        edge = corners[(i + 1) % 3] - corners[i]
+        t = np.dot(q - corners[i], edge) / np.dot(edge, edge)
+        anchor = corners[i] + np.clip(t, 0, 1) * edge
+    # The matched point can lie across a subdivision line.
+    children = np.flatnonzero(mesh.source_triangle_indices == source)
+    triangles = mesh.verts[mesh.tris[children]].transpose(1, 0, 2)
+    gap = closest_points_on_triangles(anchor, *triangles) - anchor
+    return q, anchor, children[np.argmin(np.linalg.norm(gap, axis=1))]
+
+
+def _surface_contact(q, corners, tris, j, tol, edges):
+    """Identify a single vertex, edge or face and all its incident triangles."""
+    tri = tris[j]
+    distance = np.linalg.norm(corners - q, axis=1)
+    nearest = np.argmin(distance)
+    if distance[nearest] <= 2 * tol:
+        return corners[nearest], np.flatnonzero((tris == tri[nearest]).any(axis=1))
+    ends = np.roll(corners, -1, axis=0)
+    e = ends - corners
+    t = np.sum((q - corners) * e, axis=1) / np.sum(e * e, axis=1)
+    projections = corners + np.clip(t, 0, 1)[:, None] * e
+    gap = np.linalg.norm(projections - q, axis=1)
+    if edges is not None and np.count_nonzero(edges) == 1:
+        i = int(np.argmax(edges))
+    else:
+        i = int(np.argmin(gap))
+        if gap[i] > tol:
+            return q, np.array([j])
+    shared = (tris == tri[i]).any(axis=1) & (tris == tri[(i + 1) % 3]).any(axis=1)
+    return projections[i], np.flatnonzero(shared)
+
+
+def _check_offset(q, x, touch, distances, triangles, tol, row):
+    """Reject a ray that reaches another wall, even if it exits the wall again."""
+    nearby = np.flatnonzero(distances <= np.linalg.norm(x - q) + tol)
+    others = np.setdiff1d(nearby, touch, assume_unique=True)
+    if len(others):
+        from .stl_io import _edge_hits_face
+        rays = np.broadcast_to([q, x], (len(others), 2, 3))
+        if _edge_hits_face(rays, triangles[others], tol):
+            raise ReceiverError(row, "cannot be placed because the surface offset reaches "
+                                "another triangle. Reduce the offset or move the receiver.", q)
 
 
 def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: float = 1e-9,
-                      verbose: bool = True, *, resolve_seams: bool = False):
+                      verbose: bool = True, *, resolve_seams: bool = True):
     """Evaluation points and correction weights of microphones on the surface.
 
     Parameters
@@ -393,9 +491,8 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
     verbose : bool
         Print the distances and the number of microphones on edges and vertices.
     resolve_seams : bool
-        Split the jump on a flat face using the solid angles at the actual evaluation
-        height. Useful near the interface between two materials. Keep this setting the
-        same when comparing coated and rigid surfaces.
+        Share the jump with nearby coplanar triangles using the solid angles at
+        the evaluation height. Set to False to use only touching triangles.
 
     Returns
     -------
@@ -435,48 +532,84 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
                                          verbose=verbose)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
-    tol = 1e-7 * float(np.linalg.norm(mesh.verts.max(0) - mesh.verts.min(0)))
     rows = []
     n_moved = 0
+    rounded = None
+    if mesh.info.get("binary_stl"):
+        shift, scale = mesh.info["origin_shift"], mesh.info["scale_to_m"]
+        native = (np.atleast_2d(points) + shift) / scale
+        rounded = native.astype(np.float32).astype(np.float64) * scale - shift
     for r, (x, j) in enumerate(zip(pts, elem)):
+        q = contact = x - offset * mesh.normals[j]  # the point on the surface
+        edges = None
+        if rounded is not None:
+            if mesh._stl_faces is not None:
+                q, contact, j = _refined_stl_contact(mesh, j, q, native[r], rounded[r])
+                x = q + offset * mesh.normals[j]
+            elif np.any(np.all(v[j] == rounded[r], axis=1)):
+                q = contact = rounded[r]
+                x = q + offset * mesh.normals[j]
+            else:
+                edges = _stl_edges(native[r], (v[j] + shift) / scale)
         u0 = mesh.normals[j] / np.linalg.norm(mesh.normals[j])
-        q = x - offset * mesh.normals[j]  # the point on the surface
+        # A distant component must not change which edges touch this microphone.
+        size = np.sqrt(2 * mesh.areas[j])
+        tol = max(1e-7 * size, 4 * np.spacing(np.abs(v[j]).max()))
+        anchor, touch = _surface_contact(contact, v[j], mesh.tris, j, tol, edges)
         d = np.linalg.norm(closest_points_on_triangles(q, a, b, c) - q, axis=1)
-        touch = np.nonzero(d <= tol)[0]
-        if j not in touch:
-            touch = np.append(touch, j)
+        rounding = max(64 * np.finfo(float).eps * size, 4 * np.spacing(np.abs(v[j]).max()))
         if resolve_seams:
-            # Between the evaluation height and the local element size, the jump is
-            # shared by neighbours even when the projection lies on one triangle.
-            size = np.sqrt(2 * mesh.areas[j])
-            near = np.flatnonzero(d <= max(tol, np.sqrt(offset * size)))
-            if len(near) > 1 and np.all(np.abs(mesh.normals[near] - u0) < 1e-10):
-                separation = (a[near] - a[j]) @ u0
-                rounding = 64 * np.finfo(float).eps * max(size, np.abs(a[near]).max())
-                if np.all(np.abs(separation) <= rounding):
-                    angles = -solid_angle(x, a[near], b[near], c[near])
+            radius = max(tol, np.sqrt(offset * size))
+            near = np.flatnonzero(d <= radius)
+            if len(near) > 1:
+                patch = _face_patch(mesh, near, j, radius, offset)
+                if len(patch) > 1 and np.isin(touch, patch).all():
+                    angles = -solid_angle(x, a[patch], b[patch], c[patch])
                     if np.all(angles > 0):
-                        # S = 1/2 on a plane, so the weights must sum to one.
-                        rows.append((near, angles / angles.sum()))
+                        _check_offset(q, x, patch, d, v, rounding, r)
+                        rows.append((patch, angles / angles.sum()))
+                        pts[r] = x
                         continue
+        if not np.array_equal(q, anchor):
+            d = d - np.linalg.norm(q - anchor)
+        q = anchor
+        x = q + offset * mesh.normals[j]
+        tol = rounding
         nt = mesh.normals[touch] / np.linalg.norm(mesh.normals[touch], axis=1, keepdims=True)
         bis = np.unique(np.round(nt, 9), axis=0).sum(axis=0)
         cands = [u0] + ([bis / np.linalg.norm(bis)] if np.linalg.norm(bis) > 1e-9 else [])
         for k, u in enumerate(cands):
-            on_face = any(abs(float(np.dot(u, nt[i]))) < 1e-9
-                          and _points_into_triangle(q, u, v[t], tol)
-                          for i, t in enumerate(touch))
+            candidate = x if k == 0 else q + offset * u
+            if np.array_equal(candidate, q):
+                continue
+            if len(touch) > 1:
+                # A ray nearly tangent to a concave wall can round onto that wall.
+                triangles = (v[touch] - q).transpose(1, 0, 2)
+                ray = offset * u
+                gap = closest_points_on_triangles(ray, *triangles) - ray
+                clearance = np.min(np.linalg.norm(gap, axis=1))
+                if clearance <= offset * np.sqrt(np.finfo(np.float32).eps):
+                    continue
             sj = np.array([tangent_solid_angle_fraction(q, u, v[t], mesh.normals[t], tol)
                            for t in touch])
             S = float(sj.sum())
-            if not on_face and 0.0 < S < 1.0:
-                break
+            if not 0.0 < S < 1.0:
+                continue
+            if len(touch) > 1:
+                # Rounding the evaluation point changes the split at an edge.
+                # Preserve the limiting sum and use the actual ray for the split.
+                angles = -solid_angle(candidate, a[touch], b[touch], c[touch]) / (4 * np.pi)
+                total = angles.sum()
+                if not 0.0 < total < 1.0:
+                    continue
+                sj = angles * (S / total)
+            break
         else:
-            raise ValueError(f"receiver at {np.round(q, 6)}: no evaluation direction outside the "
-                             f"body was found (solid-angle fraction {S:.3f}, expected between 0 "
-                             f"and 1); move it off the edge")
+            raise ReceiverError(r, "has no evaluation direction outside the body. "
+                                "Move the receiver off the edge.", q)
+        _check_offset(q, candidate, touch, d, v, rounding, r)
+        pts[r] = candidate
         if k:
-            pts[r] = q + offset * u
             n_moved += 1
         rows.append((touch, sj / (1.0 - S)))
     K = max(len(t) for t, _ in rows)
@@ -536,17 +669,18 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     pts, elem, dist = [], [], []
-    for p in np.atleast_2d(points):
+    for r, p in enumerate(np.atleast_2d(points)):
         q = closest_points_on_triangles(p, a, b, c)
         d = np.linalg.norm(q - p, axis=1)
         j = int(np.argmin(d))
         if d[j] > max_dist:
-            raise ValueError(f"receiver {np.round(p, 4)} is {d[j] * 1000:.1f} mm from the surface "
-                             f"(limit {max_dist * 1000:.0f} mm). Check the coordinates and units, "
-                             f"or use --receivers field")
+            reason = _distance_error(d[j], max_dist, "surface")
+            raise ReceiverError(r, f"{reason} Check the coordinates and units, "
+                                "or use --receivers field", p)
         x = q[j] + offset * mesh.normals[j]
         if np.array_equal(x, q[j]):
-            raise ValueError("surface offset is too small to resolve at this position")
+            raise ReceiverError(r, "cannot be placed because the surface offset is too small "
+                                "to resolve at this position", p)
         pts.append(x)
         elem.append(j)
         dist.append(d[j])

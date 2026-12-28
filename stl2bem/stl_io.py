@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ._inputs import surface_vertices, triangle_arrays
 from ._metadata import file_label
 
 
@@ -47,6 +48,8 @@ class Mesh:
     tris: np.ndarray
     info: dict = field(default_factory=dict)
     source_triangle_indices: np.ndarray | None = None
+    # Retained STL face numbers and their vertex indices before subdivision.
+    _stl_faces: tuple[np.ndarray, np.ndarray] | None = field(default=None, init=False, repr=False)
 
 
 def _parse_binary(raw: bytes, n_tri: int):
@@ -83,12 +86,17 @@ def read_stl(path: str | Path):
     normals : ndarray, shape (T, 3)
         Facet normals stored in the file (zeros when an ASCII file has none).
     """
+    return _stl_data(path)[0]
+
+
+def _stl_data(path):
+    """Return the geometry and whether the file stores coordinates in binary32."""
     raw = Path(path).read_bytes()
     if len(raw) >= 84:
         n = int(np.frombuffer(raw[80:84], dtype="<u4")[0])
         if n > 0 and len(raw) == 84 + 50 * n:  # exact size of a binary file
-            return _parse_binary(raw, n)
-    return _parse_ascii(raw)
+            return _parse_binary(raw, n), True
+    return _parse_ascii(raw), False
 
 
 def write_stl(path: str | Path, tri_verts: np.ndarray, header: str = "stl2bem"):
@@ -422,27 +430,22 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
     -------
     mesh : Mesh
     """
-    verts = np.asarray(verts, np.float64)
-    tris = np.asarray(tris)
-    if not tris.size:
-        raise ValueError("mesh contains no triangles")
-    if not verts.size or not np.isfinite(verts).all():
-        raise ValueError("mesh requires finite vertex coordinates")
-    if verts.ndim != 2 or verts.shape[1] != 3:
-        raise ValueError("verts must have shape (V, 3)")
-    if tris.ndim != 2 or tris.shape[1] != 3 or tris.dtype.kind not in "iu":
-        raise ValueError("tris must be an integer array of shape (N, 3)")
-    if tris.min() < 0 or tris.max() >= len(verts):
-        raise ValueError("triangle vertex indices must lie in [0, len(verts))")
+    verts, tris = triangle_arrays(verts, tris)
     tris = tris.astype(np.int64, copy=False)
-    diag = float(np.linalg.norm(verts.max(0) - verts.min(0)))
     _, _, nrm = _geom(verts, tris)
+    nonzero = nrm > 0
+    if not nonzero.any():
+        raise ValueError("mesh contains no nondegenerate triangles after filtering")
+    used = surface_vertices(verts, tris if nonzero.all() else tris[nonzero])
+    diag = float(np.linalg.norm(np.ptp(used, axis=0)))
     keep = nrm > 1e-14 * diag ** 2
     n_degen = int((~keep).sum())
     source_indices = np.flatnonzero(keep)
     if not source_indices.size:
         raise ValueError("mesh contains no nondegenerate triangles after filtering")
     tris = tris[keep]
+    if n_degen:
+        used = surface_vertices(verts, tris)
     fn = None if file_normals is None else np.asarray(file_normals)[keep]
     open_edges, consistent, labels = _edge_report(tris)
 
@@ -493,20 +496,22 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
         "stl_path": file_label(source), "units": "m", "scale_to_m": 1.0,
         "n_elements": len(tris), "n_verts": len(verts),
         "open_edges": open_edges, "winding_consistent": consistent,
+        "shell_count": int(labels.max()) + 1 if labels is not None else 0,
         "nested_shells": n_nested, "removed_shells": 0, "removed_triangles": 0,
         "n_degenerate_removed": n_degen,
         "volume_m3": vol, "area_m2": float(areas.sum()),
         "edge_mean_m": float(edge.mean()), "edge_max_m": float(edge.max()),
         "edge_p95_m": float(np.percentile(size, 95)),  # 95 % of the elements have no longer edge
-        "bbox_min": verts.min(0), "bbox_max": verts.max(0),
+        "bbox_min": used.min(0), "bbox_max": used.max(0),
         "origin_shift": np.zeros(3),
     }
     if recenter != "none":
-        shift = (0.5 * (verts.min(0) + verts.max(0)) if recenter == "bbox"
+        shift = (0.5 * (info["bbox_min"] + info["bbox_max"]) if recenter == "bbox"
                  else (cen * areas[:, None]).sum(0) / areas.sum())
         verts, cen = verts - shift, cen - shift
         info["origin_shift"] = shift
-        info["bbox_min"], info["bbox_max"] = verts.min(0), verts.max(0)
+        info["bbox_min"] -= shift
+        info["bbox_max"] -= shift
     return Mesh(cen, normals, areas, verts, tris, info, source_indices)
 
 
@@ -554,7 +559,7 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
         `exterior_only` is requested with an open surface, inconsistent winding or
         contact between shells or between triangles with no common vertex.
     """
-    tv, fn = read_stl(path)
+    (tv, fn), binary = _stl_data(path)
     if not np.isfinite(tv).all():
         raise ValueError(f"{file_label(path)}: STL vertex coordinates must be finite")
     s, uname = resolve_scale(tv, units)
@@ -569,6 +574,7 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
     m = mesh_from_arrays(verts, tris, file_normals=fn, recenter=recenter, source=str(path),
                          exterior_only=exterior_only)
     m.info["units"], m.info["scale_to_m"] = uname, s
+    m.info["binary_stl"] = binary
     if verbose:
         print_report(m, c=c, f_max=f_max)
     if m.info["open_edges"] and not allow_open:
