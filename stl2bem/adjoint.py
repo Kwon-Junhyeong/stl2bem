@@ -80,7 +80,10 @@ def _prepare_rows(f, new, centers, normals, interior, positions, scale, real, co
         raise ValueError("cannot resume: missing or invalid adjoint data")
     _saved_lengths(f, g, len(centers))
     for key, x in geometry.items():
-        if g[key].dtype != real or not np.array_equal(g[key][:], np.asarray(x, dtype=real)):
+        if g[key].dtype != real:
+            raise ValueError(f"cannot resume: adjoint {key} precision differs "
+                             f"(stored {g[key].dtype}, requested {np.dtype(real)})")
+        if not np.array_equal(g[key][:], np.asarray(x, dtype=real)):
             raise ValueError(f"cannot resume: adjoint {key} differ from solver inputs")
     if g["rows"].shape != shape:
         raise ValueError("cannot resume: invalid adjoint rows")
