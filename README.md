@@ -4,9 +4,14 @@
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24376763-blue)](https://doi.org/10.5281/zenodo.24376763)
 [![tests](https://github.com/Kwon-Junhyeong/stl2bem/actions/workflows/tests.yml/badge.svg)](https://github.com/Kwon-Junhyeong/stl2bem/actions/workflows/tests.yml)
 
-stl2bem computes microphone array transfer functions and head-related transfer functions (HRTFs)
-from microphone coordinates and a closed STL mesh or STEP model.
-On dense grids, one adjoint boundary element solve per microphone and frequency covers all source directions.
+stl2bem predicts how the shape of a device or a head affects the sound at each microphone.
+From a closed STL mesh or STEP model and microphone coordinates, it computes microphone
+array transfer functions or head-related transfer functions (HRTFs). Each entry gives
+the amplitude and phase at one microphone for a given source direction and frequency.
+
+The boat shows the pressure over a whole surface. For an array, you can request just the
+microphone responses. On dense direction grids, one adjoint boundary element solve per
+microphone and frequency covers all source directions.
 
 <a href="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/v0.6.0/docs/img/fig_pipeline.png">
   <picture>
@@ -23,15 +28,10 @@ See the [validation results][validation] and [data and scripts on Zenodo](https:
 
 ## Install
 
-Use Python 3.10 or later. For the [released package](https://pypi.org/project/stl2bem/), run
-`python -m pip install stl2bem`.
-
-The examples below use the [source tree](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c).
-From the repository root, install the package and enter the example directory.
+With Python 3.10 or later, install the [package](https://pypi.org/project/stl2bem/).
 
 ```bash
-python -m pip install .
-cd examples/array
+python -m pip install stl2bem
 ```
 
 The solver supports rigid and [impedance boundaries][materials].
@@ -39,9 +39,12 @@ The solver supports rigid and [impedance boundaries][materials].
 
 ## Quick start
 
-Four microphones sit on the lid of a [ported housing][housing]. Both [housing.stl][stl]
-and [mics.csv][mics] use millimetres. With stl2bem 0.8.0 or later, you can also
-download just these two files and run the example in their directory.
+Four microphones sit on the lid of a [ported housing][housing].
+Download [housing.stl][stl] and [mics.csv][mics] to the same directory.
+Both files use millimetres. Run this code in that directory with stl2bem 0.8.0 or later.
+
+The example computes the response to a 2 kHz plane wave from four directions.
+It prints the pressure magnitudes for a source on the +x axis (0°).
 
 ```python
 import stl2bem as bem
@@ -50,25 +53,27 @@ table = bem.simulate(
     "housing.stl", "mics.csv", units="mm",
     freqs=2000, azimuths=[0, 90, 180, 270]
 )
-p = table.response(frequency=2000,
-                   azimuth=0)
+p = table.response(frequency=2000, azimuth=0)
 print(abs(p).round(3))
 ```
 
-For a 2 kHz plane wave from +x, the pressure magnitudes are **0.904, 1.034, 1.033 and 0.904**
-in microphone order, relative to the incident pressure at the housing centre.
+The four values **0.904, 1.034, 1.033 and 0.904** follow the row order in `mics.csv`.
+A value of 1 means the same magnitude as the incident pressure at the housing centre.
 Azimuth increases from +x towards +y.
 
 `table.p` holds complex pressures indexed by microphone, direction and frequency.
 Add `out="table.h5"` to save an [HDF5 file][output] or use `bem.write_csv(table, "responses.csv")`.
 
 For your own array, [prepare a closed surface][cad] and supply one `x,y,z` row per microphone in the CAD frame.
-From `examples/array` in the source tree, run `python compare_layouts.py` to compare microphone spacings.
+To compare microphone spacings, run `python compare_layouts.py` in
+[`examples/array`](https://github.com/Kwon-Junhyeong/stl2bem/tree/681c3f796acbb48beed88ec1f1221ca583b9f12c/examples/array)
+in the source tree.
 
 ## Directivity
 
-The arrow points towards the source of a 2 kHz plane wave. Azimuth runs from the front (−y) towards +x.
-Levels are in dB relative to the incident wave.
+The arrow points towards the source of a 2 kHz plane wave.
+In these plots, 0° is the front (−y) and 90° is +x, the direction used above.
+The curves show the level at each microphone in dB relative to the incident wave.
 
 **Robot head.** At 234°, the level at microphone 1 (blue) is **7.86 dB** higher than at microphone 2 (orange).
 
