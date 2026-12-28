@@ -1602,6 +1602,9 @@ to avoid mixing phases when resuming or joining frequency bands.
 
 For `spherical_doa_grid`, direction `i_az * n_el + i_el` selects azimuth index `i_az`
 and elevation index `i_el`. Azimuth starts at +x and increases towards +y.
+When a table records `n_az` and `n_el`, `load_table` and `Table.select` update
+both counts if the selected directions still form a grid in this order.
+For irregular selections they omit both counts from `Table.attrs`.
 For a custom grid, read the source vector from `doa_grid[d]` for each `p[:, d, :]`.
 The [directivity examples](../examples#directivity) start at −y, the front of the robot head.
 
