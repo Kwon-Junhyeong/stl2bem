@@ -488,3 +488,12 @@ def test_qr_refinement_storage(gpu):
         assert refined["memory_gb"] * 1e9 >= .7e9 + 24 * (n + nc) * n
     else:
         assert refined == full
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.int16, np.int32])
+def test_quadrature_count_in_memory_estimate(dtype):
+    def memory(q):
+        return estimate_cost(944, 0, 216, 4, 4, 216, itemsize=16, gpu=False,
+                             budget_mb=256, dyn_quad=q)["memory_gb"]
+
+    assert memory(dtype(1)) == memory(1)

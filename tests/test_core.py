@@ -1128,3 +1128,28 @@ def test_sphere_zeros_above_twenty():
     roots = interior_dirichlet_ka(n_max=2, count=9)
     assert len(roots) == 27
     np.testing.assert_allclose([x for x, n in roots if n == 0], np.pi * np.arange(1, 10))
+
+
+@pytest.mark.parametrize("rule", ["analytic", "near"])
+@pytest.mark.parametrize("quad", [1, 3, 7])
+def test_boundary_geometry_reuse(rule, quad):
+    mesh = mesh_from_arrays(*icosphere(.07, 1))
+    reference = _elements(mesh, quad)
+    el = _elements(mesh, quad)
+    el._cache_boundary = True
+    for i, k in enumerate((0.2, 18., 40.5)):
+        opts = dict(integration=rule, exclude_self=True, threads=2, tile=13 + i, fused=False)
+        actual = double_layer(k, el.centroids, el, np.complex128, **opts)
+        expected = double_layer(k, reference.centroids, reference, np.complex128, **opts)
+        np.testing.assert_array_equal(actual, expected)
+        assert el._boundary_geometry.shape == (1 + 2 * quad, el.n, el.n)
+    off_surface = mesh.centroids * 1.01
+    np.testing.assert_array_equal(double_layer(40., off_surface, el, np.complex128),
+                                  double_layer(40., off_surface, reference, np.complex128))
+
+
+def test_boundary_geometry_budget():
+    el = _elements(mesh_from_arrays(*icosphere(.07, 1)))
+    el._cache_boundary = True
+    double_layer(2., el.centroids, el, np.complex128, exclude_self=True, budget_mb=.1)
+    assert el._boundary_geometry is None
