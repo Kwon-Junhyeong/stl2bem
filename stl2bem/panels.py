@@ -2,7 +2,7 @@
 
 Surface receivers use the solid-angle correction at the projected position.
 Field receivers retain their coordinates. Snapped receivers use the pressure
-of the nearest element centroid.
+of the nearest unused element centroid, in microphone order.
 """
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ def _distance_error(distance, limit, target):
 
 def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
                     verbose: bool = True) -> np.ndarray:
-    """Element whose centroid is closest to each position, for the receiver mode "snap".
+    """Assign each microphone to the nearest unused centroid in input order.
 
     Parameters
     ----------
@@ -159,7 +159,7 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
     ValueError
         If a position is farther than `max_dist` from the closest free centroid.
     """
-    targets = np.atleast_2d(targets)
+    targets = coordinates(np.atleast_2d(targets), "targets")
     if len(targets) > len(mesh.centroids):
         raise ValueError("snap needs a distinct element for each receiver")
     d = np.linalg.norm(targets[:, None, :] - mesh.centroids[None, :, :], axis=2)
@@ -234,6 +234,48 @@ class ReceiverProjection(NamedTuple):
     ambiguous: bool
 
 
+def _projection_tolerance(mesh):
+    """Surface contact tolerance in metres, including roundoff far from the origin."""
+    used = surface_vertices(mesh.verts, mesh.tris)
+    lo, hi = used.min(0), used.max(0)
+    spacing = np.spacing(np.maximum(np.abs(lo), np.abs(hi))).max()
+    return max(64 * np.finfo(float).eps * np.max(hi - lo), 2 * spacing)
+
+
+def _projection(p, q, d, j, element, tol):
+    """Describe the nearest point before testing which side contains the input."""
+    point = q[j].copy()
+    delta = point - p
+    location = "surface" if d[j] <= tol else "unknown"
+    ambiguous = False
+    if location != "surface":
+        # Test the bisector of distinct projections, including near a shared edge.
+        diff = q[d <= d[j] + tol] - point
+        gap = np.linalg.norm(diff, axis=1)
+        squared = np.abs((diff * (diff + 2 * delta)).sum(1))
+        ambiguous = bool(np.any((gap > tol) & (squared <= 2 * tol * gap)))
+    return ReceiverProjection(point, delta, float(d[j]), element, location, ambiguous)
+
+
+def _locate_inputs(points, mesh, rows):
+    """Classify off-surface inputs only when the mesh encloses a volume."""
+    from ._field import _enclosed
+    from .chief import points_inside
+
+    if mesh.info["open_edges"] or not mesh.info["winding_consistent"]:
+        return rows
+    lo, hi = mesh.info["bbox_min"], mesh.info["bbox_max"]
+    candidates = [i for i, row in enumerate(rows) if row.location != "surface"
+                  and np.all((lo <= points[i]) & (points[i] <= hi))]
+    inside = np.zeros(len(rows), bool)
+    if candidates:
+        test = _enclosed if mesh.info["nested_shells"] else points_inside
+        inside[candidates] = test(points[candidates], mesh.verts, mesh.tris, use_gpu=False)
+    return [row if row.location == "surface" else
+            row._replace(location="inside" if enclosed else "outside")
+            for row, enclosed in zip(rows, inside)]
+
+
 def receiver_projections(points, mesh) -> list[ReceiverProjection]:
     """Return one surface projection per input microphone, in input order.
 
@@ -258,15 +300,8 @@ def receiver_projections(points, mesh) -> list[ReceiverProjection]:
     """
     from scipy.spatial import cKDTree
 
-    from ._field import _enclosed
-    from .chief import points_inside
-
     points = coordinates(np.atleast_2d(points), "points")
-    used = surface_vertices(mesh.verts, mesh.tris)
-    lo, hi = used.min(0), used.max(0)
-    spacing = np.spacing(np.maximum(np.abs(lo), np.abs(hi))).max()
-    tol = max(64 * np.finfo(float).eps * np.max(hi - lo), 2 * spacing)
-    closed = not mesh.info["open_edges"] and mesh.info["winding_consistent"]
+    tol = _projection_tolerance(mesh)
     tree = cKDTree(mesh.centroids)
     rows = []
     for p, upper in zip(points, tree.query(points)[0]):
@@ -277,29 +312,8 @@ def receiver_projections(points, mesh) -> list[ReceiverProjection]:
         q = closest_points_on_triangles(p, *triangles.transpose(1, 0, 2))
         d = np.linalg.norm(q - p, axis=1)
         j = int(np.argmin(d))
-        point = q[j].copy()
-        delta = point - p
-        location = "outside" if closed else "unknown"
-        ambiguous = False
-        if d[j] <= tol:
-            location = "surface"
-        else:
-            # Test the bisector of distinct projections, including near a shared edge.
-            diff = q[d <= d[j] + tol] - point
-            gap = np.linalg.norm(diff, axis=1)
-            squared = np.abs((diff * (diff + 2 * delta)).sum(1))
-            ambiguous = bool(np.any((gap > tol) & (squared <= 2 * tol * gap)))
-        rows.append(ReceiverProjection(point, delta, float(d[j]), ids[j], location, ambiguous))
-
-    if closed:
-        candidates = [i for i, row in enumerate(rows) if row.location != "surface"
-                      and np.all((lo <= points[i]) & (points[i] <= hi))]
-        if candidates:
-            test = _enclosed if mesh.info["nested_shells"] else points_inside
-            inside = test(points[candidates], mesh.verts, mesh.tris, use_gpu=False)
-            for i in np.asarray(candidates)[inside]:
-                rows[i] = rows[i]._replace(location="inside")
-    return rows
+        rows.append(_projection(p, q, d, j, ids[j], tol))
+    return _locate_inputs(points, mesh, rows)
 
 
 def solid_angle(x: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
@@ -528,8 +542,12 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
     normalized sum of the distinct normals of the touching elements. The sum S does not depend on
     that direction; only its split into the s_j does. See docs/method.md, "Discretization".
     """
-    pts, elem, dist = project_to_surface(points, mesh, max_dist=max_dist, offset=offset,
-                                         verbose=verbose)
+    return _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams)
+
+
+def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, projections=None):
+    """Keep the nearest surface points on request, before correcting edge contacts."""
+    pts, elem, dist = _project_to_surface(points, mesh, max_dist, offset, verbose, projections)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     rows = []
@@ -664,12 +682,20 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
     ValueError
         If the offset is invalid or a microphone is farther than `max_dist` from the surface.
     """
+    return _project_to_surface(points, mesh, max_dist, offset, verbose, None)
+
+
+def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
+    """Collect ties from the same triangle distances used for the evaluation points."""
+    points = coordinates(np.atleast_2d(points), "points")
     if not np.isfinite(offset) or offset <= 0:
         raise ValueError("surface receivers require a positive finite offset")
+    if projections is not None:
+        tol = _projection_tolerance(mesh)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     pts, elem, dist = [], [], []
-    for r, p in enumerate(np.atleast_2d(points)):
+    for r, p in enumerate(points):
         q = closest_points_on_triangles(p, a, b, c)
         d = np.linalg.norm(q - p, axis=1)
         j = int(np.argmin(d))
@@ -677,6 +703,8 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
             reason = _distance_error(d[j], max_dist, "surface")
             raise ReceiverError(r, f"{reason} Check the coordinates and units, "
                                 "or use --receivers field", p)
+        if projections is not None:
+            projections.append(_projection(p, q, d, j, j, tol))
         x = q[j] + offset * mesh.normals[j]
         if np.array_equal(x, q[j]):
             raise ReceiverError(r, "cannot be placed because the surface offset is too small "

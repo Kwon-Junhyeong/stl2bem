@@ -5,17 +5,24 @@ from contextlib import contextmanager
 from io import BytesIO
 import os
 from pathlib import Path
+from typing import NamedTuple
+import warnings
 
 import numpy as np
 
+from ._field import check_field_points
 from ._inputs import ReceiverError, TriangleLimitError, coordinates, frequencies, positive_count
 from ._metadata import file_label
 from ._table_io import new_output
 from .analysis import Table, load_table
 from .bem_core import _SolveBudget, direction_grid, solve_table
-from .panels import load_mic_positions, map_to_elements, surface_receivers
+from .panels import (_locate_inputs, _surface_receivers, load_mic_positions, map_to_elements,
+                     receiver_projections)
 from .step import mesh_from_step
 from .stl_io import build_mesh, print_report
+
+
+_UNIT_SCALE = {"m": 1.0, "cm": 0.01, "mm": 0.001}
 
 
 def microphone_positions(mesh, mics, units):
@@ -28,7 +35,7 @@ def microphone_positions(mesh, mics, units):
     else:
         if units not in ("mm", "cm", "m"):
             raise ValueError("mic_units must be 'mm', 'cm' or 'm'")
-        scale = {"m": 1.0, "cm": 0.01, "mm": 0.001}[units]
+        scale = _UNIT_SCALE[units]
     from_file = isinstance(mics, (str, os.PathLike))
     rows = load_mic_positions(mics) if from_file else np.atleast_2d(np.asarray(mics))
     points = coordinates(rows, "mics") * scale - mesh.info["origin_shift"]
@@ -36,6 +43,12 @@ def microphone_positions(mesh, mics, units):
         prefix = f"{file_label(mics)}: " if from_file else ""
         raise ValueError(f"{prefix}microphone coordinates must be finite")
     return points, (rows, units)
+
+
+def _microphone_label(inputs, index):
+    rows, units = inputs
+    xyz = ", ".join(str(x).removesuffix(".0") for x in rows[index])
+    return f"microphone {index + 1} at CAD coordinates ({xyz}) {units}"
 
 
 @contextmanager
@@ -46,21 +59,18 @@ def microphone_errors(inputs):
     except ReceiverError as exc:
         if inputs is None:
             raise
-        rows, units = inputs
-        xyz = ", ".join(str(x).removesuffix(".0") for x in rows[exc.index])
-        raise ValueError(f"microphone {exc.index + 1} at CAD coordinates ({xyz}) {units} "
-                         f"{exc.reason}") from None
+        raise ValueError(f"{_microphone_label(inputs, exc.index)} {exc.reason}") from None
 
 
 def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=True,
-                   verbose=False):
+                   verbose=False, projections=None):
     """Return evaluation points, solver inputs and placement distances in metres."""
-    if not np.isfinite(max_dist) or max_dist < 0:
+    limit = np.asarray(max_dist)
+    if limit.ndim or limit.dtype.kind not in "iuf" or not np.isfinite(limit) or limit < 0:
         raise ValueError("max_receiver_dist must be finite and nonnegative")
     if mode == "surface":
-        positions, weights, distance = surface_receivers(
-            points, mesh, max_dist=max_dist, offset=offset, resolve_seams=resolve_seams,
-            verbose=verbose)
+        positions, weights, distance = _surface_receivers(
+            points, mesh, max_dist, offset, verbose, resolve_seams, projections)
         return positions, dict(receivers=positions, receiver_elements=weights), distance
     if mode == "snap":
         indices = map_to_elements(points, mesh, max_dist=max_dist, verbose=verbose)
@@ -75,6 +85,10 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
                scale=None, allow_open=False, min_circle_segments=None, max_edge=None,
                max_triangles=None, verbose=False):
     """Apply the same unit and origin settings to STL and STEP input."""
+    if units not in ("mm", "cm", "m", "auto"):
+        raise ValueError("units must be 'mm', 'cm' or 'm'")
+    if recenter not in ("none", "bbox", "centroid"):
+        raise ValueError("recenter must be 'none', 'bbox' or 'centroid'")
     if max_triangles is not None:
         max_triangles = positive_count(max_triangles, "max_triangles")
     if Path(path).suffix.lower() in (".stp", ".step"):
@@ -130,6 +144,109 @@ def mesh_metadata(mesh, path, name, recenter, n_az, n_el, source_distance):
                    for k, v in mesh.info.items() if k not in ("stl_path", "recenter")})
 
 
+class MicrophonePlacement(NamedTuple):
+    """Input, nearest surface point and evaluation position of one microphone.
+
+    Attributes
+    ----------
+    requested, projected, evaluated : ndarray, shape (3,)
+        Original input, nearest surface point and evaluation point in the CAD
+        frame, all in ``units``. The projection is geometric in every mode.
+        For surface receivers the evaluation point includes the exterior offset
+        and any correction for contact with an edge or vertex.
+    units : str
+        Microphone coordinate unit.
+    position_m : ndarray, shape (3,)
+        Evaluation point in metres relative to the phase reference, as in
+        ``Table.positions``.
+    location : {"inside", "surface", "outside"}
+        Location of the input. Sealed cavities count as inside.
+    ambiguous : bool
+        Distinct surface points are equally close to the input. Triangles
+        sharing the same nearest point do not count as a tie.
+    distance_m : float
+        Distance in metres to the nearest surface point for ``surface``, to the
+        assigned centroid for ``snap``, or zero for ``field``.
+    """
+
+    requested: np.ndarray
+    projected: np.ndarray
+    evaluated: np.ndarray
+    units: str
+    position_m: np.ndarray
+    location: str
+    ambiguous: bool
+    distance_m: float
+
+
+def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segments=None,
+                        max_edge=None, max_triangles=None, receivers="surface", mic_units=None,
+                        max_receiver_dist=0.05, recenter="bbox", exterior_only=False
+                        ) -> list[MicrophonePlacement]:
+    """Check microphone placement for `simulate` without solving for pressure.
+
+    Parameters
+    ----------
+    model : str or Path
+        Closed STL mesh or STEP model of separated solids.
+    mics : str, Path or array_like of shape (3,) or (R, 3)
+        Microphone file or coordinates in the CAD frame, in channel order.
+    units : {"mm", "cm", "m"}
+        STL coordinate unit or STEP target edge unit. Also the default for `mics`.
+    target_edge : float, optional
+        Target edge length in `units`, required for STEP files.
+    min_circle_segments : int, optional
+        Minimum number of segments on each closed circular STEP edge.
+    max_edge : float, optional
+        Subdivide STL triangles to this edge length limit in `units`.
+    max_triangles : int, optional
+        Maximum triangle count for the mesh.
+    receivers : {"surface", "field", "snap"}
+        Project to the surface, retain a point in exterior air, or use the
+        nearest unused triangle centroid in channel order.
+    mic_units : {"mm", "cm", "m"}, optional
+        Override the microphone coordinate unit.
+    max_receiver_dist : float
+        Maximum surface or centroid distance in metres.
+    recenter : {"bbox", "centroid", "none"}
+        Phase reference at the bounding box centre, surface centroid or CAD origin.
+    exterior_only : bool
+        Remove enclosed shells before placing microphones.
+
+    Returns
+    -------
+    list of MicrophonePlacement
+        One row per microphone in input order. The CAD coordinates use the
+        microphone units. The solver coordinates and distances use metres.
+
+    Raises
+    ------
+    ValueError
+        If a microphone cannot be placed in the requested mode.
+    """
+    mesh = model_mesh(model, units=units, recenter=recenter, exterior_only=exterior_only,
+                      c=343., f_max=0., target_edge=target_edge,
+                      min_circle_segments=min_circle_segments, max_edge=max_edge,
+                      max_triangles=max_triangles)
+    points, inputs = microphone_positions(mesh, mics, mic_units)
+    projections = []
+    with microphone_errors(inputs):
+        positions, _, distances = receiver_setup(mesh, points, receivers, max_receiver_dist,
+                                                 projections=projections)
+        if receivers == "field":
+            check_field_points(points, mesh.verts, mesh.tris, use_gpu=False)
+    if receivers == "surface":
+        projections = _locate_inputs(points, mesh, projections)
+    else:
+        projections = receiver_projections(points, mesh)
+    rows, unit = inputs
+    scale = mesh.info["scale_to_m"] if mic_units is None else _UNIT_SCALE[mic_units]
+    shift = mesh.info["origin_shift"]
+    return [MicrophonePlacement(row.copy(), (q.point + shift) / scale, (x + shift) / scale,
+                                unit, x, q.location, q.ambiguous, float(d))
+            for row, q, x, d in zip(rows, projections, positions, distances)]
+
+
 def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, target_edge=None,
              min_circle_segments=None, max_edge=None, max_triangles=None, receivers="surface",
              mic_units=None, max_receiver_dist=0.05,
@@ -170,11 +287,12 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         retains completed frequencies for ``resume=True``. By default the table
         stays in memory.
     receivers : {"surface", "field", "snap"}
-        Project to the surface, evaluate in air, or use the nearest element.
+        Project to the surface, evaluate in air, or use the nearest unused centroid.
+        Use `inspect_microphones` to check the placement in the CAD frame.
     mic_units : {"mm", "cm", "m"}, optional
         Override the length unit of the microphone coordinates.
     max_receiver_dist : float
-        Maximum projection distance in metres.
+        Maximum surface or centroid distance in metres.
     recenter : {"bbox", "centroid", "none"}
         Phase reference at the bounding box centre, surface centroid or CAD origin.
     exterior_only : bool
@@ -248,8 +366,6 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     freqs = frequencies(np.atleast_1d(freqs), c)
     if np.any(np.diff(freqs) <= 0):
         raise ValueError("freqs must be in increasing order without duplicates")
-    if recenter not in ("none", "bbox", "centroid"):
-        raise ValueError("recenter must be 'none', 'bbox' or 'centroid'")
     grid = direction_grid(azimuths, elevations)
     if source_distance is not None:
         distance = np.asarray(source_distance)
@@ -277,8 +393,15 @@ def _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist, freq
                 max_frequencies=None, save_adjoint=False, **settings):
     """Project the microphones and solve on a prepared mesh."""
     points, inputs = microphone_positions(mesh, mics, mic_units)
+    projections = []
     with microphone_errors(inputs):
-        _, options, _ = receiver_setup(mesh, points, receivers, max_receiver_dist)
+        _, options, _ = receiver_setup(mesh, points, receivers, max_receiver_dist,
+                                       projections=projections)
+    for i, row in enumerate(projections):
+        if row.ambiguous:
+            warnings.warn(f"Several surface positions are equally close to "
+                          f"{_microphone_label(inputs, i)}. Specify the intended surface point "
+                          'or use receivers="field" for a point in air.', stacklevel=3)
     meta = mesh_metadata(mesh, model, Path(model).stem, recenter, n_az, n_el, source_distance)
     sources = None if source_distance is None else source_distance * grid
 
