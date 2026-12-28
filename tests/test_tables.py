@@ -602,6 +602,20 @@ def test_join_microphones_at_same_position(tmp_path):
     assert bem.write_csv(mixed, out) == 12
 
 
+@pytest.mark.parametrize("index", [2**64 - 1, np.array([2**64 - 1], dtype=np.uint64)])
+def test_oversized_index(table, index):
+    full = load_table(table)
+    with pytest.raises(IndexError, match="receivers"):
+        load_table(table, receivers=index)
+    for key, name in (("receivers", "receivers"), ("doa", "directions"), ("freqs", "frequencies")):
+        with pytest.raises(IndexError, match=name):
+            full.select(**{key: index})
+    with pytest.raises(IndexError, match="sources"):
+        doa_error(full, full, sources=np.atleast_1d(index))
+    ok = full.select(receivers=np.array([3, 0, 3], dtype=np.uint64))
+    np.testing.assert_array_equal(ok.p, full.p[[-1, 0, -1]])
+
+
 def test_selected_axis_counts(table):
     with h5py.File(table, "r+") as f:
         f.attrs.update(n_az=12, n_el=3)
@@ -611,9 +625,24 @@ def test_selected_axis_counts(table):
     np.testing.assert_array_equal(part.p, selected.p)
     for t in (part, selected):
         assert tuple(t.attrs[k] for k in ("n_panels", "n_doa", "n_freq")) == t.p.shape
-        assert "n_az" not in t.attrs and "n_el" not in t.attrs
+        assert (t.attrs["n_az"], t.attrs["n_el"]) == (12, 1)
+    mask = np.tile([True, False, True], 12)
+    for t in (full.select(doa=mask), load_table(table, elevations=[-90, 90])):
+        assert (t.attrs["n_az"], t.attrs["n_el"]) == (12, 2)
+        assert t.select(doa=slice(1, None, 2)).attrs["n_el"] == 1
+    for idx in ([1, 4, 8, 10], [0, 1, 3, 3], [0, 1, 4, 3], [], [1, 1], [1, -35]):
+        subset = full.select(doa=idx)
+        assert "n_az" not in subset.attrs and "n_el" not in subset.attrs
     assert full.attrs["n_az"] == 12 and full.attrs["n_el"] == 3
     assert full.attrs["n_doa"] == 36
+
+
+@pytest.mark.parametrize("value", [11, 0, "12", 12.5])
+def test_inconsistent_grid_counts(table, value):
+    with h5py.File(table, "r+") as f:
+        f.attrs.update(n_az=value, n_el=3)
+    part = load_table(table, elevations=0)
+    assert "n_az" not in part.attrs and "n_el" not in part.attrs
 
 
 @pytest.mark.parametrize("name, value, message", [
