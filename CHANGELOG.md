@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-29
+
 ### Added
 
 - `Table.original_microphones` preserves input row numbers after channel
