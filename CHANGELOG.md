@@ -9,6 +9,13 @@
 - `inspect --elevation` selects all stored azimuths at one elevation.
 - `Table.interpolate_azimuths(normalize=True)` removes the free-field response
   before interpolation and restores it at the requested angles.
+- `--dry_run --resume` checks a partial table without changing it.
+  In Python, `resume="check"` returns the status of each frequency.
+- `simulate(check_pressure=True)` compares forward and adjoint pressures
+  in double precision iterative solves. For LSQR it also checks the
+  receiver rows against the original equations.
+- `--reuse_adjoint` starts iterative receiver solves from earlier solutions
+  on a regular frequency grid. `inspect --progress` reports accepted guesses.
 - `solve_table(overwrite=False)` protects existing output files.
 - `rigid_sphere_point` accepts receivers at or beyond the source radius.
 
@@ -49,6 +56,8 @@
   It preserves the phase of tables with rounded direction vectors.
 - `surface_receivers` accounts for rounding at binary STL edges and vertices,
   including after mesh refinement. It rejects offsets that cross another wall.
+- `simulate` identifies misplaced microphones by input row, coordinates
+  and units. Resuming checks the CAD origin and length scale.
 - `solve_table` preserves the plane wave phase on translated meshes and
   protects thin walls and narrow gaps from single precision rounding.
 - `solve_table` checks the original LSQR equations for tight tolerances

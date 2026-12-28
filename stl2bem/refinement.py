@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ._inputs import TriangleLimitError, coordinates, frequencies, positive_count
+from ._inputs import TriangleLimitError, coordinates, frequencies, positive_count, surface_vertices
 from .analysis import Table
 from .bem_core import direction_grid
 from .comparison import compare_tables
@@ -106,8 +106,9 @@ def _meshes(model, edges, step, refine_at, radius, options):
                 delta = mesh.info["origin_shift"] - origin
                 mesh.verts += delta
                 mesh.centroids += delta
-                mesh.info.update(origin_shift=origin.copy(), bbox_min=mesh.verts.min(0),
-                                 bbox_max=mesh.verts.max(0))
+                used = surface_vertices(mesh.verts, mesh.tris)
+                mesh.info.update(origin_shift=origin.copy(), bbox_min=used.min(0),
+                                 bbox_max=used.max(0))
             yield edge, mesh
         return
     from .prep import refine_mesh
@@ -134,7 +135,7 @@ def refine_frequencies(model, mics, *, units, freqs, azimuths, edge_lengths, lim
                        receivers="surface", max_receiver_dist=0.05, max_shift=1e-6,
                        recenter="bbox", exterior_only=False, c=343., backend="auto",
                        precision="double", solver="direct", tol=1e-5, maxiter=None,
-                       chief_band=False, integration="analytic", dyn_quad=1):
+                       chief_band=False, integration="auto", dyn_quad=1, reuse_adjoint=False):
     """Refine a rigid STL or STEP model separately for each plane-wave frequency.
 
     Parameters
@@ -176,6 +177,9 @@ def refine_frequencies(model, mics, *, units, freqs, azimuths, edge_lengths, lim
         Sound speed in metres per second.
     backend, precision, solver, tol, maxiter, chief_band, integration, dyn_quad
         Solver settings as in `simulate`.
+    reuse_adjoint : bool, optional
+        Reuse receiver solutions within each mesh. Each refinement starts
+        with an independent solve.
 
     Returns
     -------
@@ -223,7 +227,7 @@ def refine_frequencies(model, mics, *, units, freqs, azimuths, edge_lengths, lim
                             np.array(list(pending)), grid, np.size(azimuths), np.size(elevations),
                             recenter, None, c=c, backend=backend, precision=precision,
                             solver=solver, tol=tol, maxiter=maxiter, chief_band=chief_band,
-                            integration=integration, dyn_quad=dyn_quad)
+                            integration=integration, dyn_quad=dyn_quad, reuse_adjoint=reuse_adjoint)
         for i, f in enumerate(table.freqs):
             history = pending[f]
             history.append(table.select(freqs=i))
