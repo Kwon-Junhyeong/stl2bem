@@ -1104,3 +1104,27 @@ def test_mixed_precision_unsupported(tmp_path, options):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [700], np.eye(3), path,
                     panel_indices=[2], backend="numpy", precision="mixed", **options)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1.9, True, np.bool_(True), "100"])
+def test_invalid_iteration_limit(tmp_path, limit):
+    mesh = mesh_from_arrays(*icosphere(.1, 0))
+    out = tmp_path / "table.h5"
+    with pytest.raises(ValueError, match="maxiter"):
+        solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                    [550], [[1, 0, 0]], out, panel_indices=[1], backend="numpy",
+                    solver="iterative", maxiter=limit)
+    assert not out.exists()
+
+
+def test_integer_rhs_preserves_fractional_solution():
+    a = np.array([[2.], [0.]])
+    np.testing.assert_allclose(BK.lstsq_solve(BK.lstsq_factor(a), np.array([1, 0])), [.5])
+
+
+def test_sphere_zeros_above_twenty():
+    from stl2bem.analytic import interior_dirichlet_ka
+
+    roots = interior_dirichlet_ka(n_max=2, count=9)
+    assert len(roots) == 27
+    np.testing.assert_allclose([x for x, n in roots if n == 0], np.pi * np.arange(1, 10))
