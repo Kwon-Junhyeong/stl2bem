@@ -339,7 +339,9 @@ The port center is outside the solid. Several wall points are equally close,
 about 4.96 mm away. The first row reports `outside 4.96 True`. Microphone 3
 reports `surface 0.0 False`. With `receivers="field"` the port microphone stays
 at the requested coordinates. Pass the same mode to `simulate` or use
-`--receivers field` on the command line.
+`--receivers field` on the command line. The mode applies to all microphones
+in one call. Run the port and lid microphones separately if they need
+different modes.
 
 | Receiver mode | Evaluation point | `distance_m` |
 |---|---|---|
@@ -352,7 +354,9 @@ units. `projected` always gives the nearest surface point. `position_m`
 uses the frame of `table.positions`. `max_receiver_dist` limits the surface
 or centroid distance in metres (default 0.05). When comparing meshes, check
 both the projected coordinates and the shift. Opposite sides of a port
-can have the same distance.
+can have the same distance. Also compare `evaluated` across microphones.
+Two distinct input points can project to the same spot. In that case
+both channels sample the same pressure even if neither projection has a tie.
 
 For a CLI preview, run the following command in [examples/array](../examples/array).
 
@@ -1363,6 +1367,8 @@ If `--out` is a directory, the filename includes the body, direction grid,
 point-source distance when applicable, formulation and receiver count.
 Choose a separate output for each solver or frequency grid. Use `--overwrite`
 to replace existing files or `--resume` to continue the same calculation.
+Each output must be distinct from every input and from the other outputs,
+including files linked under different names.
 If the solver selects near integration, the generated name includes `_near`
 followed by the quadrature order. To resume a particular table, pass its
 full `.h5` path to `--out`. Resuming continues only the main HDF5 file. If a requested free-field or SOFA
