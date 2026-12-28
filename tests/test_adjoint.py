@@ -786,6 +786,21 @@ def test_inconsistent_row_correction(tmp_path):
         bem.solve_table(*args, resume="check", **opts)
 
 
+@pytest.mark.parametrize("stored,requested", [("single", "double"), ("double", "single")])
+def test_adjoint_coordinate_precision(mesh, tmp_path, stored, requested):
+    file = tmp_path / "precision.h5"
+    args = (*system(mesh), np.eye(3), file)
+    cfg = dict(panel_indices=[0, 3], backend="numpy", save_adjoint=True,
+               verbose=False, use_chief=False)
+    with pytest.raises(bem.FrequencyLimitReached):
+        bem.solve_table(*args, max_frequencies=1, precision=stored, **cfg)
+    before = file.read_bytes()
+    for resume in ("check", True):
+        with pytest.raises(ValueError, match="precision"):
+            bem.solve_table(*args, resume=resume, precision=requested, **cfg)
+        assert file.read_bytes() == before
+
+
 def test_adjoint_resume(mesh, tmp_path):
     file = tmp_path / "partial.h5"
     args = (*system(mesh), np.eye(3), file)
