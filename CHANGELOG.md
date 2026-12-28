@@ -4,6 +4,7 @@
 
 ### Added
 
+- `solve_table(overwrite=False)` protects existing output files.
 - `rigid_sphere_point` accepts receivers at or beyond the source radius.
 
 ### Changed
@@ -11,8 +12,11 @@
 - `surface_receivers` shares the correction across nearby triangles on a
   flat face by default. Use `--no_resolve_seams` to restrict it to touching
   triangles.
+- `--resume` repeats affected solves in compatible tables that lack current
+  precision or residual checks. `inspect --progress` flags unverified results.
 - `estimate_cost` includes the pressure buffer, receiver blocks and GPU
   work arrays. Specify the integration rule or use `--dry_run` with the mesh.
+- In new HDF5 files, `positions` and `centroids` share one dataset.
 
 ### Fixed
 
