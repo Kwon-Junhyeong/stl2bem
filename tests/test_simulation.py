@@ -604,3 +604,25 @@ def test_resume_preserves_cad_origin(tmp_path):
         np.testing.assert_array_equal(f["freq_done"][:], [1, 1, 0])
     resumed = bem.simulate(model, mic, resume=True, **opts)
     np.testing.assert_allclose(resumed.positions + resumed.attrs["origin_shift"], mic)
+
+
+@pytest.mark.parametrize("target", ["model", "microphones", "materials", "output"])
+def test_overwrite_requires_distinct_files(device, tmp_path, target):
+    body, mics = device
+    out = tmp_path / "response.h5"
+    free = tmp_path / "response_free_field.h5"
+    materials = tmp_path / "coating.npz"
+    np.savez(materials, freqs=[550.], impedance=[500.])
+    out.write_bytes(b"previous result")
+    inputs = {"model": body, "microphones": mics, "materials": materials, "output": out}
+    free.hardlink_to(inputs[target])
+    before = {p: p.read_bytes() for p in inputs.values()}
+    args = ["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+            "--frequencies", "550", "--azimuths", "0", "--free_field", "--overwrite",
+            "--out", str(out)]
+    if target == "materials":
+        args += ["--materials", str(materials), "--rho", "1.2"]
+    with pytest.raises(SystemExit, match="distinct"):
+        main(args)
+    for path, original in before.items():
+        assert path.read_bytes() == original

@@ -62,3 +62,12 @@ def test_output_path_and_source_distances(tmp_path, table, name):
     assert written == tmp_path / "array.sofa"
     sofa = sf.read_sofa(str(written))
     np.testing.assert_allclose(sofa.SourcePosition, [[0, 0, 2], [90, 0, 3], [0, 90, 4]])
+
+
+def test_export_preserves_input_table(tmp_path):
+    source = tmp_path / "pressure.h5"
+    source.write_bytes(b"input")
+    (tmp_path / "pressure.sofa").hardlink_to(source)
+    with pytest.raises(ValueError, match="input table"):
+        write_sofa(source, source)
+    assert source.read_bytes() == b"input"
