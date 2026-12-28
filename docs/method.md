@@ -1009,7 +1009,11 @@ exp(−γ L) without subtracting the two large coefficients. At low
 frequencies the uniform pressure for a given derivative grows as
 1/k². When k times the larger column height is below 10⁻³, the
 solver instead prescribes the top pressure and solves for the two
-derivatives. The plane-wave solution at zero frequency is one.
+derivatives. The same choice applies when the cavity and port both
+span an integer number of half wavelengths. The uniform modes then
+impose the same constraint on the derivative at the junction. The
+solver switches when both column lengths h satisfy |sin(k h)| < 0.0005.
+The plane-wave solution at zero frequency is one.
 
 The virtual plane contributes M p_top + V g to the exterior equation,
 where M is the negative double layer and V the single layer. The
