@@ -11,6 +11,8 @@
 - `surface_receivers` shares the correction across nearby triangles on a
   flat face by default. Use `--no_resolve_seams` to restrict it to touching
   triangles.
+- `estimate_cost` includes the pressure buffer, receiver blocks and GPU
+  work arrays. Specify the integration rule or use `--dry_run` with the mesh.
 
 ### Fixed
 
