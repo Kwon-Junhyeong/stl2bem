@@ -18,6 +18,8 @@
   on a regular frequency grid. `inspect --progress` reports accepted guesses.
 - `solve_table(overwrite=False)` protects existing output files.
 - `rigid_sphere_point` accepts receivers at or beyond the source radius.
+- `simulate_vented` computes responses on rigid housings with a single
+  straight port and a cavity of constant cross section.
 
 ### Changed
 
