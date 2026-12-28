@@ -9,11 +9,26 @@
 
 ### Changed
 
+- `solve_table` can give different pressures on closely spaced opposing
+  panels because it selects near integration by default.
+  Specify `integration="analytic"` to retain the previous integration rule.
 - `surface_receivers` shares the correction across nearby triangles on a
   flat face by default. Use `--no_resolve_seams` to restrict it to touching
   triangles.
+- `solve_table` corrects the Burton-Miller normal derivative on nearby
+  panels with `integration="near"` and reduces the derivative weight at
+  low frequencies. Start a new file when recomputing these responses.
+- `solve_table` can promote a single precision iterative sweep to double
+  precision for nearby point sources. Check memory use with `--dry_run`.
+- `solve_table` checks the LSQR preconditioner on rigid bodies with CHIEF
+  points and across narrow gaps. High amplification can trigger another
+  factorization or leave the frequency incomplete.
+- `solve_table` uses tighter GMRES stopping criteria and corrects selected
+  single precision solutions in double precision.
 - `--resume` repeats affected solves in compatible tables that lack current
   precision or residual checks. `inspect --progress` flags unverified results.
+- `solve_table` uses less temporary storage for direct CPU solves and
+  processes large microphone arrays in blocks with GMRES.
 - `estimate_cost` includes the pressure buffer, receiver blocks and GPU
   work arrays. Specify the integration rule or use `--dry_run` with the mesh.
 - In new HDF5 files, `positions` and `centroids` share one dataset.
@@ -22,8 +37,16 @@
 
 - `surface_receivers` accounts for rounding at binary STL edges and vertices,
   including after mesh refinement. It rejects offsets that cross another wall.
+- `solve_table` preserves the plane wave phase on translated meshes and
+  protects thin walls and narrow gaps from single precision rounding.
+- `solve_table` checks the original LSQR equations for tight tolerances
+  on rigid bodies with active CHIEF points or close opposing panels.
+- `solve_table` rejects CHIEF points on or outside the mesh and checks
+  point source separation before rounding coordinates.
 - `points_inside` counts a ray crossing a shared edge once.
   `chief_points` samples widely separated shells individually.
+- `compute_p_total_panel_major` accepts centroid data without a triangle mesh
+  when CHIEF is disabled.
 - `rigid_sphere` and `rigid_sphere_point` handle zero frequency, including
   the static scattered field of a point source.
 
