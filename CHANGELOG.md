@@ -51,8 +51,9 @@
 
 ### Fixed
 
-- `load_table` keeps channel, frequency and direction counts in sync after
-  selection. It checks stored point sources against their directions.
+- `load_table` and `Table.select` update channel, frequency and direction
+  counts after selection. They reject out-of-range unsigned indices.
+- `load_table` checks stored point sources against their directions.
 - `write_csv` and `inspect --csv` find rounded directions when exporting
   all frequencies. Interpolation at a stored angle preserves the source
   coordinates.

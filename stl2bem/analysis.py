@@ -546,11 +546,12 @@ class Table:
 
     def select(self, receivers=None, doa=None, freqs=None) -> "Table":
         """Select receivers, directions and frequencies by index, slice or mask."""
-        r = _axis_index(receivers, "receivers")
-        d = _axis_index(doa, "directions")
-        f = _axis_index(freqs, "frequencies")
+        r = _axis_index(receivers, "receivers", len(self.positions))
+        d = _axis_index(doa, "directions", len(self.doa))
+        f = _axis_index(freqs, "frequencies", len(self.freqs))
         pressure = self.p[r][:, d][:, :, f]
-        attrs = _selection_attrs(self.attrs, pressure.shape, doa is not None)
+        indices = None if doa is None else np.arange(len(self.doa))[d]
+        attrs = _selection_attrs(self.attrs, pressure.shape, len(self.doa), indices)
         rows = self._input_rows
         if receivers is not None and rows is not None:
             rows = tuple(self.original_microphones[r].tolist())
@@ -558,7 +559,14 @@ class Table:
                      None if self.sources is None else self.sources[d], _input_rows=rows)
 
 
-def _axis_index(item, name):
+def _check_bounds(index, name, size):
+    # Check before NumPy converts unsigned indices to signed machine integers.
+    if index.size and index.dtype.kind in "iu":
+        if int(index.max()) >= size or int(index.min()) < -size:
+            raise IndexError(f"{name} index out of bounds for axis of size {size}")
+
+
+def _axis_index(item, name, size):
     """Keep one axis for scalar indices and treat tuples as sequences of indices."""
     if item is None:
         return slice(None)
@@ -567,18 +575,38 @@ def _axis_index(item, name):
     index = np.atleast_1d(item)
     if index.ndim != 1 or (index.size and index.dtype.kind not in "iub"):
         raise ValueError(f"{name} must be a one-dimensional array of indices")
+    _check_bounds(index, name, size)
     return index if index.size else slice(0)
 
 
-def _selection_attrs(attrs, shape, selected_directions):
+def _grid_shape(indices, count, n_az, n_el):
+    """Check that every selected azimuth retains the same ordered elevations."""
+    if not all(isinstance(n, (int, np.integer)) and n > 0 for n in (n_az, n_el)):
+        return None
+    if not indices.size or int(n_az) * int(n_el) != count:
+        return None
+    az, el = np.divmod(indices, int(n_el))
+    width = np.unique(el).size
+    if indices.size % width:
+        return None
+    az = az.reshape(-1, width)
+    el = el.reshape(-1, width)
+    if (np.all(el == el[0]) and np.all(az == az[:, :1])
+            and np.unique(az[:, 0]).size == len(az)):
+        return az.shape
+    return None
+
+
+def _selection_attrs(attrs, shape, count, indices):
     """Update axis counts and omit grid dimensions for arbitrary direction selections."""
     result = dict(attrs)
     for key, size in zip(("n_panels", "n_doa", "n_freq"), shape):
         if key in result:
             result[key] = size
-    if selected_directions:
-        result.pop("n_az", None)
-        result.pop("n_el", None)
+    if indices is not None:
+        grid = _grid_shape(indices, count, result.pop("n_az", None), result.pop("n_el", None))
+        if grid is not None:
+            result["n_az"], result["n_el"] = grid
     return result
 
 
@@ -1058,7 +1086,7 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
         if freqs.dtype != f["freqs"].dtype:
             freqs = f["freqs"][:]
         attrs = {k: (v.decode() if isinstance(v, bytes) else v) for k, v in f.attrs.items()}
-        r_idx = np.arange(len(pos))[_axis_index(receivers, "receivers")]
+        r_idx = np.arange(len(pos))[_axis_index(receivers, "receivers", len(pos))]
         if ring is not None:
             d_idx = _ring_indices(doa, sources, *ring)
         elif elevations is not None:
@@ -1102,7 +1130,8 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
         src = sources[d_idx] if sources is not None else None
         if notice := previous_precision_notice(f, freqs[f_idx], pos[r_idx], src):
             warnings.warn(notice, RuntimeWarning, stacklevel=2)
-    attrs = _selection_attrs(attrs, p.shape, elevations is not None or ring is not None)
+    indices = d_idx if elevations is not None or ring is not None else None
+    attrs = _selection_attrs(attrs, p.shape, len(doa), indices)
     rows = () if receivers is None else tuple((r_idx + 1).tolist())
     return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src, _input_rows=rows)
 
@@ -1352,6 +1381,7 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     src = np.arange(len(truth.doa)) if sources is None else np.asarray(sources)
     if src.ndim != 1 or (src.size and src.dtype.kind not in "iu"):
         raise ValueError("sources must be a one-dimensional array of integer indices")
+    _check_bounds(src, "sources", len(truth.doa))
     if not src.size:
         src = src.astype(np.intp)
     S = model.p[:, :, f_sel]
