@@ -80,10 +80,15 @@ jobs:
           python - <<'PY'
           import h5py
           import numpy as np
+          import stl2bem as bem
 
+          rows = bem.inspect_microphones("housing.stl", "mics.csv", units="mm")
+          table = bem.load_table("table.h5")
+          np.testing.assert_allclose(table.positions, [r.position_m for r in rows])
           with h5py.File("table.h5") as f:
               p = f["p"][:]
               assert p.shape == (4, 84, 5)
+              np.testing.assert_array_equal(table.spectrum(0), p[:, 3, :])
               assert f["freq_done"][:].all() and np.isfinite(p).all()
               az = np.deg2rad(np.arange(0, 360, 30))
               horizontal = np.column_stack((np.cos(az), np.sin(az), np.zeros_like(az)))
