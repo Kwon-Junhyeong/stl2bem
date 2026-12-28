@@ -1,5 +1,6 @@
 """Pressure tables from microphone coordinates in the CAD frame."""
 from pathlib import Path
+import warnings
 
 import h5py
 import numpy as np
@@ -65,6 +66,80 @@ def test_preview_in_cad_frame(device, tmp_path, capsys):
     assert "Mic 1: input outside" in output
     assert "Mic 2: input" not in output
     assert not folder.exists()
+
+
+@pytest.mark.parametrize("origin", ["bbox", "none", "centroid"])
+def test_inspect_microphones_in_input_units(device, origin):
+    body, mics = device
+    mics.write_text("x,y,z\n-2.3,-1.1,2.2\n0,0,2\n3.6,2.2,2\n", encoding="utf8")
+    opts = dict(units="mm", mic_units="cm", recenter=origin, max_edge=21, max_triangles=500)
+    rows = bem.inspect_microphones(body, mics, **opts)
+    assert all(isinstance(r, bem.MicrophonePlacement) and r.units == "cm" for r in rows)
+    assert [r.location for r in rows] == ["outside", "surface", "surface"]
+    assert not any(r.ambiguous for r in rows)
+    np.testing.assert_array_equal([r.requested for r in rows],
+                                  [[-2.3, -1.1, 2.2], [0, 0, 2], [3.6, 2.2, 2]])
+    np.testing.assert_allclose(rows[0].projected, [-2.3, -1.1, 2.], atol=1e-14, rtol=0)
+    np.testing.assert_allclose(rows[0].evaluated, [-2.3, -1.1, 2.0000001], atol=1e-14, rtol=0)
+    np.testing.assert_allclose([r.distance_m for r in rows], [.002, 0, 0], atol=1e-16)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        table = bem.simulate(body, mics, freqs=0, azimuths=0, backend="numpy", **opts)
+    np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
+    np.testing.assert_allclose(np.array([r.evaluated for r in rows]) * .01,
+                               table.positions + table.attrs["origin_shift"], atol=1e-16)
+
+
+def test_inspect_port_centre(monkeypatch):
+    from stl2bem import simulation
+
+    model = Path(__file__).parents[1] / "examples" / "array" / "housing.stl"
+    mics = [[23, 11, 20], [12, 0, 20]]
+    opts = dict(units="mm", exterior_only=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(simulation, "solve_table", lambda *a, **kw: pytest.fail("solver called"))
+        on_lid, port = bem.inspect_microphones(model, mics, **opts)
+    assert on_lid.location == "surface" and not on_lid.ambiguous
+    assert port.location == "outside" and port.ambiguous
+    assert port.distance_m == pytest.approx(.0049572, abs=1e-7)
+    assert np.linalg.norm(port.projected - port.requested) == pytest.approx(port.distance_m * 1000)
+    with pytest.warns(UserWarning, match=r"equally close to microphone 2 .*\(12, 0, 20\) mm"):
+        table = bem.simulate(model, mics, freqs=0, azimuths=0, backend="numpy", **opts)
+    np.testing.assert_array_equal(port.position_m, table.positions[1])
+    field, = bem.inspect_microphones(model, mics[1], receivers="field", **opts)
+    np.testing.assert_array_equal(field.projected, port.projected)
+    np.testing.assert_array_equal(field.evaluated, field.requested)
+    assert field.ambiguous and field.distance_m == 0
+
+
+def test_inspect_snap_uses_distinct_centroids(device):
+    body, _ = device
+    mics = [[-23, -11, 20]] * 2
+    opts = dict(units="mm", receivers="snap")
+    rows = bem.inspect_microphones(body, mics, **opts)
+    table = bem.simulate(body, mics, freqs=0, azimuths=0, backend="numpy", **opts)
+    np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
+    assert rows[0].distance_m < rows[1].distance_m
+    for r in rows:
+        np.testing.assert_allclose(r.projected, r.requested)
+        assert np.linalg.norm(r.evaluated - r.requested) == pytest.approx(r.distance_m * 1000)
+
+
+@pytest.mark.parametrize("settings, reason", [
+    (dict(units="inch"), "units"), (dict(mic_units="inch"), "mic_units"),
+    (dict(recenter="center"), "recenter"), (dict(max_receiver_dist=True), "max_receiver_dist"),
+    (dict(max_receiver_dist="1 mm"), "max_receiver_dist"),
+    (dict(max_receiver_dist=[1, 2]), "max_receiver_dist"),
+    (dict(max_receiver_dist=.0001), "microphone 2 .* mm is 0.2 mm"),
+])
+def test_placement_input_errors(device, settings, reason):
+    body, _ = device
+    mics = [[0, 0, 20], [2, -1, 20.2]]
+    opts = {"units": "mm", **settings}
+    with pytest.raises(ValueError, match=reason):
+        bem.inspect_microphones(body, mics, **opts)
+    with pytest.raises(ValueError, match=reason):
+        bem.simulate(body, mics, freqs=0, azimuths=0, backend="numpy", **opts)
 
 
 @pytest.mark.parametrize("mode, advice", [
@@ -149,6 +224,9 @@ def test_field_microphone_input(device, tmp_path, z, reason):
     args = ["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
             "--receivers", "field", "--frequencies", "500", "--azimuths", "0", "--out", str(path)]
     message = f"microphone 2 at CAD coordinates (2, -1, {z}) mm {reason}"
+    with pytest.raises(ValueError) as error:
+        bem.inspect_microphones(body, mics, units="mm", receivers="field")
+    assert str(error.value) == message
     for extra in (["--dry_run"], []):
         with pytest.raises(SystemExit) as error:
             main(args + extra)
@@ -302,6 +380,9 @@ def test_step_command(tmp_path):
     assert table.attrs["n_circles"] == 2
     assert table.attrs["mesh_type"] == "step"
     assert table.attrs["step_file"] == "housing.step"
+    rows = bem.inspect_microphones(model, model.with_name("mics.csv"), units="mm",
+                                   target_edge=5, min_circle_segments=32)
+    np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
     np.testing.assert_allclose(table.positions[:, 2], .010000001)
     np.testing.assert_array_equal(table.p, 1)
 
