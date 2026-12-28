@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import chain
 from pathlib import Path
+import warnings
 
 import h5py
 import numpy as np
@@ -12,7 +13,8 @@ import numpy as np
 from ._inputs import (coordinates, directions, elevation_groups, frequencies, positive_count,
                       source_positions)
 from ._metadata import file_error, file_label
-from ._table_io import pressure_axes, read_pressure
+from ._table_io import (pressure_axes, previous_precision_notice, read_pressure,
+                        warn_unverified_solve)
 from .analysis import Table, _ring_indices
 from .report import _azimuths, _csv_output, _mesh_summary
 
@@ -21,7 +23,7 @@ from .report import _azimuths, _csv_output, _mesh_summary
 def _open(table):
     if isinstance(table, Table):
         hz = frequencies(table.freqs)
-        grid = directions(table.doa)
+        grid = directions(table.doa, stored=True)
         pos = coordinates(table.positions, "receivers")
         if table.p.shape != (len(pos), len(grid), len(hz)):
             raise ValueError("pressure dimensions differ from the table axes")
@@ -33,12 +35,24 @@ def _open(table):
         expected = "point" if sources is not None else "plane"
         if table.attrs.get("incidence", expected) not in (expected, expected.encode()):
             raise ValueError("source_positions and incidence disagree")
-        data = Table(table.p, grid, np.asarray(table.freqs), pos, table.attrs, sources)
+        data = Table(table.p, grid, np.asarray(table.freqs), pos, table.attrs, sources,
+                     _input_rows=table._input_rows)
         yield data, np.ones(len(hz), bool)
     else:
         with h5py.File(table, "r") as f:
             hz, grid, pos, sources, done = pressure_axes(f)
             yield Table(f["p"], grid, hz, pos, dict(f.attrs), sources), done
+
+
+def _warn_selected(table, done, columns):
+    """Check the saved solves used in a comparison or frequency join."""
+    if isinstance(table.p, h5py.Dataset):
+        f = table.p.file
+        used = columns[done[columns]]
+        warn_unverified_solve(f, used)
+        if notice := previous_precision_notice(f, table.freqs[used], table.positions,
+                                               table.sources):
+            warnings.warn(notice, RuntimeWarning, stacklevel=3)
 
 
 def _same(a, b, label, atol):
@@ -50,31 +64,44 @@ def _convention(table):
     text = table.attrs.get("convention")
     if isinstance(text, bytes):
         text = text.decode()
-    if isinstance(text, str) and table.attrs.get("mesh_type") in ("free_field", b"free_field"):
+    if isinstance(text, str) and _free_field(table):
         text = text.removesuffix(" Free field: p = p_inc (no body).")
     return text
 
 
-def _match(a, b, max_shift):
+def _free_field(table):
+    return table.attrs.get("mesh_type") in ("free_field", b"free_field")
+
+
+def _match(a, b, max_shift, *, joining=False):
     left, right = _convention(a), _convention(b)
     if left is not None and right is not None and left != right:
         raise ValueError("pressure conventions differ between the tables")
-    _same(a.doa, b.doa, "source directions or their order", 1e-7)
     if (a.sources is None) != (b.sources is None):
         raise ValueError("cannot compare point sources with plane waves")
     if a.sources is not None:
-        _same(a.sources, b.sources, "source positions", 1e-8)
+        _same(a.sources, b.sources, "source positions", 0. if joining else 1e-8)
+    else:
+        u, v = a._wave_directions, b._wave_directions
+        if joining and (bool(a.attrs.get("normalized_directions")) !=
+                        bool(b.attrs.get("normalized_directions"))):
+            # Direction length affects the phase per metre even at equal angles.
+            _same(np.linalg.norm(u, axis=1), np.linalg.norm(v, axis=1),
+                  "plane-wave direction lengths", 8 * np.finfo(float).eps)
+        tol = 8 * np.finfo(float).eps if joining else 1e-7
+        _same(u, v, "source directions or their order", tol)
     origin_a = a.attrs.get("origin_shift", np.zeros(3))
     origin_b = b.attrs.get("origin_shift", np.zeros(3))
     if np.shape(origin_a) != (3,) or np.shape(origin_b) != (3,):
         raise ValueError("origin_shift must have three coordinates")
-    if not np.allclose(origin_a, origin_b, rtol=0, atol=1e-8):
+    if not np.allclose(origin_a, origin_b, rtol=0, atol=0. if joining else 1e-8):
         if "origin_shift" not in a.attrs or "origin_shift" not in b.attrs:
             raise ValueError("one table has no origin_shift and the other uses a shifted origin. "
                              "Check the CAD frame and the phase reference.")
         raise ValueError("origin_shift differs between the tables. Use the same CAD frame "
                          "and recenter setting.")
-    _same(a.attrs.get("c_sound", 343.), b.attrs.get("c_sound", 343.), "sound speeds", 1e-6)
+    _same(a.attrs.get("c_sound", 343.), b.attrs.get("c_sound", 343.), "sound speeds",
+          0. if joining else 1e-6)
     if a.positions.shape != b.positions.shape:
         raise ValueError("microphone counts differ between the tables")
     shift = np.linalg.norm(a.positions - b.positions, axis=1)
@@ -181,7 +208,7 @@ def _frequency_indices(tables, frequency, common, phase_step):
         selected = axes[0][indices[0]]
         if len(selected) < 2 or np.any(selected[1:] <= selected[:-1]):
             raise ValueError("phase steps require at least two frequencies in increasing order")
-    return zip(*indices)
+    return indices
 
 
 _PAIRS = ((0, 1, "table/reference"), (0, 2, "table/second_reference"),
@@ -239,7 +266,9 @@ def _compare(inputs, frequency, max_shift, limits, common, maxima, microphone, e
         rings = np.split(order, np.cumsum(np.bincount(groups))[:-1])
         previous = None
         previous_hz = np.nan
-        for cols in indices:
+        for (t, done), columns in zip(opened, indices):
+            _warn_selected(t, done, columns)
+        for cols in zip(*indices):
             p = []
             for k, ((t, done), col) in enumerate(zip(opened, cols)):
                 try:
@@ -307,21 +336,26 @@ def join_frequencies(*tables):
         incidence = "point" if first.sources is not None else "plane"
         for index, (table, done) in enumerate(opened):
             frequencies(table.freqs, table.attrs.get("c_sound", 343.))
-            free = table.attrs.get("mesh_type") == "free_field"
-            if free != (first.attrs.get("mesh_type") == "free_field"):
+            if _free_field(table) != _free_field(first):
                 raise ValueError("cannot join free-field and scattering responses")
-            _match(first, table, 0.)
+            _match(first, table, 0., joining=True)
             if _convention(table) != _convention(first):
                 raise ValueError("pressure conventions differ between the tables")
             if not done.all():
                 hz = table.freqs[np.flatnonzero(~done)[0]]
                 raise ValueError(f"incomplete pressure table at {hz:g} Hz")
+            _warn_selected(table, done, np.arange(len(table.freqs)))
             records.extend((hz, index, column) for column, hz in enumerate(table.freqs))
         records.sort()
         hz = np.array([row[0] for row in records])
         duplicate = np.flatnonzero(hz[1:] == hz[:-1])
         if duplicate.size:
             raise ValueError(f"duplicate frequency {hz[duplicate[0]]:g} Hz")
+        admittances = {complex(t.attrs.get("normalized_admittance", 0.))
+                       for t, _ in opened if "setup_sha256" in t.attrs and "rho" not in t.attrs}
+        if len(admittances) > 1:
+            warnings.warn("The tables use different uniform boundary admittances. "
+                          "Check the intended material at each frequency.", stacklevel=2)
         receivers = np.arange(len(first.positions))
         directions = np.arange(len(first.doa))
         dtype = np.result_type(np.complex64, *(t.p.dtype for t, _ in opened))
@@ -329,17 +363,24 @@ def join_frequencies(*tables):
         for i, (_, index, column) in enumerate(records):
             table, done = opened[index]
             p[:, :, i] = _pressure(table, done, column, receivers, directions)
-        keys = ("c_sound", "origin_shift", "convention")
+        keys = ("c_sound", "origin_shift", "convention", "normalized_directions")
         attrs = {k: first.attrs[k] for k in keys if k in first.attrs}
         attrs["incidence"] = incidence
         if any(table._frequency_interpolated for table, _ in opened):
             attrs["frequency_interpolated"] = True
         if "origin_shift" in attrs:
             attrs["origin_shift"] = np.array(attrs["origin_shift"], copy=True)
-        if first.attrs.get("mesh_type") == "free_field":
+        if _free_field(first):
             attrs["mesh_type"] = "free_field"
         sources = None if first.sources is None else first.sources.copy()
-        return Table(p, first.doa.copy(), hz, first.positions.copy(), attrs, sources)
+        rows = first._input_rows
+        for table, _ in opened[1:]:
+            if rows != table._input_rows and not np.array_equal(
+                    first.original_microphones, table.original_microphones):
+                rows = None
+                break
+        return Table(p, first.doa.copy(), hz, first.positions.copy(), attrs, sources,
+                     _input_rows=rows)
 
 
 def compare_tables(table, reference, *, frequency=None, max_shift=1e-6, limits=None,

@@ -4,6 +4,10 @@
 
 ### Added
 
+- `Table.original_microphones` preserves input row numbers after channel
+  selection. Use `write_csv(original_microphones=True)` to export them.
+- `Table.interpolate_azimuths(normalize=True)` removes the free-field response
+  before interpolation and restores it at the requested angles.
 - `solve_table(overwrite=False)` protects existing output files.
 - `rigid_sphere_point` accepts receivers at or beyond the source radius.
 
@@ -35,6 +39,10 @@
 
 ### Fixed
 
+- `load_table` keeps channel, frequency and direction counts in sync after
+  selection. It checks stored point sources against their directions.
+- `join_frequencies` checks source coordinates, phase origin and sound speed.
+  It preserves the phase of tables with rounded direction vectors.
 - `surface_receivers` accounts for rounding at binary STL edges and vertices,
   including after mesh refinement. It rejects offsets that cross another wall.
 - `solve_table` preserves the plane wave phase on translated meshes and

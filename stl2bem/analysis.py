@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import warnings
 
 import h5py
 import numpy as np
 
-from ._inputs import coordinates, directions, elevation_groups, frequencies, positive_count
-from ._table_io import frequency_status, read_pressure
+from ._inputs import (check_separation, check_source_distance, coordinates, directions,
+                      elevation_groups, frequencies, positive_count, unit_directions)
+from ._table_io import (frequency_status, krylov_failure, precision_failure, pressure_axes,
+                        previous_precision_notice, read_pressure, warn_unverified_solve)
 from .bem_core import direction_grid
 
 
@@ -29,6 +32,8 @@ class Table:
         Table metadata.
     sources : ndarray, shape (D, 3), optional
         Positions of the point sources [m] (near field). None for plane waves.
+    original_microphones : ndarray of int, shape (R,), or None
+        One-based row numbers in the original table, or None if the mapping is unknown.
     """
 
     p: np.ndarray
@@ -37,11 +42,28 @@ class Table:
     positions: np.ndarray
     attrs: dict = field(default_factory=dict)
     sources: np.ndarray | None = None
+    _input_rows: tuple[int, ...] | None = field(default=(), kw_only=True, repr=False)
+
+    @property
+    def original_microphones(self):
+        """One-based input rows in channel order, or None for an unknown mapping."""
+        if self._input_rows is None:
+            return None
+        if not self._input_rows:
+            return np.arange(1, len(self.positions) + 1)
+        return np.asarray(self._input_rows, dtype=np.intp)
+
+    @property
+    def _wave_directions(self):
+        """Directions used for the phase, retaining the convention of older tables."""
+        if self.attrs.get("normalized_directions"):
+            return unit_directions(np.asarray(self.doa, np.float64))
+        return self.doa
 
     @property
     def az_el(self):
         """Azimuth and elevation of every direction, in degrees."""
-        x, y, z = self.doa.T
+        x, y, z = np.asarray(self.doa, dtype=np.float64).T
         az = np.degrees(np.arctan2(y, x)) % 360
         el = np.degrees(np.arctan2(z, np.hypot(x, y)))
         return az, el
@@ -93,17 +115,37 @@ class Table:
             nearest = self.freqs[np.argmin(abs(self.freqs.astype(np.float64) - hz))]
             raise ValueError(f"{hz:.15g} Hz is absent. Nearest frequency: {nearest:.15g} Hz")
 
-        # Direction cosines are stored as float32, including repeated poles.
+        # Allow half a float32 spacing for stored direction cosines.
         match = np.isclose(self.doa, direction, rtol=np.finfo(np.float32).eps / 2,
-                           atol=16 * np.finfo(float).eps)
-        d = np.flatnonzero(match.all(axis=1))
+                           atol=_DIRECTION_ATOL).all(axis=1)
+        if self.attrs.get("normalized_directions"):
+            match |= np.isclose(self._wave_directions, direction, rtol=np.finfo(np.float32).eps / 2,
+                                atol=_DIRECTION_ATOL).all(axis=1)
+        if self.sources is not None:
+            # Rounded source coordinates are normalized before storing the direction.
+            near = np.isclose(self.doa, direction, rtol=_ROUND_TOL, atol=_DIRECTION_ATOL)
+            extra = np.flatnonzero(near.all(axis=1) & ~match)
+            points = self.sources[extra]
+            match[extra] = (points == points.astype(np.float32)).all(axis=1)
+            # A rounded direction may also have been scaled in double precision.
+            grid = direction.astype(np.float32)
+            axis = np.argmax(abs(grid))
+            scale = points[:, axis] / grid[axis]
+            match[extra] |= np.isclose(points / scale[:, None], grid,
+                                       rtol=_RANGE_TOL, atol=_DIRECTION_ATOL).all(axis=1)
+        d = np.flatnonzero(match)
         if not d.size:
             nearest = np.argmin(angle_between(self.doa, direction))
             a, e = self.az_el
             raise ValueError(f"({az:g}, {el:g}) deg is absent. Nearest direction: "
                              f"({a[nearest]:.8g}, {e[nearest]:.8g}) deg")
         if self.sources is not None:
-            d = _source_indices(self.sources, d, distance)
+            if distance is not None:
+                # An angle read back from the table already includes coordinate rounding.
+                gap = angle_between(self.doa[d], direction)
+                if np.all(gap <= np.degrees(_DIRECTION_ATOL)):
+                    direction = None
+            d = _source_indices(self.sources, d, distance, direction=direction)
         elif distance is not None:
             raise ValueError("distance applies only to point sources")
         result = self.p[:, d[0], f[0]]
@@ -171,7 +213,8 @@ class Table:
             if missing.size:
                 _rational_estimate(f, p, missing, order, result, ~stored)
 
-        keys = ("c_sound", "origin_shift", "convention", "incidence", "azimuth_step_deg")
+        keys = ("c_sound", "origin_shift", "convention", "incidence", "azimuth_step_deg",
+                "normalized_directions")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -179,7 +222,8 @@ class Table:
         if rational_order is not None:
             attrs["frequency_rational_order"] = order
         sources = None if self.sources is None else self.sources.copy()
-        return Table(result, self.doa.copy(), target.copy(), self.positions.copy(), attrs, sources)
+        return Table(result, self.doa.copy(), target.copy(), self.positions.copy(), attrs,
+                     sources, _input_rows=self._input_rows)
 
     @property
     def _frequency_interpolated(self):
@@ -252,7 +296,7 @@ class Table:
         candidates = np.setdiff1d(candidates, f, assume_unique=True)
         if not candidates.size:
             return candidates
-        _, groups = elevation_groups(directions(self.doa))
+        _, groups = elevation_groups(directions(self.doa, stored=True))
         scores = _frequency_scores(f, p, candidates, order, groups, scales)
         ranked = np.argsort(-scores, kind="stable")
         if spacing == 0:
@@ -358,7 +402,8 @@ class Table:
         indices = _ring_indices(self.doa, self.sources, elevation, distance)
         return _rms_magnitude(self.p[:, indices, :])
 
-    def interpolate_azimuths(self, azimuths, elevation=0, *, distance=None) -> "Table":
+    def interpolate_azimuths(self, azimuths, elevation=0, *, distance=None,
+                             normalize=False) -> "Table":
         """Interpolate complex pressures around a circle using a periodic cubic spline.
 
         Parameters
@@ -369,6 +414,10 @@ class Table:
             Stored elevation in degrees above the xy plane.
         distance : float, optional
             Point source distance in metres. Required for multiple ranges.
+        normalize : bool, optional
+            If True, divide out the free-field pressure at each microphone
+            and restore it at the requested angles. The default fits the
+            complex pressures directly.
 
         Returns
         -------
@@ -387,21 +436,31 @@ class Table:
         The spline interpolates the real and imaginary parts. Check it against
         pressures computed at directions between the input samples.
         """
-        from scipy.interpolate import CubicSpline
-
+        if not isinstance(normalize, (bool, np.bool_)):
+            raise ValueError("normalize must be a boolean")
         ids = _ring_indices(self.doa, self.sources, elevation, distance)
         grid = direction_grid(azimuths, elevation)
         if len(ids) < 4 or abs(elevation) == 90:
             raise ValueError("interpolation requires at least four directions away from the poles")
-        closed, step, target, _ = _azimuth_axis(self.doa, ids, azimuths)
-        spline = CubicSpline(step * np.arange(len(closed)), self.p[:, closed, :],
-                             axis=1, bc_type="periodic")
-        sources = None
-        if self.sources is not None:
-            radius = np.linalg.norm(self.sources[ids], axis=1).mean()
-            sources = grid * radius
-        attrs = dict(self.attrs, azimuth_step_deg=step)
-        return Table(spline(target), grid, self.freqs.copy(), self.positions.copy(), attrs, sources)
+        ring = self if len(ids) == len(self.doa) else self.select(doa=ids)
+        closed, step, target, exact = _azimuth_axis(ring.doa, np.arange(len(ids)), azimuths)
+        sources = _angular_sources(ring, grid, exact, azimuths, elevation, distance)
+        attrs = self._direction_attrs()
+        attrs["azimuth_step_deg"] = step
+
+        def spline(values):
+            return _ring_spline(values, closed, step, target)
+
+        return ring._interpolate_angles(grid, sources, exact, attrs, normalize, spline)
+
+    def _direction_attrs(self):
+        """Keep the acoustic reference and frequency provenance on a new direction grid."""
+        keys = ("c_sound", "origin_shift", "convention", "incidence", "normalized_directions",
+                "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated")
+        attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
+        if self.attrs.get("mesh_type") == "free_field":
+            attrs["mesh_type"] = "free_field"
+        return attrs
 
     def interpolate_directions(self, azimuths, elevations, *, distance=None,
                                normalize=True) -> "Table":
@@ -423,7 +482,8 @@ class Table:
         -------
         Table
             Pressures at every combination of the requested angles, with
-            elevation varying fastest. Existing samples retain their values.
+            elevation varying fastest. Stored samples retain their pressures
+            and the source coordinates used for their phase.
 
         Raises
         ------
@@ -444,33 +504,40 @@ class Table:
         az = np.atleast_1d(azimuths).astype(float)
         el = np.atleast_1d(elevations).astype(float)
         table = self
-        sources = None
         if self.sources is not None:
-            ids = _source_indices(self.sources, np.arange(len(self.doa)), distance, ring=True)
+            ids = _source_indices(self.sources, np.arange(len(self.doa)), distance)
             table = self.select(doa=ids)
-            radius = np.linalg.norm(table.sources, axis=1).mean()
-            sources = grid * radius
         elif distance is not None:
             raise ValueError("distance applies only to point sources")
-        f, p = _pressure_grid(table)
         levels, rings, target, exact = _direction_axes(table, az, el)
-        keys = ("c_sound", "origin_shift", "convention", "incidence", "frequency_nodes_hz",
-                "frequency_rational_order", "frequency_interpolated")
-        attrs = {k: table.attrs[k] for k in keys if k in table.attrs}
-        if table.attrs.get("mesh_type") == "free_field":
-            attrs["mesh_type"] = "free_field"
-        attrs.update(elevation_nodes_deg=levels, free_field_normalized=bool(normalize))
-        result = np.empty((len(table.positions), len(grid), len(f)), dtype=np.complex128)
-        out = Table(result, grid, f.copy(), table.positions.copy(), attrs, sources)
-        size = max(len(grid), len(table.doa), len(az) * len(levels)) * len(table.positions)
+        sources = _angular_sources(table, grid, exact, az, el, distance)
+        attrs = table._direction_attrs()
+        attrs["elevation_nodes_deg"] = levels
+
+        def spline(values):
+            return _direction_spline(values, levels, rings, target, len(az))
+
+        return table._interpolate_angles(grid, sources, exact, attrs, normalize, spline,
+                                         len(az) * len(levels))
+
+    def _interpolate_angles(self, grid, sources, exact, attrs, normalize, spline, aligned=0):
+        """Apply the angular spline in frequency blocks and preserve original samples."""
+        f, p = _pressure_grid(self)
+        if sources is not None and not normalize:
+            check_source_distance(sources, self.positions)
+        attrs["free_field_normalized"] = bool(normalize)
+        result = np.empty((len(self.positions), len(grid), len(f)), dtype=np.complex128)
+        out = Table(result, grid, np.asarray(self.freqs).copy(), self.positions.copy(),
+                    attrs, sources, _input_rows=self._input_rows)
+        size = max(len(grid), len(self.doa), aligned) * len(self.positions)
         step = max(1, _SPLINE_BLOCK_BYTES // max(1, 16 * size))
-        keep = exact >= 0
+        keep = _stored_directions(self, grid, sources, exact)
         for start in range(0, len(f), step):
             block = slice(start, start + step)
             values = p[:, :, block]
             if normalize:
-                values = values / free_field(table.select(freqs=block)).p
-            y = _direction_spline(values, levels, rings, target, len(az))
+                values = values / free_field(self.select(freqs=block)).p
+            y = spline(values)
             if normalize:
                 y *= free_field(out.select(freqs=block)).p
             y[:, keep] = p[:, exact[keep], block]
@@ -479,19 +546,40 @@ class Table:
 
     def select(self, receivers=None, doa=None, freqs=None) -> "Table":
         """Select receivers, directions and frequencies by index, slice or mask."""
-        def index(item):
-            if item is None:
-                return slice(None)
-            return [item] if isinstance(item, (int, np.integer)) else item
-
-        r, d, f = index(receivers), index(doa), index(freqs)
+        r = _axis_index(receivers, "receivers")
+        d = _axis_index(doa, "directions")
+        f = _axis_index(freqs, "frequencies")
         pressure = self.p[r][:, d][:, :, f]
-        attrs = dict(self.attrs)
-        for key, size in zip(("n_panels", "n_doa", "n_freq"), pressure.shape):
-            if key in attrs:
-                attrs[key] = size
+        attrs = _selection_attrs(self.attrs, pressure.shape, doa is not None)
+        rows = self._input_rows
+        if receivers is not None and rows is not None:
+            rows = tuple(self.original_microphones[r].tolist())
         return Table(pressure, self.doa[d], self.freqs[f], self.positions[r], attrs,
-                     None if self.sources is None else self.sources[d])
+                     None if self.sources is None else self.sources[d], _input_rows=rows)
+
+
+def _axis_index(item, name):
+    """Keep one axis for scalar indices and treat tuples as sequences of indices."""
+    if item is None:
+        return slice(None)
+    if isinstance(item, slice):
+        return item
+    index = np.atleast_1d(item)
+    if index.ndim != 1 or (index.size and index.dtype.kind not in "iub"):
+        raise ValueError(f"{name} must be a one-dimensional array of indices")
+    return index if index.size else slice(0)
+
+
+def _selection_attrs(attrs, shape, selected_directions):
+    """Update axis counts and omit grid dimensions for arbitrary direction selections."""
+    result = dict(attrs)
+    for key, size in zip(("n_panels", "n_doa", "n_freq"), shape):
+        if key in result:
+            result[key] = size
+    if selected_directions:
+        result.pop("n_az", None)
+        result.pop("n_el", None)
+    return result
 
 
 _ANGLE_TOL = np.degrees(np.finfo(np.float32).eps)
@@ -518,9 +606,50 @@ def _azimuth_axis(grid, ids, azimuths):
     return closed, step, target, np.where(on_grid, closed[index], -1)
 
 
+def _angular_sources(table, grid, exact, az, el, distance):
+    """Preserve point sources at their stored angles when no radius is specified."""
+    if table.sources is None:
+        return None
+    sources = grid * _source_radius(table.sources, distance)
+    if distance is None:
+        a, e = table.az_el
+        same = (exact >= 0) & (np.tile(el, np.size(az)) == e[exact])
+        same &= (np.repeat(az, np.size(el)) % 360 == a[exact]) | (abs(e[exact]) == 90)
+        sources[same] = table.sources[exact[same]]
+        grid[same] = table.doa[exact[same]]
+    return sources
+
+
+def _stored_directions(table, grid, sources, exact):
+    """Identify stored samples among the nearby angular knots."""
+    keep = exact >= 0
+    if sources is not None:
+        # A small angular change can move a point source past a receiver.
+        keep[keep] = np.all(sources[keep] == table.sources[exact[keep]], axis=1)
+    elif keep.any():
+        # Preserve both the stored coordinates and their phase convention.
+        stored = table.doa[exact[keep]]
+        target = grid[keep]
+        match = np.all(stored == target, axis=1)
+        match |= np.all(stored == target.astype(np.float32), axis=1)
+        # A single elevation can represent a whole ring of rounded vectors.
+        # Angles from az_el recover the azimuth of each one, but not its length.
+        rounded = ~match & np.all(stored == stored.astype(np.float32), axis=1)
+        if rounded.any():
+            x, y, z = np.asarray(stored[rounded], np.float64).T
+            u, v = target[rounded, :2].T
+            length = np.hypot(x, y) * np.hypot(u, v)
+            same_level = z == target[rounded, 2].astype(np.float32)
+            same_az = abs(x*v - y*u) <= _DIRECTION_ATOL * length
+            match[rounded] = (abs(z) < 1.) & same_level & same_az
+        keep[keep] = match
+        grid[keep] = stored[match]
+    return keep
+
+
 def _direction_axes(table, az, el):
     """Collect the rings, elevation knots and indices of requested samples."""
-    levels, groups = elevation_groups(directions(table.doa))
+    levels, groups = elevation_groups(directions(table.doa, stored=True))
     if len(levels) < 4:
         raise ValueError("interpolation requires at least four elevations")
     if el.min() < levels[0] - _ANGLE_TOL or el.max() > levels[-1] + _ANGLE_TOL:
@@ -545,6 +674,14 @@ def _direction_axes(table, az, el):
     return levels, rings, target, exact.ravel()
 
 
+def _ring_spline(values, ids, step, angles):
+    """Evaluate a periodic spline on a closed ring of azimuths."""
+    from scipy.interpolate import CubicSpline
+
+    ring = CubicSpline(step * np.arange(len(ids)), values[:, ids], axis=1, bc_type="periodic")
+    return ring(angles)
+
+
 def _direction_spline(values, levels, rings, target, n_az):
     """Interpolate one frequency block, with elevation varying fastest."""
     from scipy.interpolate import CubicSpline
@@ -555,9 +692,7 @@ def _direction_spline(values, levels, rings, target, n_az):
         if step is None:
             aligned[:, :, i] = values[:, ids]
         else:
-            ring = CubicSpline(step * np.arange(len(ids)), values[:, ids],
-                               axis=1, bc_type="periodic")
-            aligned[:, :, i] = ring(angles)
+            aligned[:, :, i] = _ring_spline(values, ids, step, angles)
     spline = CubicSpline(levels, aligned, axis=2, extrapolate=False)
     return spline(target).reshape(r, n_az * len(target), f)
 
@@ -707,7 +842,7 @@ def _ring_indices(grid, sources, elevation, distance):
         raise ValueError(f"multiple elevations match {el:g} deg")
     indices = np.flatnonzero(groups == match[0])
     if sources is not None:
-        return _source_indices(sources, indices, distance, ring=True)
+        return _source_indices(sources, indices, distance)
     if distance is not None:
         raise ValueError("distance applies only to point sources")
     return indices
@@ -722,24 +857,158 @@ def _rms_magnitude(p):
     return np.sqrt(magnitude.mean(axis=1))
 
 
-def _source_indices(sources, indices, distance, *, ring=False):
+_RANGE_TOL = 8 * np.finfo(float).eps
+_ROUND_TOL = 2 * np.finfo(np.float32).eps
+_DIRECTION_ATOL = 16 * np.finfo(float).eps
+
+
+def _radius_bounds(low, high):
+    """Norm bounds before rounding nonnegative coordinates to float32."""
+    lo = (low.astype(float) + np.nextafter(low, np.float32(0))) / 2
+    hi = (high.astype(float) + np.nextafter(high, np.float32(np.inf))) / 2
+    return np.linalg.norm(lo, axis=1), np.linalg.norm(hi, axis=1)
+
+
+def _source_radius(points, distance, radii=None):
+    """Recover a common scale for a ring of rounded positions or direction cosines."""
+    if distance is not None:
+        return float(distance)
+    points = np.abs(np.asarray(points, dtype=float))
+    if radii is None:
+        radii = np.linalg.norm(points, axis=1)
+    mean = radii.mean()
+    if not _RANGE_TOL * mean < np.ptp(radii) <= 2 * _ROUND_TOL * mean:
+        return mean
+    single = points.astype(np.float32)
+    precise = (points != single).any(axis=1)
+    if precise.any():
+        # One full-precision row fixes the radius or scales a rounded unit vector.
+        # Normalization can shift its largest direction cosine by one float32 step.
+        i = np.argmax(precise)
+        peak = points[i].max()
+        axis = np.float32(peak / radii[i])
+        below = np.nextafter(axis, np.float32(0))
+        above = np.nextafter(axis, np.float32(np.inf))
+        for scale in (radii[i], peak / axis, peak / below, peak / above):
+            exact = np.isclose(radii, scale, rtol=_RANGE_TOL, atol=0)
+            if _rounded_ranges(points[~exact], scale).all():
+                return scale
+        return mean
+    low, high = _radius_bounds(single, single)
+    lo, hi = low.max(), high.min()
+    scale = float(np.float32(mean))
+    return (lo + hi) / 2 if lo < hi and not lo < scale < hi else scale
+
+
+def _rounded_ranges(points, target):
+    """Identify ranges consistent with single-precision coordinates or directions."""
+    points = np.abs(points)
+    single = points.astype(np.float32)
+    stored = (points == single).all(axis=1)
+    same = np.empty(len(points), dtype=bool)
+    if stored.any():
+        same[stored] = _rounded_positions(single[stored], target)
+    if not stored.all():
+        same[~stored] = _scaled_directions(points[~stored], target)
+    return same
+
+
+def _scaled_directions(points, scale):
+    """Check whether removing the scale recovers a rounded grid of unit vectors."""
+    unit = points / scale
+    grid = unit.astype(np.float32)
+    scaled = np.isclose(unit, grid, rtol=_RANGE_TOL, atol=0).all(axis=1)
+    low, high = _radius_bounds(grid, grid)
+    return scaled & (low < 1) & (1 < high)
+
+
+def _rounded_positions(single, target):
+    """Check single-precision positions against a possible source radius."""
+    low, high = _radius_bounds(single, single)
+    same = (low < target) & (target < high)
+    if same.all():
+        return same
+    # A float32 grid scaled in single precision rounds a second time.
+    scale = np.float32(target)
+    unit = single / scale
+    below = np.nextafter(unit, np.float32(0))
+    above = np.nextafter(unit, np.float32(np.inf))
+    first = np.where(below * scale == single, below, unit)
+    last = np.where(above * scale == single, above, unit)
+    valid = np.all((first * scale == single) | (last * scale == single), axis=1)
+    low, high = _radius_bounds(first, last)
+    return same | (valid & (low < 1) & (1 < high))
+
+
+def _rounded_on_ray(points, direction, target):
+    """Match positions rounded before or after scaling the specified direction."""
+    grid = direction.astype(np.float32)
+    candidates = ((direction * target).astype(np.float32), grid * np.float32(target),
+                  grid.astype(float) * target)
+    return np.logical_or.reduce([
+        np.isclose(points, pos, rtol=_RANGE_TOL, atol=_DIRECTION_ATOL * target).all(axis=1)
+        for pos in candidates
+    ])
+
+
+def _source_indices(sources, indices, distance, *, direction=None):
     """Select point sources by range after matching the direction."""
-    radii = np.linalg.norm(sources[indices], axis=1)
-    tol = 8 * np.finfo(radii.dtype).eps
+    if distance is not None:
+        distance = _scalar(distance, "distance")
+        if distance <= 0:
+            raise ValueError("distance must be positive")
+    points = np.asarray(sources[indices], dtype=np.float64)
+    radii = np.linalg.norm(points, axis=1)
+    target = _source_radius(points, distance, radii)
+    same = np.isclose(radii, target, rtol=_RANGE_TOL, atol=0)
+    rounded = ~same & np.isclose(radii, target, rtol=_ROUND_TOL, atol=0)
+    if rounded.any():
+        rounded[rounded] = _rounded_ranges(points[rounded], target)
+        if same.any() and rounded.any():
+            from scipy.spatial import cKDTree
+
+            # An exact range takes precedence only on its own ray.
+            rays = points[same] / radii[same, None]
+            _, nearest = cKDTree(rays).query(points[rounded] / radii[rounded, None])
+            rounded[rounded] = ~_rounded_on_ray(points[rounded], rays[nearest], target)
+        if rounded.any() and _overlapping_ranges(points[rounded], radii[rounded]):
+            raise ValueError("multiple ranges on the same ray. Use Table.select to choose one")
+        if direction is not None and distance is not None and rounded.any():
+            rounded[rounded] = _rounded_on_ray(points[rounded], direction, target)
+        same |= rounded
     if distance is None:
-        if not np.allclose(radii, radii[0], rtol=tol, atol=0):
-            if ring:
+        if not same.all():
+            if direction is None:
                 raise ValueError("multiple ranges at this elevation. Specify distance in metres")
             raise ValueError("multiple point sources in this direction. Specify distance in metres")
         return indices
-    distance = _scalar(distance, "distance")
-    if distance <= 0:
-        raise ValueError("distance must be positive")
-    same = np.isclose(radii, distance, rtol=tol, atol=0)
     if not same.any():
         nearest = radii[np.argmin(abs(radii - distance))]
         raise ValueError(f"{distance:g} m is absent. Nearest distance: {nearest:g} m")
     return indices[same]
+
+
+def _overlapping_ranges(points, radii):
+    """Detect distinct rounded ranges on the same ray, allowing repeated samples."""
+    if np.ptp(radii) <= _RANGE_TOL * radii.max():
+        return False
+    from scipy.spatial import cKDTree
+
+    _, unique = np.unique(points, axis=0, return_index=True)
+    radii = radii[unique]
+    rays = points[unique] / radii[:, None]
+    tree = cKDTree(rays)
+    counts = tree.query_ball_point(rays, _ROUND_TOL, return_length=True)
+    close = np.flatnonzero(counts > 1)
+    if not close.size or np.ptp(radii[close]) <= _RANGE_TOL * radii.max():
+        return False
+    for i in close:
+        neighbors = tree.query_ball_point(rays[i], _ROUND_TOL)
+        other = abs(radii[neighbors] - radii[i]) > _RANGE_TOL * radii[i]
+        if np.isclose(rays[neighbors][other], rays[i], rtol=_ROUND_TOL,
+                      atol=_DIRECTION_ATOL).all(axis=1).any():
+            return True
+    return False
 
 
 def _band_mask(freqs, band):
@@ -760,8 +1029,9 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     ----------
     path : str or Path
         HDF5 file.
-    receivers : array_like of int, optional
-        Receiver indices in output order. Repeated indices repeat the channel. Default: all.
+    receivers : int, slice or array_like, optional
+        Zero-based indices or a boolean mask. Repeated indices repeat the channel.
+        Default: all receivers.
     elevations : float or array_like, optional
         Elevations [deg]. Only the directions of the nearest elevation rows of an azimuth by
         elevation grid are read. Default: all directions.
@@ -775,26 +1045,23 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     Raises
     ------
     ValueError
-        If the band is empty, the selected frequencies include unfinished or unconverged results,
-        or the selected pressures contain non-finite values.
+        If the axes are invalid, the band is empty, the selected frequencies include
+        unfinished or unconverged results, or the selected pressures contain non-finite values.
     """
+    return _load_table(path, receivers, elevations, band)
+
+
+def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
+    """Read selected samples. A ring requires an exact elevation and a single range."""
     with h5py.File(path, "r") as f:
-        doa = f["doa_grid"][:].astype(np.float64)
-        freqs = f["freqs"][:]
-        pos = (f["positions"] if "positions" in f else f["centroids"])[:].astype(np.float64)
+        freqs, doa, pos, sources, done = pressure_axes(f)
+        if freqs.dtype != f["freqs"].dtype:
+            freqs = f["freqs"][:]
         attrs = {k: (v.decode() if isinstance(v, bytes) else v) for k, v in f.attrs.items()}
-        if ("incidence" in attrs
-                and attrs["incidence"] != ("point" if "source_positions" in f else "plane")):
-            raise ValueError("source_positions and incidence disagree")
-        if f["p"].shape != (len(pos), len(doa), len(freqs)):
-            raise ValueError("pressure dimensions differ from the table axes")
-        r_idx = np.arange(len(pos))
-        if receivers is not None:
-            index = np.atleast_1d(receivers)
-            if index.ndim != 1 or (index.size and index.dtype.kind not in "iub"):
-                raise ValueError("receivers must be a one-dimensional array of indices")
-            r_idx = r_idx[index] if index.size else r_idx[:0]
-        if elevations is not None:
+        r_idx = np.arange(len(pos))[_axis_index(receivers, "receivers")]
+        if ring is not None:
+            d_idx = _ring_indices(doa, sources, *ring)
+        elif elevations is not None:
             requested = np.atleast_1d(elevations)
             if requested.ndim != 1 or not len(requested) or not np.isfinite(requested).all():
                 raise ValueError("elevations must contain finite angles")
@@ -806,29 +1073,38 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
         f_idx = np.flatnonzero(_band_mask(freqs, band))
         if not f_idx.size:
             raise ValueError("no frequencies in the selected band")
-        done, failed, mismatch = frequency_status(f, freqs)
-        if failed[f_idx].any():
-            hz = freqs[f_idx[failed[f_idx]][0]]
-            if "direct_method" in f:
-                raise ValueError(f"invalid refinement record at {hz:g} Hz. "
-                                 "Resume the calculation or select a completed band.")
-            raise ValueError(f"iterative solver did not converge at {hz:g} Hz. "
-                             "Resume with a higher iteration limit or select a converged band.")
-        if mismatch[f_idx].any():
-            hz = freqs[f_idx[mismatch[f_idx]][0]]
-            raise ValueError(f"pressure check incomplete or failed at {hz:g} Hz")
         if not done[f_idx].all():
+            _, failed, mismatch = frequency_status(f, freqs)
+            if failed[f_idx].any():
+                hz = freqs[f_idx[failed[f_idx]][0]]
+                if "direct_method" in f:
+                    raise ValueError(f"invalid refinement record at {hz:g} Hz. "
+                                     "Resume the calculation or select a completed band.")
+                index = f_idx[failed[f_idx]][0]
+                detail = krylov_failure(f, index)
+                if precision_failure(f, index):
+                    raise ValueError(f"incomplete iterative result at {hz:g} Hz. {detail}")
+                detail = detail or "Increase the iteration limit or select a converged band."
+                raise ValueError(f"iterative solver did not converge at {hz:g} Hz. {detail}")
+            if mismatch[f_idx].any():
+                hz = freqs[f_idx[mismatch[f_idx]][0]]
+                raise ValueError(f"pressure check incomplete or failed at {hz:g} Hz")
             hz = freqs[f_idx[~done[f_idx]][0]]
             raise ValueError(f"incomplete table at {hz:g} Hz. Resume the calculation "
                              "or select a completed band.")
+        warn_unverified_solve(f, f_idx)
         p = read_pressure(f["p"], r_idx, d_idx, f_idx)
         if not np.isfinite(p).all():
             raise ValueError("selected pressures contain non-finite values")
         if ("setup_sha256" in attrs and attrs.get("incidence") == "plane"
                 and not np.all(p[:, :, freqs[f_idx] == 0] == 1)):
             raise ValueError("inconsistent plane-wave pressure at 0 Hz")
-        src = f["source_positions"][:][d_idx] if "source_positions" in f else None
-    return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src)
+        src = sources[d_idx] if sources is not None else None
+        if notice := previous_precision_notice(f, freqs[f_idx], pos[r_idx], src):
+            warnings.warn(notice, RuntimeWarning, stacklevel=2)
+    attrs = _selection_attrs(attrs, p.shape, elevations is not None or ring is not None)
+    rows = () if receivers is None else tuple((r_idx + 1).tolist())
+    return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src, _input_rows=rows)
 
 
 def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Table:
@@ -850,7 +1126,8 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Ta
     table : Table
         Free-field pressure normalized to unity at the origin.
     """
-    pos = t.positions if positions is None else coordinates(positions, 'positions')
+    pos = t.positions if positions is None else coordinates(positions, "positions")
+    rows = t._input_rows if positions is None else None
     if c is None:
         c = t.attrs.get("c_sound", 343.0)
     if not np.isfinite(c) or c <= 0:
@@ -865,17 +1142,19 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Ta
     if point:
         s = t.sources
         r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
-        if (r == 0).any():
-            raise ValueError("point sources must not coincide with receivers")
         r0 = np.linalg.norm(s, axis=1)[None]
+        check_separation(r, r0)
         if (r0 == 0).any():
             raise ValueError("a point source at the origin cannot be normalized")
         dr = ((pos * pos).sum(1)[:, None] - 2 * pos @ s.T) / (r + r0)
         p = (r0 / r)[:, :, None] * np.exp(-1j * dr[:, :, None] * k[None, None, :])
-        return Table(p, t.doa.copy(), t.freqs.copy(), pos, attrs, s.copy())
+        return Table(p, t.doa.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
     d = t.doa if doa is None else directions(doa)
-    p = np.exp(1j * (pos @ d.T)[:, :, None] * k[None, None, :])
-    return Table(p, d, t.freqs.copy(), pos, attrs)
+    wave = t._wave_directions if doa is None else unit_directions(d)
+    if wave is not d:
+        attrs["normalized_directions"] = True
+    p = np.exp(1j * (pos @ wave.T)[:, :, None] * k[None, None, :])
+    return Table(p, d, t.freqs.copy(), pos, attrs, _input_rows=rows)
 
 
 def azimuth_ring(n: int = 360, elevation_deg: float = 0.0) -> np.ndarray:

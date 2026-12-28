@@ -1,5 +1,6 @@
 """Differences at a single microphone and elevation."""
 import csv
+import warnings
 
 import h5py
 import numpy as np
@@ -19,6 +20,29 @@ def pair(tmp_path):
     with h5py.File(files[0], "r+") as f:
         f["p"][1, 2::3, 0] *= 2 * np.exp(1j * np.deg2rad(359))
     return files
+
+
+def test_previous_solver_notices(pair, tmp_path):
+    first, second = pair
+    with h5py.File(first, "r+") as f:
+        f.attrs["solver_precision"] = "single"
+        f["solver_krylov"] = np.array([b"lsqr", b""])
+    notice = "no inverse gain check"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        list(compare_tables(first, second, frequency=2000))
+    with pytest.warns(RuntimeWarning, match=notice):
+        list(compare_tables(first, second, frequency=1000))
+    with pytest.warns(RuntimeWarning, match=notice):
+        main(["compare", str(first), str(second)])
+    with pytest.warns(RuntimeWarning, match=notice):
+        main(["inspect", str(first), "--spectrum", "1"])
+    with pytest.warns(RuntimeWarning, match=notice):
+        main(["inspect", str(first), "--csv", str(tmp_path / "all.csv")])
+    with h5py.File(second, "r+") as f:
+        f["freqs"][:] = [3000, 4000]
+    with pytest.warns(RuntimeWarning, match=notice):
+        join_frequencies(first, second)
 
 
 def test_phase_steps(pair, capsys):
@@ -100,6 +124,60 @@ def test_join_point_sources(pair, tmp_path):
     moved.sources *= 2
     with pytest.raises(ValueError, match="source positions"):
         join_frequencies(moved, hi)
+
+
+def test_join_nearby_sources(tmp_path):
+    paths = [tmp_path / name for name in ("low.h5", "high.h5")]
+    for i, path in enumerate(paths):
+        source = [[1. + (i + 1) * 1e-9, 0., 0.]]
+        write_free_field([[1., 0., 0.]], None, [1000. + i], path, sources=source, verbose=False)
+    low, high = map(load_table, paths)
+    np.testing.assert_allclose(abs(low.p), 2 * abs(high.p), rtol=1e-6)
+    for inputs in (paths, (high, low)):
+        with pytest.raises(ValueError, match="source positions"):
+            join_frequencies(*inputs)
+
+
+def test_join_point_source_turns(tmp_path):
+    files = [tmp_path / "a.h5", tmp_path / "b.h5"]
+    for path, hz, angle in zip(files, [500, 1000], [-90., 270.]):
+        source = .4 * direction_grid(angle)
+        write_free_field([[0., 0., 0.]], None, [hz], path, sources=source, verbose=False)
+    np.testing.assert_array_equal(join_frequencies(*files).freqs, [500, 1000])
+    assert direction_grid(-1e-14)[0, 1] < 0.
+
+
+def test_join_boundary_conditions(tmp_path):
+    from stl2bem import mesh_from_arrays, solve_table
+    from stl2bem.shapes import box
+
+    mesh = mesh_from_arrays(*box(.1, .1, .1, 2))
+    paths = [tmp_path / name for name in ("rigid.h5", "lined.h5")]
+    grid = direction_grid([0., 90.])
+    for path, hz, beta in zip(paths, [1000., 1100.], [0., .8]):
+        solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, [hz],
+                    grid, path, panel_indices=[1], backend="numpy", use_chief=False,
+                    normalized_admittance=beta, precision="double", verbose=False)
+    with pytest.warns(UserWarning, match="admittances"):
+        join_frequencies(*paths)
+    field = tmp_path / "field.h5"
+    write_free_field(load_table(paths[0]).positions, grid, [500.], field, verbose=False)
+    with h5py.File(field, "r+") as f:
+        f.attrs["mesh_type"] = np.bytes_("free_field")
+    for a, b in [(field, paths[0]), (paths[0], field), (load_table(field), load_table(paths[0]))]:
+        with pytest.raises(ValueError, match="free-field"):
+            join_frequencies(a, b)
+
+
+@pytest.mark.parametrize("az, speed, reason", [
+    (5e-6, 343., "source directions"), (0., 343.0000009, "sound speeds")])
+def test_join_distant_receiver(tmp_path, az, speed, reason):
+    pos = [[10000., 10000., 0.]]
+    a, b = tmp_path / "a.h5", tmp_path / "b.h5"
+    write_free_field(pos, direction_grid(0.), [18000.], a, verbose=False)
+    write_free_field(pos, direction_grid(az), [20000.], b, c=speed, verbose=False)
+    with pytest.raises(ValueError, match=reason):
+        join_frequencies(a, b)
 
 
 def test_join_different_coordinates(pair):
