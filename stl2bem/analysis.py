@@ -105,15 +105,59 @@ class Table:
             If the requested frequency or source is absent or ambiguous.
         """
         hz = _scalar(frequency, "frequency")
+        d = self._matching_sources(azimuth, elevation, distance)
+        f = np.flatnonzero(_band_mask(self.freqs, (hz, hz)))
+        if not f.size:
+            nearest = self.freqs[np.argmin(abs(self.freqs.astype(np.float64) - hz))]
+            raise ValueError(f"{hz:.15g} Hz is absent. Nearest frequency: {nearest:.15g} Hz")
+        result = self.p[:, d[0], f[0]]
+        if d.size > 1 or f.size > 1:
+            _check_duplicates(self.p[:, d[:, None], f], result[:, None, None])
+        return result
+
+    def spectrum(self, azimuth, elevation=0, *, distance=None):
+        """Return the complex pressure at every microphone and frequency for one source.
+
+        Parameters
+        ----------
+        azimuth : float
+            Source azimuth in degrees from +x towards +y.
+        elevation : float
+            Elevation in degrees above the xy plane, from -90 to 90.
+        distance : float, optional
+            Distance from the origin in metres for point sources on the same ray.
+
+        Returns
+        -------
+        ndarray of complex, shape (R, F)
+            Pressure relative to the incident pressure at the origin. Rows follow
+            channel order and columns follow `freqs`, including repeated frequencies.
+
+        Raises
+        ------
+        ValueError
+            If the source is absent or ambiguous, the frequency axis is empty
+            or duplicate samples disagree.
+        """
+        d = self._matching_sources(azimuth, elevation, distance)
+        result = self.p[:, d[0], :]
+        reference = result
+        if np.any(self.freqs[1:] <= self.freqs[:-1]):
+            _, first, inverse = np.unique(self.freqs, return_index=True, return_inverse=True)
+            if first.size < self.freqs.size:
+                reference = result[:, first[inverse]]
+                _check_duplicates(result, reference)
+        for i in d[1:]:
+            _check_duplicates(self.p[:, i, :], reference)
+        return result
+
+    def _matching_sources(self, azimuth, elevation, distance):
+        """Find all stored samples on the requested ray and at the requested range."""
         az = _scalar(azimuth, "azimuth") % 360
         el = _scalar(elevation, "elevation")
         direction = direction_grid(az, el)[0]
         if not self.freqs.size or not self.doa.size:
             raise ValueError("the table has no frequencies or directions")
-        f = np.flatnonzero(_band_mask(self.freqs, (hz, hz)))
-        if not f.size:
-            nearest = self.freqs[np.argmin(abs(self.freqs.astype(np.float64) - hz))]
-            raise ValueError(f"{hz:.15g} Hz is absent. Nearest frequency: {nearest:.15g} Hz")
 
         # Allow half a float32 spacing for stored direction cosines.
         match = np.isclose(self.doa, direction, rtol=np.finfo(np.float32).eps / 2,
@@ -148,12 +192,7 @@ class Table:
             d = _source_indices(self.sources, d, distance, direction=direction)
         elif distance is not None:
             raise ValueError("distance applies only to point sources")
-        result = self.p[:, d[0], f[0]]
-        if d.size > 1 or f.size > 1:
-            values = self.p[:, d[:, None], f]
-            if not np.allclose(values, result[:, None, None], rtol=0, atol=1e-12):
-                raise ValueError("duplicate entries disagree. Use Table.select to choose one")
-        return result
+        return d
 
     def interpolate_frequencies(self, freqs, *, rational_order=None) -> "Table":
         """Estimate complex pressures at frequencies within the sampled range.
@@ -557,6 +596,11 @@ class Table:
             rows = tuple(self.original_microphones[r].tolist())
         return Table(pressure, self.doa[d], self.freqs[f], self.positions[r], attrs,
                      None if self.sources is None else self.sources[d], _input_rows=rows)
+
+
+def _check_duplicates(values, reference):
+    if not np.allclose(values, reference, rtol=0, atol=1e-12):
+        raise ValueError("duplicate entries disagree. Use Table.select to choose one")
 
 
 def _check_bounds(index, name, size):
@@ -1331,6 +1375,18 @@ def _elevation_degrees(directions):
     return np.degrees(np.arctan2(z, np.hypot(x, y)))
 
 
+def _permuted_microphones(truth, model):
+    """Require a unique one-to-one match within one micrometre, as in compare_tables."""
+    if np.array_equal(truth, model):
+        return False
+    from scipy.spatial import cKDTree
+
+    distances, indices = cKDTree(model).query(truth, k=2)
+    order = indices[:, 0]
+    return (np.all(distances[:, 0] <= 1e-6) and np.all(distances[:, 1] > 1e-6)
+            and np.unique(order).size == len(truth) and np.any(order != np.arange(len(truth))))
+
+
 def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
               search: str = "azimuth", sources=None) -> dict:
     """Estimate the angular error for each source direction using a steering table.
@@ -1372,6 +1428,12 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``sources`` has the wrong shape or contains non-integer indices.
     IndexError
         If a source index is out of bounds for ``truth.doa``.
+
+    Warns
+    -----
+    UserWarning
+        If microphone positions match uniquely within one micrometre but in a
+        different order. The calculation uses the supplied channel order.
     """
     if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
             or not np.allclose(truth.freqs, model.freqs)):
@@ -1389,6 +1451,9 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     _check_bounds(src, "sources", len(truth.doa))
     if not src.size:
         src = src.astype(np.intp)
+    elif _permuted_microphones(truth.positions, model.positions):
+        warnings.warn("Microphone positions match in a different order. "
+                      "Check the channel order in truth and model.", stacklevel=2)
     S = model.p[:, :, f_sel]
     est = np.empty((len(src), 3))
     bounds = np.empty((len(src), 2))
