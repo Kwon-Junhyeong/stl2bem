@@ -24,6 +24,15 @@ def solve(m, path, hz, **opts):
                            path, **setup)
 
 
+def test_resume_adjoint_precision(mesh, tmp_path):
+    path = tmp_path / "resume.h5"
+    hz = [500., 510., 520.]
+    solve(mesh, path, hz, save_adjoint=True, krylov="gmres")
+    with pytest.raises(ValueError, match="precision"):
+        solve(mesh, path, hz, resume="check", save_adjoint=True, krylov="gmres",
+              precision="single", reuse_adjoint=False)
+
+
 @pytest.mark.parametrize("precision,check", [("double", False), ("double", True),
                                              ("mixed", False)])
 def test_receiver_sweep(mesh, tmp_path, precision, check):
