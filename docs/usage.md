@@ -21,11 +21,15 @@ The default installation runs on the CPU. Install optional packages from the rep
 | Merge CAD parts on a voxel grid | `python -m pip install ".[prep]"` |
 | Mesh a STEP model with Gmsh | `python -m pip install ".[step]"` |
 | Export SOFA files | `python -m pip install ".[sofa]"` |
-| Compile CPU matrix products for the iterative solver | `python -m pip install ".[numba]"` |
+| Compile CPU kernels for matrix assembly and iterative solves | `python -m pip install ".[numba]"` |
 | Run on an NVIDIA GPU with CUDA 12 | `python -m pip install ".[gpu]"` |
 
 For other CUDA versions, install the matching CuPy package. Use `--backend cupy` to require the GPU
 or `--backend numpy` to select the CPU.
+
+Numba compiles each kernel on first use. Include this time when comparing
+one-off runs. For short single precision sweeps the direct solver can use
+NumPy to avoid compilation. For repeated runs, time a second sweep as well.
 
 If your shell cannot find `stl2bem`, run `python -m stl2bem` with the same arguments
 from the Python environment where you installed the package. For `stl2bem-prep`,
@@ -56,7 +60,17 @@ print(abs(p))
 `table.response` returns the complex pressures in microphone order. If a requested
 frequency or direction is absent, the error message gives the nearest sample.
 `table.level_db` gives all magnitudes in dB relative to the incident pressure at the origin.
-Use `source_distance=0.5` for a point source 0.5 m away in each direction.
+Use `source_distance=0.5` for a point source 0.5 m from the origin in each direction.
+The solver uses the original coordinates in double precision for source
+distances, including in single precision solves. A point source must lie
+outside the body and away from every microphone. Near the surface, refine
+the mesh until the response at the microphones stabilizes.
+
+If a source is close to a triangle center and the iterative solver can
+use LSQR, a single precision request runs the whole sweep in double
+precision. This can increase memory use. Check `--dry_run` with the
+actual sources and mesh. See [point sources and LSQR](method.md#iterative-solver)
+for the distance criterion.
 
 For an FFT grid, use `--fs` and `--nfft` in place of `--frequencies`. The following
 command computes 12 azimuths, seven elevations and five bins from 0 to 2000 Hz.
@@ -72,6 +86,43 @@ straight below the origin, use `--elevations -90`.
 For a rigid body, the command line uses single precision by default.
 `bem.simulate` uses double precision. Use `--precision double` when comparing
 a command line result with the Python example. Both save complex64 pressures.
+
+Small components far apart and thin walls can lose detail in single precision.
+The solver can move the origin internally or use double precision coordinates.
+In the latter case the table records `coordinate_precision="double"`.
+For thin walls or gaps the rigid direct solver can also use a double
+precision matrix and receiver rows. The table then records
+`matrix_precision="double"`. This can double the GPU memory for the matrix.
+Use `--dry_run` to check the estimate for your mesh. It includes room
+for a full double precision solve if GPU refinement fails. After the
+run, `stl2bem inspect` reports the integration rule and any retries.
+See [coordinate precision](method.md#single-precision-coordinates).
+
+If the CPU detects an unstable boundary solve with CHIEF points, it can
+rebuild the matrix in double precision and use QR. For single precision
+runs, `stl2bem inspect FILE --progress` marks these frequencies with
+`Rebuilt` set to 1. The CSV field is `matrix_rebuilt`. Use the original
+mesh and interior coordinates when resuming such a table.
+
+The default `--integration auto` selects `near` for close opposing faces
+and `analytic` otherwise. The table records the rule used. For narrow gaps,
+compare `--integration near --dyn_quad 3` with the same settings on a
+[finer mesh](#refining-a-closed-mesh). More digits in the matrix cannot
+resolve features missing from the mesh.
+
+For Burton-Miller, even one narrow gap or a tilted edge close to a
+triangle centroid can trigger `near`. This rule also corrects the normal
+derivative. Start a new file if a table used Burton-Miller with `near`
+before this correction. The [precision check](method.md#single-precision-coordinates)
+also runs with `--integration analytic`.
+
+At low frequencies Burton-Miller reduces the weight of the normal
+derivative independently on each closed surface. If a sweep uses this
+[coupling rule](method.md#burton-miller-experimental-option), the table
+stores `bm_coupling="shell"` and the length per triangle in `bm_length_m`.
+You can still read earlier tables and evaluate new directions with their
+original coupling. To apply the new rule to an earlier sweep, recompute
+the sweep in a new file.
 
 For large tables, the command line and `solve_table` write one frequency at a time.
 `simulate` holds the full result in memory, including when saving a copy with `out`.
@@ -129,12 +180,65 @@ and run the same case with `--precision double`. See the
 [housing comparison](validation.md#mixed-precision-gmres) for an example.
 
 In `stl2bem inspect FILE --progress`, `Single` counts single precision products
-within `Products`. A zero is expected when `--krylov auto` selects LSQR, which
-runs in double precision. Use `--precision double` with explicit `--krylov lsqr`
-or `--check_pressure`. The dry run includes the extra copy of the surface
+within `Products`. A zero is expected when `--krylov auto` selects LSQR or
+GMRES requires double precision on closely spaced surfaces. Use
+`--precision double` with explicit `--krylov lsqr` or `--check_pressure`. The dry run includes the extra copy of the surface
 geometry in memory and estimates time for double precision. If rounding
 coordinates to single precision collapses a triangle, GMRES issues a warning
 and uses double precision for the mesh.
+
+For large arrays, GMRES divides the microphones into blocks so their basis
+vectors fit the workspace. Use `--dry_run` to see the number of columns per
+solve and the estimated peak memory. A smaller `--budget_mb` can require
+more passes over the mesh. The budget applies to individual work arrays.
+The [memory estimate](method.md#iterative-solver) also includes receiver
+rows, products and geometry. A large field map can use more GPU memory
+when evaluating receiver pressures than when solving the surface system.
+The estimate covers both stages.
+
+If GMRES makes slow progress, the solver can process fewer microphones at a
+time to keep more basis vectors per microphone. Allow extra time in that case.
+For thin walls with CHIEF points, the memory estimate in automatic mode
+also covers a possible switch from GMRES to LSQR.
+
+In Python, `estimate_cost` takes mesh counts and cannot check source
+distances or select integration from geometry. Its defaults are
+`integration="analytic"` and `krylov="lsqr"`. The defaults in `solve_table`
+are both `"auto"`. Use `--dry_run` with the mesh to see which settings apply.
+Use `itemsize=16` for a sweep that runs in double precision.
+Allow for the near-field factors in host RAM (`nearfield_gb`) separately
+from `memory_gb`. Double precision LSQR can use larger factors across
+narrow gaps. With `mixed=True`, choose `krylov="auto"` or `"gmres"`.
+
+### Reusing receiver solutions across frequencies
+
+For closely spaced frequencies, try `--solver iterative --reuse_adjoint`.
+This selects receiver solves and defaults to double precision. Mixed
+precision is also available on rigid bodies. In Python, pass
+`solver="iterative", precision="double", reuse_adjoint=True` to `simulate`,
+`solve_table` or `refine_frequencies`. The default precision of `solve_table`
+is single.
+Use the same option on resume. A single precision request cannot use
+`reuse_adjoint`, even if the solver switches to double precision.
+
+GMRES and LSQR can use up to three previous solutions on the same mesh.
+The solver checks each initial guess and keeps the original iteration
+limit. Wide spacing can make this slower. The default is to solve each
+frequency independently. Use `--dry_run` to see the extra memory required.
+The time estimate assumes independent solves.
+
+`inspect --progress` shows how many earlier frequencies supplied a guess
+(`History`) and how many receivers used it (`Reused`). A change in solver,
+CHIEF weight, impedance or frequency step clears the history. LSQR needs
+more workspace to preserve the [minimum-norm solution](method.md#iterative-solver).
+LSQR starts from zero when the workspace is too small or the inverse
+of the near-field preconditioner amplifies the test vectors too much.
+
+Each resumed run starts with an empty history. A frequency that missed
+its iteration limit can therefore finish on resume. Results at the same
+tolerance can differ slightly from an uninterrupted run. The history
+exists only during a solve. Use `--save_adjoint` separately to evaluate
+new plane-wave directions later.
 
 ### Checking for interior resonances
 
@@ -154,6 +258,8 @@ effects.
 Use one row per microphone in the original CAD coordinate frame. A text file may start
 with `x,y,z`. Separate the three coordinates with commas or whitespace.
 Blank lines and lines starting with `#` are ignored. Row order sets channel order.
+Placement errors identify the microphone by its position in this order, starting at 1,
+and show the input coordinates in their original units.
 
 By default, `--mics` uses `--units` for both STL and STEP input. For coordinates in
 metres and a model specified in millimetres, pass `--mic_units m --units mm`. Check the saved `positions` in metres
@@ -257,7 +363,7 @@ Reuse them when comparing the same body with and without a coating.
 ```python
 from stl2bem import surface_receivers
 
-rec, weights, _ = surface_receivers([[0.1, 0., 0.], [0., 0., 0.1]], m, resolve_seams=True)
+rec, weights, _ = surface_receivers([[0.1, 0., 0.], [0., 0., 0.1]], m)
 for name, material in [
     ("rigid", {}),
     ("pad", dict(rho=1.2, impedance=[600 - 150j, 450 + 80j], material_ids=ids)),
@@ -267,8 +373,16 @@ for name, material in [
                 receiver_elements=weights, precision="double", backend="numpy", **material)
 ```
 
-Use `resolve_seams=True` for microphones very close to a triangle boundary on a flat face.
-It leaves the projected positions unchanged. The default uses the zero-height weights.
+On a flat face, a microphone close to a triangle edge can receive a contribution
+from both triangles, even when they have the same material. This keeps the response
+continuous across the edge. To restrict the correction to touching triangles, use
+`resolve_seams=False` or `--no_resolve_seams`. Keep the setting the same in both runs.
+
+Binary STL files store vertex coordinates in single precision. When the original
+CAD position matches a vertex or a unique edge within that rounding error,
+`surface_receivers` can recover the contact from the mesh. Check the returned
+evaluation points if the STL origin is far from the microphones. If a custom
+`offset` reaches the opposite wall of a gap, reduce it or move the microphone.
 
 To avoid storing the full system matrix, pass `solver="iterative"` to the same CPU calls.
 Use `krylov="lsqr"` for a direct comparison with a CHIEF least-squares solve. Check
@@ -277,12 +391,35 @@ its relative residual estimate against `tol`. A plane wave at DC is filled
 analytically and has iteration count −1. The cost estimate for rigid bodies
 does not include the extra work or near-entry storage for surface impedance.
 
-A small residual can still give a large pressure error near a cavity resonance.
+If `inspect --progress` reports `precision`, repeat the affected band in a
+new file with `--precision double`. The [solver checks](method.md#iterative-solver)
+can rule out single precision on thin walls and across narrow gaps. Other
+frequencies can still finish. Read a completed band with `load_table`.
+Reusing single precision receiver rows with double precision plane waves
+cannot correct errors in the rows.
+
+Single precision GMRES can [correct selected solutions](method.md#iterative-solver)
+using double precision residuals. In `inspect --progress`, `Corrected`
+counts directions or receiver rows. `After` gives their largest residual
+before the solver rounds the results for storage.
+The memory estimate includes space for a full block of corrections.
+The time estimate covers the initial solve.
+
+A small residual can still give a large pressure error near a cavity resonance,
+on a thin wall or where the incident and scattered fields nearly cancel.
 To compare both iterative solutions, use `--solver iterative --check_pressure`.
 The command selects double precision. In Python, pass `solver="iterative"`,
-`precision="double"` and `check_pressure=True` to `solve_table`. Both solves
+`precision="double"` and `check_pressure=True` to `simulate` or `solve_table`. Both solves
 use the same mesh, boundary conditions and preconditioner. For many directions
 the extra forward solves can dominate the cost.
+
+LSQR also tests how closely each receiver row satisfies the original
+equations. For a rigid body with active CHIEF points, if both LSQR solves
+converge but either check fails, the solver [retries once](method.md#iterative-solver)
+within `maxiter`. The memory estimate allows for larger sparse factors.
+The time estimate covers the first attempt. Use `inspect --progress` to compare the
+first and final pressure ratios. A final ratio above one or a receiver
+row residual above 10⁻⁵ leaves the frequency incomplete.
 
 For repeated solves on one mesh, construct `field = NearField(mesh)` with
 `from stl2bem.iterative import NearField`. Pass `nearfield=field` to
@@ -320,8 +457,7 @@ Create the NPZ file with `numpy.savez` using the following arrays.
 | `centroids` | mixed surfaces only, `mesh.centroids` in metres from `build_mesh` with the CLI units, scale and recentering |
 
 Supply the last two arrays together. The CLI checks the frequencies and triangle
-centroids even with `--dry_run`. Regenerate the file after remeshing. For surface
-microphones close to a flat material interface, use `--resolve_seams` in both runs.
+centroids even with `--dry_run`. Regenerate the file after remeshing.
 Output names generated for impedance include `_impedance`. Use distinct `--out`
 paths when comparing multiple materials.
 
@@ -399,6 +535,13 @@ print(max(row["relative_pct"] for row in rows))
 This checks a 60° spacing. To check 30°, compute 24 azimuths with `--n_az 24`
 and repeat the comparison.
 
+If the phase changes rapidly between directions, try
+`training.interpolate_azimuths(held.az_el[0], normalize=True)`. This divides
+out the free-field pressure at each microphone before interpolation and
+restores it at the new angles. The calculation uses the sound speed in
+the table, or 343 m/s if absent. Compare both estimates on the same omitted
+directions, especially at the highest frequencies.
+
 ### Evaluating new directions from saved receiver rows
 
 To add plane-wave directions later, include `--save_adjoint` in the original
@@ -430,8 +573,9 @@ sum can affect the final pressure. Use `precision="double"` in
 incident field and the sums in double precision. This reuses the saved rows.
 If the original solve needs more precision, repeat it with `--precision double`.
 
-By default Python returns `complex64` pressures and uses the precision of the
-stored rows for the calculation. With `precision="double"` the result is
+By default Python returns `complex64` pressures. It uses the stored row precision
+and preserves any extra precision used for coordinates and sums in the original
+calculation. With `precision="double"` the result is
 `complex128`. The file on disk stays unchanged.
 
 The command reads saved rows and writes the CSV one frequency at a time.
@@ -474,6 +618,12 @@ complex pressure interpolation, pass `normalize=False`. For point sources
 at multiple ranges, select one `distance` in metres. The requested elevations
 must lie within the sampled range. Check the directional spacing at the
 highest frequencies you intend to use.
+
+For a stored plane-wave sample the result retains the direction vector
+that sets its phase. Earlier tables stored these vectors in single precision.
+For point sources, even a small angular change can change the distance to a
+nearby microphone. The default interpolation restores the incident field at
+the requested source position.
 
 ## Hollow bodies
 
@@ -533,6 +683,52 @@ recentering. Use the indices to locate the facets in the original STL.
 
 The solver does not model transmission through walls or a separate sound field
 in a sealed pocket.
+
+### Vented housings
+
+A narrow port can move a pressure peak when you refine the mesh. For a
+rigid housing with one straight port, `simulate_vented` lets you refine
+the outer surface, the cavity cross section and the port separately.
+
+This experimental Python solver accepts a closed STL with four horizontal
+levels. From bottom to top these are the base, cavity floor, cavity ceiling
+and top face. The outside, cavity and port must have constant, convex cross
+sections parallel to the xy plane. The port opens through the top face.
+Place microphones on that face, clear of the port and outer edges.
+For binary STL files, the microphone height must round to the top face
+height at single precision in the original units. The solver uses the
+stored face height. Check `table.positions` in metres relative to the
+bounding box centre, especially for models far from the origin.
+
+The following call uses the files in [examples/array](../examples/array).
+The edge lengths and microphone coordinates are in mm.
+
+```python
+import numpy as np
+import stl2bem as bem
+
+table = bem.simulate_vented(
+    "housing.stl", "mics.csv", units="mm",
+    freqs=np.arange(257) * 31.25, azimuths=np.arange(0, 360, 10),
+    max_edge=7, section_edge=2.3, port_layers=14, out="vented.h5",
+)
+```
+
+`max_edge` limits exterior edges and `section_edge` sets the spacing
+on the cavity section and subdivides long port edges. `port_layers`
+counts radial intervals inside the opening. Repeat with smaller edge
+lengths and more layers, using a different output file. Near a sharp
+peak, check frequencies between samples as well. A warning identifies
+microphones closer to the rim than the length of the nearest port
+segment. At those locations, also check the field with finer rim segments.
+
+The solver uses double precision on the CPU for incident plane waves.
+It assumes rigid walls and lossless air. It rejects frequencies at or
+above the first interior Dirichlet frequency of the bounding box.
+`max_order` limits each dense system and transverse eigenproblem to
+4,096 unknowns by default. Raising it increases memory requirements.
+The output is a complete HDF5 table. This function cannot resume a
+partial run. See [Vented housings](method.md#vented-housings).
 
 ## Preparing CAD
 
@@ -987,11 +1183,18 @@ output gives the RMS pressure at the first microphone across the four directions
 Each frequency must occur exactly once. For overlapping bands, pass `Table`
 objects selected with `load_table(..., band=(lo, hi))`. Both endpoints are included.
 
-Use the same body, boundary conditions, phase origin, sound speed, microphones
-and sources. Microphone coordinates must match exactly. The function reads the
-pressures into memory and leaves the files unchanged. It cannot verify that two
-meshes represent the same object. Check each file's mesh and CHIEF settings
-separately. The highest frequency in a band can affect CHIEF point selection.
+Use the same body and acoustic reference in each band. Microphone and
+point-source coordinates, sound speed and phase origin must agree exactly.
+The plane-wave vectors used for the phase must agree to double precision.
+An earlier file may store only rounded vectors. If the vectors differ, use
+the same direction grid to recompute both bands.
+
+The function reads the pressures into memory and leaves the files unchanged.
+For solver tables with a uniform `normalized_admittance`, it warns if the
+values differ between bands. This check excludes material impedance tables.
+Check the material assigned to each surface, the mesh and the CHIEF settings
+in each file. The function cannot verify that two meshes represent the same
+object. The highest frequency in a band can affect CHIEF point selection.
 
 ### Phase changes between frequencies
 
@@ -1041,19 +1244,41 @@ stl2bem inspect table.h5 --frequency 2000 --csv responses.csv
 stl2bem inspect grid.h5 --csv all_frequencies.csv
 ```
 
-The CSV uses one row per frequency, direction and microphone. Microphone 1 corresponds to the first
-input row, which is `table.p[0]` in Python. Columns include magnitude, relative level in dB, phase in degrees and both
-components of the complex pressure. The file must be new.
-In Python, `bem.write_csv(table, "responses.csv")` accepts either a table returned by
-`simulate` or a path to an HDF5 file. Add `azimuth=0` to export one direction across
-the frequency sweep.
+The CSV has one row per frequency, direction and microphone. It includes magnitude,
+relative level in dB, phase in degrees and both components of the complex pressure.
+Choose a new file for each export.
+
+To keep every azimuth on the horizontal plane, use
+`stl2bem inspect grid.h5 --elevation 0 --csv horizontal.csv`. Add `--frequency 2000`
+to select 2 kHz. The elevation must be in the table. For point sources at several
+distances, specify `--distance` in metres.
+
+In Python, `bem.write_csv(table, "sweep.csv")` accepts a table or an HDF5 path.
+Add `azimuth=0` to export one direction across the frequency sweep.
+The `microphone` column starts at 1 in the exported table. If you change the
+channel order, use `original_microphones=True` to include the input row as well.
+
+```python
+import stl2bem as bem
+
+pair = bem.load_table("grid.h5", receivers=[2, 0])
+bem.write_csv(pair, "pair.csv", original_microphones=True)
+```
+
+Here `microphone` 1 and 2 correspond to `original_microphone` 3 and 1.
+The same numbers are available in `pair.original_microphones`. Repeated selections
+keep their input numbers. If you supply new receiver positions to `free_field` or
+join bands with different input row numbers, the mapping is unknown. The property
+then returns `None` and requesting the extra column raises `ValueError`.
 
 The command line solver writes one HDF5 file per body. Pass `--out table.h5` to set the name.
 If `--out` is a directory, the filename includes the body, direction grid,
 point-source distance when applicable, formulation and receiver count.
 Choose a separate output for each solver or frequency grid. Use `--overwrite`
 to replace existing files or `--resume` to continue the same calculation.
-Resuming continues only the main HDF5 file. If a requested free-field or SOFA
+If the solver selects near integration, the generated name includes `_near`
+followed by the quadrature order. To resume a particular table, pass its
+full `.h5` path to `--out`. Resuming continues only the main HDF5 file. If a requested free-field or SOFA
 file already exists, move it or omit its export option before resuming.
 
 ### Frequency response at one microphone
@@ -1210,6 +1435,24 @@ the predictions at the same intermediate frequencies.
 
 ### Pausing and resuming a sweep
 
+To check an existing file, repeat the original command with
+`--dry_run --resume`. The command compares the model and solver settings,
+counts the frequencies by status and reports the first frequency due.
+If the file is missing, the command reports that a run would start a new
+file. The check leaves the output directory unchanged.
+
+In Python, pass `resume="check"` and the existing output path to `simulate`
+or `solve_table`. The result is an array of status strings in input order.
+An incompatible setup raises `ValueError`. `recheck` identifies an earlier
+GMRES or LSQR result that needs a new solve under the current checks.
+Resume repeats single precision GMRES solves that predate the correction
+check. The stored residual alone cannot identify the directions or
+receiver rows that needed correction.
+The other labels match `stl2bem inspect --progress`.
+The check reads the stored settings and convergence records. When you
+resume, the solver also reads the pressures and any saved receiver rows
+and repeats frequencies with non-finite values.
+
 The time shown by `--dry_run` is for the full grid on a reference machine.
 To measure one solve on your own computer, specify the full grid and add
 `--max_frequencies 1`. Use `stl2bem inspect` on the partial file to see the time.
@@ -1230,6 +1473,17 @@ In Python, pass `out="table.h5"` and `time_limit=300` to `bem.simulate`. Catch
 increase it before retrying. A new file may not yet exist. For a fixed number
 of solves, use `max_frequencies` and catch `bem.FrequencyLimitReached`. It reports
 the same counts and next frequency.
+
+If an iterative solve reaches its iteration limit, `simulate` raises `ValueError`
+when it reads the incomplete table. The file at `out` retains completed frequencies.
+For an iteration limit, retry with `resume=True` and a larger `maxiter`.
+For a `precision` failure, switch to double precision in a new file.
+Keep the CAD origin and length
+scale unchanged. For a new calculation, `simulate` requires an unused path.
+The lower-level `solve_table` accepts `overwrite=False` for the same protection.
+When resuming a pressure check saved without receiver row residuals, the
+solver recomputes the affected LSQR frequencies. It also repeats earlier
+solves whose recorded residual exceeds the current limit.
 
 After a pause, check which frequencies need another solve. The following commands
 use the [FFT example](#frequencies-and-source-directions). They also work on a
@@ -1267,7 +1521,9 @@ Neither command reads the pressure array.
 | `complete` | The table records a finished frequency and all required checks passed. |
 | `pending` | The frequency has no completed result or recorded failure. |
 | `solver` | The iterative solve failed to converge or the refinement record is invalid. |
-| `pressure` | The forward and adjoint pressure estimates failed their agreement check. |
+| `precision` | The solver requires higher precision at this frequency. |
+| `unverified` | An earlier GMRES or LSQR result may need a tighter tolerance or a precision check. Check the original setup with `--dry_run --resume`. |
+| `pressure` | The pressure estimates disagree or an LSQR receiver row failed its residual check. |
 | `solver+pressure` | Both checks failed. |
 
 The time in seconds covers the last recorded attempt. Blank cells indicate
@@ -1286,8 +1542,9 @@ and phase convention.
 | dataset | shape | meaning |
 |---|---|---|
 | `p` | (R, D, F) complex64 | total pressure at receiver r for source d at frequency f, relative to the incident pressure at the origin |
-| `doa_grid` | (D, 3) | unit vectors from the origin towards the sources, in the order used by the direction axis of `p` |
+| `doa_grid` | (D, 3) | unit vectors towards the sources in double precision, in the order used by the direction axis of `p`. Older files can use single precision. |
 | `source_positions` | (D, 3) | point sources only: their positions (m) |
+| `bm_length_m` | (N,) | equal-area sphere diameter per triangle when low-frequency Burton-Miller coupling is active |
 | `freqs` | (F,) | Hz |
 | `direct_method` | (F,) | mixed precision direct solves only. `dc` for a uniform plane wave and `double` for a double precision solve. `refined` and `qr` indicate successful LU and QR refinement. `fallback` and `qr_retry` indicate double precision retries after LU and QR refinement, respectively. |
 | `refinement_steps` | (F,) | number of corrections attempted, or −1 if refinement was skipped |
@@ -1297,27 +1554,63 @@ and phase convention.
 | `solver_pressure_ratio` | (F,) | With `--check_pressure`, largest pressure difference divided by its tolerance |
 | `impedance` | (M, F) complex128 | for impedance input, Pa·s/m in frequency order, with density in the `rho` attribute (kg/m³) |
 | `material_ids` | (N,) | for impedance input, one ID per triangle of the full mesh |
-| `positions` | (R, 3) | receiver coordinates (m, mesh frame) in double precision, also stored as `centroids` |
-| `chief_points` | (N_c, 3) | interior points in metres if available for the sweep |
+| `positions` | (R, 3) | Receiver coordinates (m, mesh frame) in double precision. In new files, `centroids` is a second HDF5 name for the same dataset. |
+| `operator_origin` | (3,) | local origin in metres when a single precision solve translates the surface internally |
+| `chief_points` | (N_c, 3) | interior points in metres, stored in double precision in new tables |
+| `matrix_rebuilt` | (F,) | present if the CPU rebuilt a single precision CHIEF matrix in double precision. A value of 1 marks a rebuilt matrix. |
 | `chief_active` | (F,) | with `--chief_band`, 1 when interior points are enabled, including GMRES residual checks |
 | `chief_weight` | (F,) | with `--chief_band`, multiplier for both sides of the interior equations in a direct or LSQR solve |
 | `adjoint/rows` | (F, R, N + N_c) | with `--save_adjoint`, receiver rows in solver precision, including any CHIEF weights. The uniform plane wave at 0 Hz needs no rows. |
-| `adjoint/points` | (N + N_c, 3) | surface centroids followed by interior points in metres |
-| `adjoint/receivers`, `adjoint/scale` | (R, 3), (R,) | receiver positions in metres and direct field multipliers |
+| `adjoint/points` | (N + N_c, 3) | surface centroids followed by interior points, relative to `operator_origin` when present |
+| `adjoint/receivers`, `adjoint/scale` | (R, 3), (R,) | receiver positions in the same frame as `adjoint/points` and direct field multipliers |
 | `adjoint/normals` | (N, 3) | surface normals for Burton-Miller |
 | `solver_single_products` | (F,) | single precision products in mixed precision GMRES |
-| `solver_krylov`, `solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`, `solver_chief_residual` | (F,) | `--solver iterative` only: method, iterations, final residual estimate, products, convergence and CHIEF probe residual per frequency |
+| `solver_history_size` | (F,) | With `--reuse_adjoint`, number of earlier frequencies used to predict receiver rows, from 0 to 3. |
+| `solver_reused_receivers` | (F,) | Receivers whose predicted solution passed the initial residual check. |
+| `solver_krylov`, `solver_iterations`, `solver_residual`, `solver_products`, `solver_converged`, `solver_chief_residual` | (F,) | Iterative method, steps, final residual estimate, products, convergence and CHIEF probe residual per frequency. Steps sum the maximum iteration counts of each attempt. Products include retries. |
+| `solver_initial_pressure_ratio` | (F,) | Present after an LSQR retry. First pressure ratio for each retried frequency and NaN elsewhere. |
+| `solver_row_residual` | (F,) | With `--check_pressure`, largest receiver row residual before preconditioning for LSQR. NaN when unused. |
+| `solver_initial_row_residual` | (F,) | First receiver row residual for each retried frequency and NaN elsewhere. |
+| `solver_ilu_gain`, `solver_ilu_shifted` | (F,) | Initial amplification by the inverse of the near-field preconditioner and whether LSQR selected the shifted factors. |
+| `solver_ilu_cutoff` | (F,) | Magnitude cutoff used when refactoring the near field across a gap. NaN elsewhere. |
+| `solver_effective_tol` | (F,) | Residual tolerance for the near-field check. The attributes `gmres_tol` and `lsqr_tol` give the limits for each method when present. |
+| `solver_refined_columns` | (F,) | Number of incident directions or receiver rows corrected in single precision GMRES. |
+| `solver_correction_residual` | (F,) | Largest relative residual after correction and before rounding, or NaN when unused. The limit is `gmres_correction_tol`. |
+| `solver_equation_residual` | (F,) | Largest LSQR residual before preconditioning for sensitive systems or when the table specifies `lsqr_row_tol` or `lsqr_normal_tol`. |
+
+Use `solver_krylov` to see which method ran at each frequency. The method
+can change after a CHIEF probe. The inverse gain and effective tolerance
+are recorded for rigid bodies with [near-field checks](method.md#iterative-solver).
+For these systems, double precision LSQR with `tol < 1e-5` also checks the
+original equations at the requested tolerance. The file records
+`lsqr_row_tol` for receiver solves or `lsqr_normal_tol` for direction solves.
+A high inverse gain can impose a tighter limit. With `--check_pressure`,
+the separate pressure and row checks apply. Unused entries are NaN.
+
+For point sources with `--solver iterative --precision single`, the HDF5
+attribute `precision` records the request and `solver_precision` records
+the precision used for the sweep. The pressure dataset `p` remains complex64.
 
 With `--chief_band`, the attribute `chief_cutoff_hz` marks the start of the transition.
 If no interior points qualify, all weights are zero.
 
+For plane waves, `doa_grid` retains the input directions. If rounding changed
+their lengths, the solver uses unit vectors for the phase and sets the
+`normalized_directions` attribute. `free_field(table)` follows the convention
+of the table. If an older sweep used different lengths, start a new file
+to avoid mixing phases when resuming or joining frequency bands.
+
 For `spherical_doa_grid`, direction `i_az * n_el + i_el` selects azimuth index `i_az`
 and elevation index `i_el`. Azimuth starts at +x and increases towards +y.
+When a table records `n_az` and `n_el`, `load_table` and `Table.select` update
+both counts if the selected directions still form a grid in this order.
+For irregular selections they omit both counts from `Table.attrs`.
 For a custom grid, read the source vector from `doa_grid[d]` for each `p[:, d, :]`.
 The [directivity examples](../examples#directivity) start at −y, the front of the robot head.
 
-With `--check_pressure`, a frequency requires both convergence and a pressure
-ratio at most one. A larger ratio leaves `freq_done = 0` even when
+With `--check_pressure`, each solve must converge and the pressure ratio
+must be at most one. LSQR also requires a receiver row residual of at
+most 10⁻⁵. A failed check leaves `freq_done = 0` even when
 `solver_converged = 1`. Compare that frequency with a double-precision direct
 solve in a separate file. Use a new file when changing the check or tolerance.
 
@@ -1326,8 +1619,45 @@ estimate and diagnostics with `freq_done = 0`. The command finishes the other
 frequencies and exits with an error before SOFA export. To retry, repeat the
 command with `--resume` and a higher `--maxiter`. In Python, pass `resume=True`
 and increase `maxiter`. Keep the tolerance and other problem settings unchanged.
+If the single precision correction check fails, use a new file with
+`--precision double --check_pressure`. More iterations alone may leave
+the same error.
 
 ### Using tables from earlier releases
+
+Use `--dry_run --resume --out path/to/table.h5` to check the existing file.
+A directory alone can select a different filename when the integration changes.
+You can still read completed frequencies when a new solve requires a
+different file. Choose a new output path to keep the original results.
+
+For tables from 0.8.0, start a new file in these cases.
+
+- A microphone near a triangle edge on a flat face uses a different surface
+  correction. Check with `--resume --dry_run` or `resume="check"`. If the
+  settings differ, choose a new `--out` or `out` path and omit the resume option.
+- Single precision point sources or external receivers. Rounding the
+  coordinates could change a short distance or the phase at a distant
+  receiver.
+- Direct CPU solves with CHIEF points and closely spaced panels.
+  The earlier factorization could lose accuracy even in double precision.
+  For thin walls or narrow gaps, solve again before evaluating new angles.
+  Increasing the precision in `evaluate_directions` cannot repair an
+  inaccurate receiver row.
+- Burton-Miller solves with `near` integration or a change in the
+  low-frequency coupling rule.
+- A change in direction normalization, matrix or coordinate precision,
+  or the integration rule.
+
+When an earlier table contains receiver rows, the software can warn about
+unusually close pairs of panel centers. The file lacks the full mesh, so
+offset panels across a thin wall can escape this check.
+
+For earlier LSQR tables, `load_table` and `evaluate_directions` can warn
+about missing checks in the selected band. This includes closely spaced
+rigid surfaces without active CHIEF points, even at zero CHIEF weight.
+If `inspect --progress` shows `unverified`, repeat the original command
+with `--dry_run --resume`. For a compatible file, `resume="check"` marks
+each frequency that needs a new solve as `recheck`.
 
 Start a new file for surface calculations made with 0.7.1 or earlier.
 The surface integration rule has changed. Single-precision field calculations

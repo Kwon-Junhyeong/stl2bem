@@ -7,6 +7,40 @@ from stl2bem.analysis import load_table
 from stl2bem.shapes import box, icosphere
 
 
+@pytest.mark.parametrize("solver", ["direct", "iterative"])
+@pytest.mark.parametrize("offset", [0., .001])
+def test_chief_points_must_be_interior(tmp_path, solver, offset):
+    mesh = mesh_from_arrays(*icosphere(.1, 1))
+    path = tmp_path / "pressure.h5"
+    points = np.array([[0., 0., 0.], mesh.centroids[0] + offset * mesh.normals[0]])
+    with pytest.raises(ValueError, match="CHIEF point 1"):
+        solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                    [300.], [[1., 0., 0.]], path, panel_indices=[0], backend="numpy",
+                    precision="double", chief_points=points, solver=solver, verbose=False)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("points", [[[1., 0.]], [[np.nan, 0., 0.]], np.empty((0, 2)), 0])
+def test_invalid_chief_coordinates(tmp_path, points):
+    m = mesh_from_arrays(*box(.1, .1, .1, 1))
+    with pytest.raises(ValueError, match="CHIEF points"):
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.], [[1., 0., 0.]],
+                    tmp_path / "table.h5", panel_indices=[1], chief_points=points,
+                    backend="numpy", verbose=False)
+
+
+def test_chief_point_rounds_onto_face(tmp_path):
+    m = mesh_from_arrays(*box(.1, .1, .1, 2))
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [500.], [[1., 0., 0.]])
+    options = dict(panel_indices=[1], chief_points=[[.05 - 1e-10, 0., 0.]], backend="numpy",
+                   verbose=False)
+    path = tmp_path / "table.h5"
+    with pytest.raises(ValueError, match="CHIEF point 0 lies on the mesh in single precision"):
+        solve_table(*args, path, precision="single", **options)
+    solve_table(*args, path, precision="double", **options)
+    assert np.isfinite(load_table(path).p).all()
+
+
 def test_chief_points_are_chosen_automatically(tmp_path):
     """Without chief_points, solve_table picks the same interior points as chief_points(mesh) (thick
     body) and falls back to the CBIE alone for a thin wall, without errors.
@@ -112,6 +146,33 @@ def test_chief_needs_as_many_points_as_the_multiplicity(tmp_path):
 def _two_spheres(a, gap, sub):
     v, t = icosphere(a, sub)
     return mesh_from_arrays(np.vstack([v, v + [2 * a + gap, 0, 0]]), np.vstack([t, t + len(v)]))
+
+
+@pytest.mark.parametrize("rule", ["depth", "parts"])
+def test_chief_points_across_a_large_gap(rule):
+    from stl2bem.chief import points_inside
+
+    counts = []
+    for gap in (3., 300.):
+        m = _two_spheres(.1, gap, 1)
+        points = chief_points(m, n=20, k_max=60., seed=0, use_gpu=False,
+                              verbose=False, rule=rule)
+        assert len(points) >= 20
+        assert points_inside(points, m.verts, m.tris, use_gpu=False).all()
+        left = np.count_nonzero(points[:, 0] < .1)
+        assert 0 < left < len(points)
+        counts.append((left, len(points) - left))
+    assert counts[0] == counts[1]
+
+
+def test_overlapping_boxes_do_not_oversample_the_intersection():
+    from stl2bem.chief import _sample_boxes
+
+    lo = np.array([[0., 0., 0.], [.5, 0., 0.]])
+    pts = _sample_boxes((lo, lo + 1, np.ones(2)), 20000, np.random.default_rng(42))
+    # Three equal slabs. The duplicate half of the second box is discarded.
+    counts, _ = np.histogram(pts[:, 0], bins=[0., .5, 1., 1.5])
+    np.testing.assert_allclose(counts, 5000, rtol=.05)
 
 
 def test_chief_parts_rule_counts_every_thick_part(tmp_path):
@@ -223,6 +284,82 @@ def _weighted_pressure(mesh, points, k, weight):
     matrix = np.vstack([surface + 0.5 * np.eye(el.n), weight * interior])
     rhs = np.vstack([np.exp(1j * k * mesh.centroids), weight * np.exp(1j * k * points)])
     return np.linalg.lstsq(matrix, rhs, rcond=None)[0][[2, 19]]
+
+
+def test_chief_near_cube_resonance(tmp_path):
+    # The boundary system is nearly singular at the middle frequency.
+    mesh = mesh_from_arrays(*box(.2, .2, .2, 7))
+    points = np.zeros((1, 3))
+    hz = np.array([1480., 1485., 1490.])
+    ref = np.stack([_weighted_pressure(mesh, points, k, 1.) for k in 2 * np.pi * hz / 343],
+                   axis=-1)
+    for adjoint in (False, True):
+        path = tmp_path / f"cube-{adjoint}.h5"
+        solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                    hz, np.eye(3), path, panel_indices=[2, 19], backend="numpy",
+                    adjoint=adjoint, precision="double", chief_points=points, verbose=False)
+        np.testing.assert_allclose(load_table(path).p, ref, rtol=1e-6, atol=1e-7)
+
+
+def test_single_precision_chief_rebuild_and_resume(tmp_path, capsys):
+    import csv
+    import h5py
+    from stl2bem import FrequencyLimitReached
+    from stl2bem.run import main
+
+    m = mesh_from_arrays(*box(.2, .2, .2, 7))
+    path = tmp_path / "cube.h5"
+
+    point = np.array([[.00123456712345, .00234567812345, 0.]])
+
+    def solve(centers, points=point, **kw):
+        solve_table(m.verts, m.tris, centers, m.normals, m.areas, [1485., 1480.],
+                    np.eye(3), path, panel_indices=[2, 19], backend="numpy", adjoint=True,
+                    precision="single", chief_points=points, verbose=False, **kw)
+
+    with pytest.raises(FrequencyLimitReached):
+        solve(m.centroids, max_frequencies=1)
+    with h5py.File(path) as f:
+        assert f["matrix_rebuilt"][0] == 1
+        first = f["p"][:, :, 0]
+        stored = f["chief_points"][:]
+        np.testing.assert_array_equal(stored, point)
+    changed = m.centroids.copy()
+    changed[0, 0] = np.nextafter(changed[0, 0], 1.)
+    np.testing.assert_array_equal(changed.astype("f"), m.centroids.astype("f"))
+    with pytest.raises(ValueError, match="geometry for double precision QR"):
+        solve(changed, resume=True)
+    solve(m.centroids, stored, resume=True)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["matrix_rebuilt"][:], [1, 0])
+        np.testing.assert_array_equal(f["p"][:, :, 0], first)
+    out = tmp_path / "status.csv"
+    main(["inspect", str(path), "--progress", "--csv", str(out)])
+    assert "Rebuilt" in capsys.readouterr().out
+    with out.open(encoding="utf-8-sig") as stream:
+        assert [r["matrix_rebuilt"] for r in csv.DictReader(stream)] == ["1", "0"]
+
+
+def test_resume_rounded_chief_points(tmp_path):
+    import h5py
+
+    m = mesh_from_arrays(*box(.2, .2, .2, 2))
+    points = np.array([[.00123456712345, .00234567812345, 0.]])
+    path = tmp_path / "old.h5"
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [310.], np.eye(3), path)
+    opts = dict(precision="double", backend="numpy", chief_points=points, panel_indices=[2],
+                verbose=False)
+    solve_table(*args, **opts)
+    with h5py.File(path, "r+") as f:
+        del f["chief_points"]
+        f["chief_points"] = points.astype(np.float32)
+        first = f["frequency_seconds"][0]
+    solve_table(*args, resume=True, **opts)
+    with h5py.File(path, "r+") as f:
+        assert f["frequency_seconds"][0] == first
+        f["chief_points"][0, 0] += .001
+    with pytest.raises(ValueError, match="stored chief_points"):
+        solve_table(*args, resume=True, **opts)
 
 
 @pytest.mark.parametrize("solver, krylov", [("direct", "auto"), ("iterative", "auto"),
@@ -353,3 +490,44 @@ def test_chief_band_resume(tmp_path, band_sphere):
         f.attrs["chief_cutoff_hz"] = first
     with pytest.raises(ValueError, match="cannot resume"):
         solve(path, hz, chief_band=True, resume=True)
+
+
+@pytest.fixture(params=[False, True], ids=["cpu", "gpu"])
+def ray_gpu(request):
+    from stl2bem import gpu_available
+
+    if request.param and not gpu_available()[0]:
+        pytest.skip("no usable GPU")
+    return request.param
+
+
+def test_rays_crossing_two_face_diagonals(ray_gpu, tmp_path):
+    """Two of the three rays from the origin meet diagonals on the positive y face."""
+    from stl2bem import points_inside
+
+    mesh = mesh_from_arrays(*box(.10410652571660908, .10118196054374194, .1, 2))
+    points = [[0., 0., 0.], [-1e-10, 0., 0.], [1e-10, 0., 0.], [.06, 0., 0.]]
+    inside = points_inside(points, mesh.verts, mesh.tris, use_gpu=ray_gpu)
+    np.testing.assert_array_equal(inside, [True, True, True, False])
+    path = tmp_path / "interior.h5"
+    with pytest.raises(ValueError, match="receiver 0 is inside"):
+        solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                    [500.], [[1., 0., 0.]], path, receivers=points[:1], use_chief=False,
+                    backend="cupy" if ray_gpu else "numpy", verbose=False)
+    assert not path.exists()
+
+
+def test_ambiguous_rays_on_nested_shells(ray_gpu, monkeypatch):
+    """Axis rays from the centre meet grid vertices on all three faces."""
+    from stl2bem import chief, points_inside
+
+    monkeypatch.setattr(chief, "_DIRS", np.eye(3))
+    v, t = box(.2, .2, .2, 2)
+    points = [[0., 0., 0.], [.075, 0., 0.], [-.12, 0., 0.]]
+    inside = points_inside(points, v, t, use_gpu=ray_gpu)
+    np.testing.assert_array_equal(inside, [True, True, False])
+    verts = np.vstack((v, v / 2))
+    for inner in (t, t[:, ::-1]):
+        tris = np.vstack((t, inner + len(v)))
+        inside = points_inside(points, verts, tris, use_gpu=ray_gpu)
+        np.testing.assert_array_equal(inside, [False, True, False])

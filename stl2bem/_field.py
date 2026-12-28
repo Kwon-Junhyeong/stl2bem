@@ -1,9 +1,10 @@
-"""Exterior field points on a closed triangle mesh."""
+"""Interior and exterior points on a closed triangle mesh."""
 from __future__ import annotations
 
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ._inputs import ReceiverError, coordinates, surface_vertices
 from .chief import points_inside
 from .panels import closest_points_on_triangles
 from .stl_io import _edge_report
@@ -66,7 +67,8 @@ def field_masks(points, verts, tris, *, use_gpu=True, min_clearance=0.0):
     points = np.asarray(points, np.float64)
     verts = np.asarray(verts, np.float64)
     tris = np.asarray(tris)
-    lo, hi = verts.min(axis=0), verts.max(axis=0)
+    used = surface_vertices(verts, tris)
+    lo, hi = used.min(axis=0), used.max(axis=0)
     spacing = np.spacing(np.maximum(np.abs(lo), np.abs(hi))).max()
     tol = max(64 * np.finfo(float).eps * np.max(hi - lo), 2 * spacing)
     near = np.zeros(len(points), bool)
@@ -84,7 +86,27 @@ def field_masks(points, verts, tris, *, use_gpu=True, min_clearance=0.0):
 def check_field_points(points, verts, tris, *, use_gpu=True, name="receiver"):
     """Require exterior points for the integral representation."""
     boundary, inside = field_masks(points, verts, tris, use_gpu=use_gpu)
-    if boundary.any():
-        raise ValueError(f"{name} {boundary.argmax()} lies on the mesh")
-    if inside.any():
-        raise ValueError(f"{name} {inside.argmax()} is inside the body")
+    for mask, reason in ((boundary, "lies on the mesh"), (inside, "is inside the body")):
+        if mask.any():
+            if name == "receiver":
+                raise ReceiverError(mask.argmax(), reason)
+            raise ValueError(f"{name} {mask.argmax()} {reason}")
+
+
+def interior_coordinates(points, verts, tris, dtype, *, use_gpu=True, origin=None):
+    """Check supplied CHIEF points before and after rounding to solver precision."""
+    if np.shape(points) in ((0,), (0, 3)):
+        return np.empty((0, 3), dtype=dtype)
+    points = coordinates(points, "CHIEF points")
+    local = points if origin is None else points - origin
+    surface = verts if origin is None else np.asarray(verts, np.float64) - origin
+    for precision in (np.float64, np.float32) if dtype == np.float32 else (np.float64,):
+        p = local.astype(precision, copy=False)
+        v = np.asarray(surface, dtype=precision)
+        boundary, inside = field_masks(p, v, tris, use_gpu=use_gpu)
+        if not inside.all():
+            i = int(inside.argmin())
+            reason = "lies on the mesh" if boundary[i] else "is outside the body"
+            suffix = " in single precision" if precision == np.float32 else ""
+            raise ValueError(f"CHIEF point {i} {reason}{suffix}")
+    return points

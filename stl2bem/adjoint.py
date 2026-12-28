@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
+import warnings
 
 import h5py
 import numpy as np
 
 from ._inputs import coordinates, positive_count
-from ._table_io import pressure_axes
+from ._table_io import (krylov_failure, pressure_axes, previous_precision_notice,
+                        warn_unverified_solve)
 from .backend import Backend
-from .kernels import plane_waves, plane_waves_dn
+from .kernels import _bm_terms, plane_waves
 
 
 def _chunk_length(count):
@@ -18,19 +21,40 @@ def _chunk_length(count):
     return (count + chunks - 1) // chunks
 
 
-def _storage_bytes(n, chief, receivers, frequencies, single, normal_derivative):
+def _storage_bytes(n, chief, receivers, frequencies, single, normal_derivative, *, wide=False):
     """Bytes for the allocated chunks, including padding and Fletcher32 checksums."""
-    size = 4 if single else 8
+    size = 4 if single and not wide else 8
 
-    def allocated(length, width):
+    def allocated(length, width, itemsize=size):
         chunk = _chunk_length(length)
-        return ((length + chunk - 1) // chunk) * (chunk * width * size + 4)
+        return ((length + chunk - 1) // chunk) * (chunk * width * itemsize + 4)
 
     points = n + chief
     geometry = allocated(points, 3) + allocated(receivers, 3) + allocated(receivers, 1)
     if normal_derivative:
         geometry += allocated(n, 3)
-    return geometry + receivers * frequencies * allocated(points, 2)
+    return geometry + receivers * frequencies * allocated(points, 2, 4 if single else 8)
+
+
+def _length_digest(lengths):
+    return hashlib.sha256(np.asarray(lengths, dtype="<f8").tobytes()).hexdigest()
+
+
+def _saved_lengths(f, g, n):
+    """Read the coupling law used when the receiver rows were solved."""
+    digest = g.attrs.get("bm_length_sha256")
+    rule = f.attrs.get("bm_coupling")
+    if rule is None and digest is None and "bm_length_m" not in f:
+        return None
+    length = f.get("bm_length_m")
+    if (rule != "shell" or "normals" not in g or not isinstance(length, h5py.Dataset)
+            or length.shape != (n,) or length.dtype != np.float64):
+        raise ValueError("invalid Burton-Miller coupling data")
+    lengths = length[:]
+    if (not np.isfinite(lengths).all() or np.any(lengths <= 0)
+            or digest != _length_digest(lengths)):
+        raise ValueError("invalid Burton-Miller lengths for the saved adjoint rows")
+    return lengths
 
 
 def _prepare_rows(f, new, centers, normals, interior, positions, scale, real, complex_type):
@@ -42,6 +66,8 @@ def _prepare_rows(f, new, centers, normals, interior, positions, scale, real, co
     shape = len(f["freqs"]), len(positions), len(points)
     if new:
         g = f.create_group("adjoint")
+        if "bm_length_m" in f:
+            g.attrs["bm_length_sha256"] = _length_digest(f["bm_length_m"][:])
         for key, x in geometry.items():
             data = np.asarray(x, dtype=real)
             chunks = (_chunk_length(len(data)), *data.shape[1:])
@@ -52,11 +78,18 @@ def _prepare_rows(f, new, centers, normals, interior, positions, scale, real, co
     g = f.get("adjoint")
     if not isinstance(g, h5py.Group) or set(g) != set(geometry) | {"rows"}:
         raise ValueError("cannot resume: missing or invalid adjoint data")
+    _saved_lengths(f, g, len(centers))
     for key, x in geometry.items():
-        if g[key].dtype != real or not np.array_equal(g[key][:], np.asarray(x, dtype=real)):
+        if g[key].dtype != real:
+            raise ValueError(f"cannot resume: adjoint {key} precision differs "
+                             f"(stored {g[key].dtype}, requested {np.dtype(real)})")
+        if not np.array_equal(g[key][:], np.asarray(x, dtype=real)):
             raise ValueError(f"cannot resume: adjoint {key} differ from solver inputs")
-    if g["rows"].shape != shape or g["rows"].dtype != complex_type:
+    if g["rows"].shape != shape:
         raise ValueError("cannot resume: invalid adjoint rows")
+    if g["rows"].dtype != complex_type:
+        raise ValueError(f"cannot resume: adjoint row precision differs "
+                         f"(stored {g['rows'].dtype}, requested {np.dtype(complex_type)})")
     return g["rows"]
 
 
@@ -65,6 +98,25 @@ def _store_rows(dataset, index, rows, n, weight):
     dataset[index, :, :n] = rows[:, :n]
     if dataset.shape[2] > n:
         dataset[index, :, n:] = rows[:, n:] * weight if rows.shape[1] > n else 0.
+
+
+def _restore_phase(pressure, k, directions, origin):
+    """Restore exp(+jk d.x) after solving with coordinates relative to origin."""
+    pressure *= np.exp((1j * k) * (directions @ origin))
+
+
+def _apply_rows(rows, fields, xp, wide, budget_mb=16.):
+    """Accumulate sensitive receiver rows in double precision, keeping their storage type."""
+    if not wide or rows.dtype != np.complex64:
+        return rows @ fields
+    r, n = rows.shape
+    d = fields.shape[1]
+    step = max(1, int(min(16., budget_mb) * 2**20 // (16 * (r + d))))
+    out = xp.zeros((r, d), dtype=xp.complex128)
+    for first in range(0, n, step):
+        part = slice(first, first + step)
+        out += rows[:, part].astype(xp.complex128) @ fields[part].astype(xp.complex128)
+    return out
 
 
 def _read_geometry(f, positions):
@@ -89,8 +141,17 @@ def _read_geometry(f, positions):
     nc = 0 if interior is None else len(interior)
     r = len(positions)
     single = f.attrs["precision"] == "single"
-    real = np.float32 if single else np.float64
-    dtype = np.complex64 if single else np.complex128
+    wide = f.attrs.get("coordinate_precision") == "double"
+    if "coordinate_precision" in f.attrs and not (single and wide):
+        raise ValueError("invalid adjoint coordinate precision")
+    wide_phase = single and "gmres_correction_tol" in f.attrs
+    real = np.float32 if single and not wide else np.float64
+    if wide_phase and g["points"].dtype == np.float64:
+        real = np.float64
+    promoted = f.attrs.get("matrix_precision") == "double"
+    if "matrix_precision" in f.attrs and not (promoted and wide and "solver_iterations" not in f):
+        raise ValueError("invalid adjoint matrix precision")
+    dtype = np.complex64 if single and not promoted else np.complex128
     rows = g["rows"]
     if (rows.shape != (len(f["freqs"]), r, n + nc) or rows.dtype != dtype
             or any(g[key].dtype != real for key in required - {"rows"})):
@@ -99,12 +160,25 @@ def _read_geometry(f, positions):
     rec = coordinates(g["receivers"][:], "adjoint receivers")
     scale = g["scale"][:]
     normals = coordinates(g["normals"][:], "adjoint normals") if bm else None
+    origin = None
+    if "operator_origin" in f:
+        origin = f["operator_origin"][()]
+        if (not single or np.shape(origin) != (3,) or origin.dtype != np.float64
+                or not np.isfinite(origin).all()):
+            raise ValueError("invalid operator origin")
+        positions = positions - origin
+        if nc:
+            interior = (interior - origin).astype(real)
+    check = np.float64 if wide else np.float32
     if (len(pts) != n + nc or scale.shape != (r,) or not np.isfinite(scale).all()
-            or not np.array_equal(rec.astype(np.float32), positions.astype(np.float32))
-            or (nc and not np.array_equal(pts[n:].astype(np.float32), interior))
+            or not np.array_equal(rec.astype(check), positions.astype(check))
+            or (nc and not np.array_equal(pts[n:].astype(check), interior.astype(check)))
             or (bm and (nc or len(normals) != n))):
         raise ValueError("invalid adjoint geometry")
-    return rows, pts, rec, scale, normals, real, dtype
+    lengths = _saved_lengths(f, g, n)
+    if wide_phase:
+        real = np.float64
+    return rows, pts, rec, scale, normals, real, dtype, origin, lengths
 
 
 def evaluate_directions(path, azimuths, elevations=0, *, band=None, backend="numpy",
@@ -187,14 +261,23 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
         if ordered:
             ids = ids[np.argsort(hz[ids])]
         if not done[ids].all():
-            raise ValueError("the selected band contains incomplete frequencies")
+            index = ids[~done[ids]][0]
+            detail = krylov_failure(f, index)
+            message = "the selected band contains incomplete frequencies"
+            if detail:
+                message += f" at {hz[index]:g} Hz. {detail}"
+            raise ValueError(message)
+        warn_unverified_solve(f, ids)
         try:
-            rows, pts, rec, scale, normals, real, dtype = _read_geometry(f, positions)
+            geometry = _read_geometry(f, positions)
+            rows, pts, rec, scale, normals, real, dtype, origin, lengths = geometry
             c = float(f.attrs["c_sound"])
         except KeyError:
             raise ValueError("missing adjoint metadata") from None
         if not np.isfinite(c) or c <= 0:
             raise ValueError("invalid speed of sound")
+        if notice := previous_precision_notice(f, hz[ids], positions, points=pts):
+            warnings.warn(notice, RuntimeWarning, stacklevel=3)
         if precision == "double":
             real, dtype = np.float64, np.complex128
         output = np.complex128 if precision == "double" else np.complex64
@@ -204,12 +287,22 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
         receivers = bk.asarray(rec, dtype=real)
         direct = bk.asarray(scale[:, None], dtype=real)
         directions = bk.asarray(grid, dtype=real)
+        receiver_directions = directions
+        if f.attrs.get("receiver_mode") == "representation":
+            world = positions if origin is None else positions - origin
+            receivers = bk.asarray(world, dtype=np.float64)
+            receiver_directions = bk.asarray(grid, dtype=np.float64)
         if normals is not None:
             normals = bk.asarray(normals, dtype=real)
+        if lengths is not None:
+            lengths = bk.asarray(lengths, dtype=np.float64)
         keys = ("c_sound", "origin_shift", "convention", "incidence", "receiver_mode")
         attrs = {k: f.attrs[k] for k in keys if k in f.attrs}
         attrs["solver_precision"] = f.attrs["precision"]
-        attrs["evaluation_precision"] = "single" if real == np.float32 else "double"
+        attrs["evaluation_precision"] = "single" if dtype == np.complex64 else "double"
+        for key in ("coordinate_precision", "matrix_precision"):
+            if key in f.attrs:
+                attrs[key] = f.attrs[key]
         selected = hz[ids]
         for index in ids:
             p = np.empty((len(rec), len(grid), 1), output)
@@ -223,16 +316,20 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
                 raise ValueError(f"invalid adjoint rows at {hz[index]:g} Hz")
             w = bk.asarray(a, dtype=dtype)
             k = 2 * np.pi * hz[index] / c
+            _, bm_normals = _bm_terms(k, lengths, normals, xp)
+            wide_sum = ("coordinate_precision" in f.attrs
+                        or ("solver_refined_columns" in f and f["solver_refined_columns"][index]))
             for i in range(0, len(grid), step):
                 d = directions[i:i + step]
-                rhs = plane_waves(k, d, points, dtype, xp)
-                if normals is not None:
-                    rhs += (-1j / k) * plane_waves_dn(k, d, points, normals, dtype, xp)
-                out = w @ rhs
-                out += direct * plane_waves(k, d, receivers, dtype, xp)
+                rhs = plane_waves(k, d, points, dtype, xp, bm_normals=bm_normals)
+                out = _apply_rows(w, rhs, xp, wide_sum)
+                directions_i = receiver_directions[i:i + step]
+                out += direct * plane_waves(k, directions_i, receivers, dtype, xp)
                 p[:, i:i + step, 0] = bk.asnumpy(out)
                 del rhs, out
             del w
+            if origin is not None:
+                _restore_phase(p[:, :, 0], k, grid, origin)
             if not np.isfinite(p).all():
                 raise ValueError(f"non-finite pressure from saved adjoint rows at {hz[index]:g} Hz")
             yield selected, table

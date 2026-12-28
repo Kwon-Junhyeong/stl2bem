@@ -1,0 +1,145 @@
+"""Coupling of the exterior field to a port and a closed-end cavity."""
+
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+from stl2bem import direction_grid, load_table, simulate_vented
+from stl2bem._duct import _junction, port_modes
+from stl2bem.vented import _elements, _single
+
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "array"
+
+
+def housing(**options):
+    settings = dict(units="mm", freqs=[0., 500., 1300.], azimuths=[0., 90.],
+                    max_edge=25., section_edge=12., port_layers=2)
+    settings.update(options)
+    model = settings.pop("model", EXAMPLE / "housing.stl")
+    mics = settings.pop("mics", EXAMPLE / "mics.csv")
+    return simulate_vented(model, mics, **settings)
+
+
+@pytest.mark.parametrize("depth,length,k", [
+    (.012, .004, 80.), (.012, .030, np.pi / .030),
+    (.012, .030, np.pi / .030 + 1e-12), (.012, .007, np.pi / .012),
+    (.012, .007, np.pi / .024), (.012, .004, .0002 / .004),
+])
+def test_uniform_column(depth, length, k):
+    # For equal sections, the plane mode sees a single duct closed at the bottom.
+    mode = (np.array([0.]), np.ones((1, 1)), np.ones(1))
+    actual = _junction(k, mode, mode, depth, length)
+    expected = -1 / (k * np.tan(k * (length + depth)))
+    np.testing.assert_allclose(actual, [[expected]], rtol=2e-10, atol=1e-13)
+
+
+def test_pressure_driven_column():
+    mode = (np.zeros(1), np.ones((1, 1)), np.ones(1))
+    for k in (1e-6, 1e-3, .02):
+        flux = _junction(k, mode, mode, .012, .004, admittance=True)
+        expected = -k * np.tan(k * .016)
+        np.testing.assert_allclose(flux, [[expected]], rtol=2e-10, atol=1e-24)
+
+
+@pytest.mark.parametrize("depth,length", [(.032, .032), (.032, .064), (.064, .032)])
+def test_pressure_driven_resonance(depth, length):
+    mode = (np.zeros(1), np.ones((1, 1)), np.ones(1))
+    for k in np.pi / .032 + np.array([-.001, 0., .001]):
+        flux = _junction(k, mode, mode, depth, length, admittance=True)
+        expected = -k * np.tan(k * (depth + length))
+        np.testing.assert_allclose(flux, [[expected]], rtol=2e-10, atol=1e-12)
+
+
+def test_low_frequency_limit():
+    table = housing(freqs=[0., .0001, .01, .1])
+    np.testing.assert_array_equal(table.p[..., 0], 1.)
+    slopes = table.p[..., 1:].imag / table.freqs[1:]
+    assert abs(slopes).max() > 1e-5
+    np.testing.assert_allclose(slopes[..., 0], slopes[..., 2], atol=1e-9)
+
+
+def test_rectangular_modes():
+    square = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
+    cap, room, neck = port_modes(square * .012, square * .006, .003, 4, 1024)
+    np.testing.assert_allclose(neck[2].sum(), .012**2)
+    np.testing.assert_array_equal(neck[2], room[2])
+    np.testing.assert_allclose(abs(room[1][:, 0]), 1 / .024, rtol=1e-9)
+    np.testing.assert_allclose(abs(neck[1][:, 0]), 1 / .012, rtol=1e-9)
+    np.testing.assert_allclose(neck[0][1:3], (np.pi / .012)**2, rtol=.005)
+    trace = _junction(np.pi / .030, room, neck, .012, .030)
+    assert trace.shape == (len(cap), len(cap))
+    weighted = neck[2][:, None] * trace
+    np.testing.assert_allclose(weighted, weighted.T, atol=1e-16)
+
+
+def test_single_layer_at_quadrature_points():
+    from stl2bem.kernels import add_single_layer
+
+    patch = _elements(np.array([[[0., 0., 0.], [.004, 0., 0.], [0., .003, 0.]]]))
+    targets = np.vstack([patch.qp[:, 0], [.1, .1, 0.]])
+    layer = _single(targets, patch)
+    for k in (0., 1e-6, 120.):
+        direct = np.zeros((len(targets), 1), dtype=complex)
+        add_single_layer(direct, k, targets, patch, 1., 32)
+        np.testing.assert_allclose(layer(k), direct, rtol=1e-13, atol=1e-17)
+
+
+def test_microphone_near_rim():
+    with pytest.warns(RuntimeWarning, match="Microphone 2.*port rim"):
+        housing(mics=[[23., 11., 20.], [17.2, 0., 20.]], freqs=[1000.])
+
+
+def test_saved_housing(tmp_path):
+    path = tmp_path / "table.h5"
+    table = housing(out=path, elevations=[0., 45.])
+    assert table.p.shape == (4, 4, 3)
+    np.testing.assert_array_equal(table.p[:, :, 0], 1.)
+    assert np.all(np.isfinite(table.p))
+    np.testing.assert_array_equal(table.doa, direction_grid([0, 90], [0, 45]))
+    xyz = np.loadtxt(EXAMPLE / "mics.csv", delimiter=",")
+    np.testing.assert_allclose(table.positions + table.attrs["origin_shift"], xyz * .001)
+    assert table.attrs["formulation"] == "vented"
+    assert table.attrs["aperture_panels"] > 0
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["freq_done"][:], 1)
+    partial = load_table(path, receivers=[2, 0, 2])
+    np.testing.assert_array_equal(partial.p, table.p[[2, 0, 2]])
+    np.testing.assert_array_equal(partial.original_microphones, [3, 1, 3])
+    memory = housing(mics=xyz, elevations=[0., 45.])
+    np.testing.assert_allclose(memory.p, table.p, atol=1e-7)
+    with pytest.raises(FileExistsError):
+        housing(out=path)
+    np.testing.assert_array_equal(load_table(path).p, table.p)
+
+
+@pytest.mark.parametrize("change,reason", [
+    (dict(max_edge=0.), "max_edge"),
+    (dict(section_edge=np.inf), "section_edge"),
+    (dict(section_edge=1e-100), "max_order"),
+    (dict(port_layers=1e12), "port_layers"),
+    (dict(port_layers=10**9), "max_order"),
+    (dict(max_order=True), "max_order"),
+    (dict(freqs=[10000.]), "interior"),
+    (dict(mics=[[0., 0., 20.], [12., 0., 20.]]), "microphone 2"),
+])
+def test_invalid_inputs(tmp_path, change, reason):
+    path = tmp_path / "unused.h5"
+    with pytest.raises(ValueError, match=reason):
+        housing(out=path, **change)
+    assert not path.exists()
+
+
+def test_incomplete_calculation(tmp_path, monkeypatch):
+    from stl2bem import vented
+
+    def reject(*args, **kwargs):
+        raise ArithmeticError("failed interface solve")
+
+    monkeypatch.setattr(vented, "_junction", reject)
+    path = tmp_path / "unused.h5"
+    with pytest.raises(ArithmeticError, match="interface"):
+        housing(out=path)
+    assert not path.exists()

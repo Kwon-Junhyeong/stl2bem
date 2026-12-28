@@ -1,13 +1,14 @@
 """Microphone transfer functions from an STL or STEP model and CAD coordinates."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from io import BytesIO
 import os
 from pathlib import Path
 
 import numpy as np
 
-from ._inputs import TriangleLimitError, coordinates, frequencies, positive_count
+from ._inputs import ReceiverError, TriangleLimitError, coordinates, frequencies, positive_count
 from ._metadata import file_label
 from ._table_io import new_output
 from .analysis import Table, load_table
@@ -18,19 +19,40 @@ from .stl_io import build_mesh, print_report
 
 
 def microphone_positions(mesh, mics, units):
-    """Convert positions from the CAD frame to metres relative to the acoustic origin."""
+    """Return positions in metres and retain the input rows and units for diagnostics."""
     scale = mesh.info["scale_to_m"]
-    if units is not None:
+    if units is None:
+        units = mesh.info["units"]
+        if units not in ("mm", "cm", "m"):
+            units = f"(1 unit = {scale} m)"
+    else:
         if units not in ("mm", "cm", "m"):
             raise ValueError("mic_units must be 'mm', 'cm' or 'm'")
         scale = {"m": 1.0, "cm": 0.01, "mm": 0.001}[units]
-    shift = mesh.info["origin_shift"]
-    if isinstance(mics, (str, os.PathLike)):
-        return load_mic_positions(mics, scale=scale, shift=shift)
-    return coordinates(np.atleast_2d(mics), "mics") * scale - shift
+    from_file = isinstance(mics, (str, os.PathLike))
+    rows = load_mic_positions(mics) if from_file else np.atleast_2d(np.asarray(mics))
+    points = coordinates(rows, "mics") * scale - mesh.info["origin_shift"]
+    if not np.isfinite(points).all():
+        prefix = f"{file_label(mics)}: " if from_file else ""
+        raise ValueError(f"{prefix}microphone coordinates must be finite")
+    return points, (rows, units)
 
 
-def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=False,
+@contextmanager
+def microphone_errors(inputs):
+    """Identify the original microphone row when input coordinates are available."""
+    try:
+        yield
+    except ReceiverError as exc:
+        if inputs is None:
+            raise
+        rows, units = inputs
+        xyz = ", ".join(str(x).removesuffix(".0") for x in rows[exc.index])
+        raise ValueError(f"microphone {exc.index + 1} at CAD coordinates ({xyz}) {units} "
+                         f"{exc.reason}") from None
+
+
+def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=True,
                    verbose=False):
     """Return evaluation points, solver inputs and placement distances in metres."""
     if not np.isfinite(max_dist) or max_dist < 0:
@@ -114,8 +136,9 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
              recenter="bbox", exterior_only=False, source_distance=None, c=343.,
              impedance=None, rho=None, backend="auto", precision="double",
              solver="direct", tol=1e-5, maxiter=None, time_limit=None, resume=False,
-             chief_band=False, integration="analytic", dyn_quad=1, max_frequencies=None,
-             save_adjoint=False) -> Table:
+             chief_band=False, integration="auto", dyn_quad=1, max_frequencies=None,
+             save_adjoint=False, check_pressure=False,
+             reuse_adjoint=False) -> Table | np.ndarray:
     """Compute microphone transfer functions for selected frequencies and angles.
 
     Parameters
@@ -143,7 +166,9 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Elevation is measured from the xy plane, positive towards +z.
         All pairs are evaluated with elevation varying fastest.
     out : str or Path, optional
-        Save a new HDF5 file. By default the table stays in memory.
+        Save a new HDF5 file. If an iterative solve fails to converge, the file
+        retains completed frequencies for ``resume=True``. By default the table
+        stays in memory.
     receivers : {"surface", "field", "snap"}
         Project to the surface, evaluate in air, or use the nearest element.
     mic_units : {"mm", "cm", "m"}, optional
@@ -168,9 +193,9 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     precision : {"single", "double", "mixed"}
         Mixed precision uses single precision factors for direct refinement or
         single precision GMRES products with double precision residuals. See `solve_table`.
-    integration : {"analytic", "near", "centroid"}
-        Use ``"near"`` for the leading dynamic correction across narrow gaps.
-        Surface receivers require ``"analytic"`` or ``"near"``.
+    integration : {"auto", "analytic", "near", "centroid"}
+        By default, close opposing panels trigger near integration.
+        Surface receivers cannot use ``"centroid"``.
     dyn_quad : {1, 3, 7}
         Number of quadrature points per triangle for the dynamic term.
     solver : {"direct", "iterative"}
@@ -179,6 +204,10 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Iterative solver tolerance.
     maxiter : int, optional
         Maximum number of iterations.
+    check_pressure : bool
+        Compare the forward and adjoint pressures at every microphone. Requires
+        ``solver="iterative"`` and ``precision="double"``. A disagreement leaves
+        the frequency unfinished in the output file.
     chief_band : bool
         For a closed rigid mesh, raise the CHIEF weight from zero to one between
         half and three quarters of the first bounding box Dirichlet frequency.
@@ -191,8 +220,12 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     save_adjoint : bool, optional
         Store receiver rows in ``out`` for evaluating additional plane waves
         with ``evaluate_directions``.
-    resume : bool
-        Continue a sweep saved in out. Completed frequencies are reused.
+    reuse_adjoint : bool, optional
+        Use earlier receiver solutions to start GMRES or LSQR in an iterative
+        sweep with double or mixed precision.
+    resume : bool or "check"
+        True continues a sweep saved in out. "check" compares the settings
+        with the existing file without solving or changing the file.
 
     Returns
     -------
@@ -200,6 +233,10 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Complex pressures in p[microphone, direction, frequency], relative to
         the incident pressure at the phase reference. For tables larger than
         available memory, use solve_table and read selected rows with load_table.
+    ndarray of str
+        With resume="check", one status per frequency, in input order.
+        The check uses the saved records. The solver verifies the pressure
+        values and any saved receiver rows when you resume.
     """
     budget = _SolveBudget.begin(time_limit)
     if max_frequencies is not None:
@@ -228,7 +265,8 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     return _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist,
                        freqs, grid, np.size(azimuths), np.size(elevations), recenter,
                        source_distance, out=out, budget=budget, resume=resume,
-                       max_frequencies=max_frequencies, save_adjoint=save_adjoint, c=c,
+                       max_frequencies=max_frequencies, save_adjoint=save_adjoint,
+                       check_pressure=check_pressure, reuse_adjoint=reuse_adjoint, c=c,
                        backend=backend, precision=precision, solver=solver, tol=tol,
                        maxiter=maxiter, impedance=impedance, rho=rho, chief_band=chief_band,
                        integration=integration, dyn_quad=dyn_quad)
@@ -238,25 +276,29 @@ def _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist, freq
                 n_az, n_el, recenter, source_distance, *, out=None, budget=None, resume=False,
                 max_frequencies=None, save_adjoint=False, **settings):
     """Project the microphones and solve on a prepared mesh."""
-    points = microphone_positions(mesh, mics, mic_units)
-    _, options, _ = receiver_setup(mesh, points, receivers, max_receiver_dist)
+    points, inputs = microphone_positions(mesh, mics, mic_units)
+    with microphone_errors(inputs):
+        _, options, _ = receiver_setup(mesh, points, receivers, max_receiver_dist)
     meta = mesh_metadata(mesh, model, Path(model).stem, recenter, n_az, n_el, source_distance)
     sources = None if source_distance is None else source_distance * grid
 
+    @microphone_errors(inputs)
     def solve(dest):
-        solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
-                    freqs, grid if sources is None else None, dest, sources=sources,
-                    verbose=False, extra_metadata=meta, time_limit=budget,
-                    max_frequencies=max_frequencies, resume=resume, save_adjoint=save_adjoint,
-                    **settings, **options)
+        return solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                           freqs, grid if sources is None else None, dest, sources=sources,
+                           verbose=False, extra_metadata=meta, time_limit=budget,
+                           max_frequencies=max_frequencies, resume=resume,
+                           save_adjoint=save_adjoint, overwrite=False, **settings, **options)
 
-    if budget or resume or max_frequencies is not None:
-        solve(out)
-        return load_table(out)
     if out is not None:
-        with new_output(out) as path:
-            solve(path)
-            return load_table(path)
+        if resume == "check":
+            return solve(out)
+        if budget or resume or max_frequencies is not None:
+            solve(out)
+        else:
+            with new_output(out) as path:
+                solve(path)
+        return load_table(out)
     with BytesIO() as stream:
         solve(stream)
         stream.seek(0)

@@ -26,7 +26,7 @@ COMMENT_POINT = "Sources are point sources (near field) at SourcePosition."
 def _export_data(table):
     """Check the pressure axes and return the table and source distances in metres."""
     pos = coordinates(table.positions, "receiver positions")
-    doa = directions(table.doa)
+    doa = directions(table.doa, stored=True)
     freqs = frequencies(table.freqs)
     p = np.asarray(table.p)
     if p.shape != (len(pos), len(doa), len(freqs)):

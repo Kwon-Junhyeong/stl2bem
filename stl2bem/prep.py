@@ -306,6 +306,12 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
     for key in ("units", "scale_to_m", "n_degenerate_removed", "removed_shells",
                 "removed_triangles"):
         result.info[key] = mesh.info[key]
+    if "binary_stl" in mesh.info:
+        result.info["binary_stl"] = mesh.info["binary_stl"]
+    if mesh.info.get("binary_stl"):
+        result._stl_faces = mesh._stl_faces
+        if result._stl_faces is None and len(faces) > len(mesh.tris):
+            result._stl_faces = mesh.source_triangle_indices.copy(), mesh.tris.copy()
     return result
 
 

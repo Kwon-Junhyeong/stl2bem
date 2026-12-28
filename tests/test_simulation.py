@@ -7,7 +7,7 @@ import pytest
 
 import stl2bem as bem
 from stl2bem.run import main
-from stl2bem.shapes import box
+from stl2bem.shapes import box, icosphere
 
 
 @pytest.fixture
@@ -67,6 +67,99 @@ def test_preview_in_cad_frame(device, tmp_path, capsys):
     assert not folder.exists()
 
 
+@pytest.mark.parametrize("mode, advice", [
+    ("surface", "--receivers field"), ("snap", "--max_receiver_dist"),
+])
+def test_misplaced_microphone_input_order(device, tmp_path, mode, advice):
+    body, mics = device
+    mics.write_text("x,y,z\n-0.023,-0.011,0.020\n\n# right\n23,-11,20\n", encoding="utf-8-sig")
+    path = tmp_path / "output.h5"
+    args = ["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+            "--frequencies", "2000", "--azimuths", "0", "--receivers", mode, "--out", str(path)]
+    with pytest.raises(SystemExit) as error:
+        main(args + ["--mic_units", "m", "--dry_run"])
+    message = str(error.value)
+    assert "microphone 2 at CAD coordinates (23, -11, 20) m " in message
+    assert "limit 50 mm" in message and "Check the coordinates and units" in message
+    assert advice in message and "19.99" not in message
+    assert not path.exists()
+
+
+def test_microphone_scale_and_units(device, tmp_path):
+    body, _ = device
+    mics = tmp_path / "mics.json"
+    mics.write_text('{"mics": [[0, 0, 200]]}', encoding="utf8")
+    args = ["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+            "--frequencies", "500", "--azimuths", "0", "--scale", "0.002", "--dry_run"]
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert "(0, 0, 200) (1 unit = 0.002 m) is 360 mm" in str(error.value)
+    with pytest.raises(SystemExit) as error:
+        main(args + ["--mic_units", "cm"])
+    assert "(0, 0, 200) cm is 1960 mm" in str(error.value)
+
+
+@pytest.mark.parametrize("text, detail", [
+    ('{"mic":[[2,3,4]]}', '"mics" array'),
+    ('{"mics":[[2,3,4],[7,8,{}]]}', "microphone 2: expected x, y, z"),
+    ('[[1,2,3],null]', "microphone 2: expected x, y, z"),
+    ('[[1,2]]', "microphone 1: expected x, y, z"),
+    ('[[1,2,3],[1,2,1e500]]', "microphone 2: coordinates must be finite"),
+    ('[[1,2,3],]', "invalid JSON"),
+])
+def test_invalid_json_microphones(device, tmp_path, text, detail):
+    body, _ = device
+    mics = tmp_path / "array.json"
+    mics.write_text(text, encoding="utf8")
+    with pytest.raises(ValueError) as error:
+        bem.load_mic_positions(mics)
+    message = str(error.value)
+    assert message.startswith(mics.name) and detail in message
+    with pytest.raises(SystemExit) as cli:
+        main(["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+              "--frequencies", "500", "--azimuths", "0", "--dry_run"])
+    assert str(cli.value) == message
+
+
+def test_submillimetre_microphone_limit(device):
+    body, mics = device
+    mics.write_text("0,0,20.35\n", encoding="utf8")
+    with pytest.raises(SystemExit) as error:
+        main(["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+              "--frequencies", "500", "--azimuths", "0", "--max_receiver_dist", "0.0003",
+              "--dry_run"])
+    assert "0.35 mm from the surface (limit 0.3 mm)" in str(error.value)
+
+
+@pytest.mark.parametrize("dtype, x", [(np.float64, "23.123456789"), (np.float32, "23.1")])
+def test_original_microphone_before_recentering(device, dtype, x):
+    body, _ = device
+    mics = np.array([[0, 0, .02], [float(x), 0, 1e-20]], dtype=dtype)
+    with pytest.raises(ValueError) as error:
+        bem.simulate(body, mics, units="mm", mic_units="m", freqs=500, azimuths=0,
+                     recenter="bbox", backend="numpy")
+    assert f"microphone 2 at CAD coordinates ({x}, 0, 1e-20) m " in str(error.value)
+
+
+@pytest.mark.parametrize("z, reason", [(10, "is inside the body"), (20, "lies on the mesh")])
+def test_field_microphone_input(device, tmp_path, z, reason):
+    body, mics = device
+    mics.write_text(f"0,0,100\n2,-1,{z}\n", encoding="utf8")
+    path = tmp_path / "field.h5"
+    args = ["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+            "--receivers", "field", "--frequencies", "500", "--azimuths", "0", "--out", str(path)]
+    message = f"microphone 2 at CAD coordinates (2, -1, {z}) mm {reason}"
+    for extra in (["--dry_run"], []):
+        with pytest.raises(SystemExit) as error:
+            main(args + extra)
+        assert message in str(error.value)
+    with pytest.raises(ValueError) as error:
+        bem.simulate(body, mics, units="mm", receivers="field", freqs=500, azimuths=0,
+                     backend="numpy", out=path)
+    assert message in str(error.value)
+    assert not path.exists()
+
+
 def test_preview_between_two_surfaces(device, tmp_path, capsys):
     body, mics = device
     mics.write_text("0,0,10\n", encoding="utf8")
@@ -111,6 +204,30 @@ def test_one_point_source_with_impedance(device, tmp_path):
     assert bem.write_csv(table, tmp_path / "memory.csv") == len(table.positions)
     assert bem.write_csv(path, tmp_path / "file.csv") == len(table.positions)
     assert (tmp_path / "memory.csv").read_bytes() == (tmp_path / "file.csv").read_bytes()
+
+
+def test_gap_estimate_and_inspection(tmp_path, capsys):
+    v, t = box(200, 100, 30, (6, 3, 1))
+    offset = [0., 0., 15.25]
+    body = bem.write_stl(tmp_path / "gap.stl", np.vstack([v[t] - offset, v[t] + offset]))
+    mics = tmp_path / "field.csv"
+    mics.write_text("x,y,z\n40,0,40\n-11,-15,100\n", encoding="utf8")
+    path = tmp_path / "table.h5"
+    args = ["--stl", str(body), "--units", "mm", "--mics", str(mics),
+            "--receivers", "field", "--backend", "numpy", "--frequencies", "897.5",
+            "--azimuths", "0", "30", "--save_adjoint", "--out", str(path)]
+    main(args + ["--dry_run"])
+    summary = capsys.readouterr().out
+    assert "near for close opposing panels" in summary
+    assert "double precision matrix" in summary
+    assert not path.exists()
+    main(args)
+    capsys.readouterr()
+    main(["inspect", str(path)])
+    summary = capsys.readouterr().out
+    assert "Integration: near" in summary
+    assert "Double precision matrix" in summary
+    assert bem.load_table(path).attrs["matrix_precision"] == "double"
 
 
 def test_near_integration_and_resume(device, tmp_path):
@@ -202,6 +319,10 @@ def test_limit_new_frequencies(tmp_path, device, solver):
         state = paused.value
         assert (state.completed, state.reused, state.failed) == (step + 2, 2 * step, 0)
         assert state.pending == 2 - step and state.next_frequency == hz
+        before = path.read_bytes()
+        labels = bem.simulate(body, mics, out=path, resume="check", **options)
+        np.testing.assert_array_equal(labels, ["complete"] * (step + 2) + ["pending"] * (2 - step))
+        assert path.read_bytes() == before
         with h5py.File(path) as f:
             assert f["freq_done"][:].sum() == step + 2
             assert f["freqs"][:].tolist() == options["freqs"]
@@ -289,6 +410,67 @@ def test_cli_timeout_before_first_solve(device, tmp_path):
     assert not list(tmp_path.glob("*.h5"))
 
 
+def test_pressure_check_on_thin_wall(tmp_path):
+    v, t = box(.2, .2, .0005, 3)
+    u, s = icosphere(.1, 1, center=(.27, 0., 0.))
+    body = bem.write_stl(tmp_path / "assembly.stl", np.vstack([v[t], u[s]]))
+    mics = v[t[[0, 1, 16]]].mean(axis=1)
+    settings = dict(units="m", receivers="snap", recenter="none", backend="numpy",
+                    freqs=3430 / (2 * np.pi), azimuths=0, elevations=[0, 90])
+    direct = bem.simulate(body, mics, **settings)
+    path = tmp_path / "checked.h5"
+    checked = bem.simulate(body, mics, out=path, solver="iterative", check_pressure=True,
+                           **settings)
+    with h5py.File(path) as f:
+        assert f.attrs["check_pressure"] and f["freq_done"][0]
+        assert 0 <= f["solver_pressure_ratio"][0] <= 1
+    np.testing.assert_allclose(checked.p, direct.p, atol=1e-5, rtol=1e-3)
+
+
+def test_resume_after_pressure_mismatch(device, tmp_path, monkeypatch):
+    from stl2bem import bem_core
+
+    body, mics = device
+    path = tmp_path / "checked.h5"
+    options = dict(units="mm", freqs=[500, 1200], azimuths=[0, 90], backend="numpy",
+                   solver="iterative", check_pressure=True)
+    with monkeypatch.context() as patch:
+        values = iter([0., 2., 2.])
+        patch.setattr(bem_core, "_pressure_ratio", lambda *args: next(values))
+        with pytest.raises(ValueError, match="pressure check"):
+            bem.simulate(body, mics, out=path, **options)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["freq_done"][:], [1, 0])
+    checked = bem.simulate(body, mics, out=path, resume=True, **options)
+    np.testing.assert_allclose(checked.p, bem.simulate(body, mics, **options).p)
+
+
+def test_resume_after_iteration_limit(tmp_path):
+    vertices, triangles = icosphere(.1, 1)
+    body = bem.write_stl(tmp_path / "sphere.stl", vertices[triangles])
+    path = tmp_path / "sweep.h5"
+    settings = dict(units="m", receivers="field", freqs=[1, 100, 400, 800, 2000],
+                    azimuths=[10, 30], backend="numpy", solver="iterative", tol=1e-5)
+    mics = [[.2, 0, 0]]
+    reference = tmp_path / "fresh.h5"
+    fresh = bem.simulate(body, mics, out=reference, maxiter=100, **settings)
+    with h5py.File(reference) as f:
+        limit = int(f["solver_iterations"][:].min())
+    with pytest.raises(ValueError, match="did not converge"):
+        bem.simulate(body, mics, out=path, maxiter=limit, **settings)
+    with h5py.File(path) as f:
+        done = f["freq_done"][:].astype(bool)
+        assert done.any() and not done.all()
+        elapsed = f["frequency_seconds"][:]
+        pressure = f["p"][:]
+    resumed = bem.simulate(body, mics, out=path, resume=True, maxiter=100, **settings)
+    with h5py.File(path) as f:
+        assert f["freq_done"][:].all()
+        np.testing.assert_array_equal(f["frequency_seconds"][:][done], elapsed[done])
+    np.testing.assert_array_equal(resumed.p[:, :, done], pressure[:, :, done])
+    np.testing.assert_allclose(resumed.p, fresh.p, rtol=1e-5, atol=1e-6)
+
+
 def test_output_keeps_an_existing_file(device, tmp_path, monkeypatch):
     from stl2bem import simulation
 
@@ -304,3 +486,40 @@ def test_output_keeps_an_existing_file(device, tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         bem.simulate(body, mics, units="mm", freqs=0, azimuths=0, out=output, backend="numpy")
     assert output.read_bytes() == b"another calculation"
+
+
+@pytest.mark.parametrize("limit", [dict(max_frequencies=1), dict(time_limit=120.)])
+def test_limited_sweep_keeps_concurrent_output(device, tmp_path, monkeypatch, limit):
+    from stl2bem import simulation
+
+    body, mics = device
+    output = tmp_path / "shared.h5"
+    solve = simulation.solve_table
+
+    def concurrent_write(*args, **kwargs):
+        output.write_bytes(b"another calculation")
+        solve(*args, **kwargs)
+
+    monkeypatch.setattr(simulation, "solve_table", concurrent_write)
+    with pytest.raises(FileExistsError):
+        bem.simulate(body, mics, units="mm", freqs=500, azimuths=0, out=output, backend="numpy",
+                     **limit)
+    assert output.read_bytes() == b"another calculation"
+
+
+def test_resume_preserves_cad_origin(tmp_path):
+    v, t = box(.09375, .09375, .09375, 1, center=(.5, .5, .5))
+    model = bem.write_stl(tmp_path / "box.stl", v[t])
+    moved = bem.write_stl(tmp_path / "moved.stl", (v + [1., 0., 0.])[t])
+    path = tmp_path / "table.h5"
+    opts = dict(units="m", receivers="field", azimuths=[0, 30, 60], freqs=[0, 100, 200],
+                backend="numpy", out=path)
+    mic = np.array([[.75, .5, .5]])
+    with pytest.raises(bem.FrequencyLimitReached):
+        bem.simulate(model, mic, max_frequencies=1, **opts)
+    with pytest.raises(ValueError, match="origin_shift"):
+        bem.simulate(moved, mic + [1., 0., 0.], resume=True, **opts)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["freq_done"][:], [1, 1, 0])
+    resumed = bem.simulate(model, mic, resume=True, **opts)
+    np.testing.assert_allclose(resumed.positions + resumed.attrs["origin_shift"], mic)

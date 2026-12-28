@@ -451,7 +451,49 @@ a resonance (14 on the boat) and 0.06-1.7 times farther away. In these forced-GM
 at 16 and 34 % from the nearest resonance. Whether the probe converged was not recorded in these runs. This supports
 the criterion as a conservative filter on these cases; it does not certify other excitations.
 
+#### LSQR across narrow gaps
+
+For two rigid plates separated by 0.1 mm, the initial near-field
+preconditioner gave 719 and 672 iterations at 900 and 910 Hz. Allowing
+more fill without shifting the diagonal reduced both counts to 17.
+The mesh had 192 triangles and no interior points. These were double
+precision receiver solves with six microphones and 72 plane waves.
+The [automatic solver](method.md#iterative-solver) chose GMRES and
+took 27 and 23 iterations. LSQR uses two matrix products per step,
+so iteration counts alone cannot predict the faster method.
+
+A second comparison varied the gap, rotation, offset, mesh and frequency
+and included thin boxes and spheres. Each of 60 positive-frequency cases
+used six incident directions for the forward solve and 72 for the adjoint
+solve, with six receivers at triangle centers. Both used double precision,
+`integration="near"`, `dyn_quad=3` and no CHIEF points. All 120 solves on
+each device converged within 1,000 iterations. The largest counts were
+542 on the CPU and 532 on the GPU.
+
+For each pressure p we computed |p − p_ref| / (10⁻⁵ + 10⁻³ |p_ref|),
+using the direct CPU solution on the same mesh for p_ref. The maximum
+was 0.00278 on the CPU and 0.00161 on the GPU. A value of one marks
+the tolerance for agreement between the two solvers on the same mesh.
+
+The [pressure tests](../tests/test_pressure.py) also cover a source
+10 µm from a triangle center at 530 Hz. They compare the pressure at a
+vertex against a double precision direct solve and check the precision
+used when resuming the table.
+
 ### Accuracy of the resource estimate
+
+For point sources the GPU kernel now evaluates the distance, phase and
+optional normal derivative together. In a single precision run on an
+RTX 4060 Ti with CuPy 14.1.1, the direct CHIEF solver used 15,000 FABIAN
+triangles, 20 interior points, two ears and 11,950 sources at 1.7 m.
+The peak live CuPy allocations were 1.87 GB for source blocks of 256,
+1,024, 4,096 and 11,950. The estimate was 2.57 GB including a 0.70 GB
+allowance for the device context and libraries. At 200, 1,000 and
+2,300 Hz the largest absolute pressure difference between the 256-source
+block and any other block was 3.14 × 10⁻⁵.
+
+The following calibration predates the GPU point-source kernel and the
+current CPU factorization. Its timings and memory use describe those runs.
 
 `estimate_cost` (and the dry run) against one-frequency runs: rigid spheres of 1,280, 5,120 and 20,480 elements
 (ka = 3, 10,000 plane waves) and the FABIAN head and torso of 15,000, 24,000 and 30,820 elements (1 kHz, 11,950
@@ -470,15 +512,12 @@ On other runs not used for any fit (5,120-element sphere, 2-32 microphones, 10-1
 microphone and per direction) the time estimate is within −7 % to +5 % (dense GPU), −40 % to −2 % (dense CPU) and
 −24 % to −10 % (iterative with the measured iteration count). What changed:
 
-* The solve per microphone frees the factorization before the directions are evaluated (on the GPU it is now also
-  returned to the device, so that CuPy's pool does not keep it); the estimate takes the larger of the matrix phase
-  and the direction phase instead of their sum. With 24,000 elements and blocks of 256 point sources it now gives
-  5.41 GB for 5.17 GB measured (before 6.0 GB, more than the free memory of the 8 GB card); blocks of 4,096 point
-  sources at 15,000 elements, which ran out of memory before, take 6.60 GB (estimate 7.09 GB).
-* The fields of a block of directions are counted with their temporaries: about 24 bytes per element and plane wave
-  (single precision) and 104 per element and point source (measured).
-* Point sources add the time of their double-precision fields and of the check that no source lies inside the body
-  (2.1 s and 1.7 s on the GPU, 2.0 s and 31.1 s on the CPU for 15,000 elements and 11,950 sources).
+* Releasing the factorization before evaluating the incident fields made
+  the peak the larger of the two phases. At 24,000 elements and blocks
+  of 256 point sources, the estimate was 5.41 GB and the run used 5.17 GB.
+* The earlier array implementation used 104 bytes per element and point
+  source, including temporary arrays. The [current memory model](method.md#memory-and-time)
+  accounts for source coordinates and the complex field separately.
 * The iterative estimate counts blocks of directions no wider than the number of directions (at 10 directions it
   counted 327 columns), takes a measured iteration count when given (`iterations=`), and its product and
   preconditioner costs were refitted to the present kernels. The iteration model itself (12 + 3 ka) remains a rough

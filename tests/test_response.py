@@ -36,6 +36,151 @@ def test_source_range(tmp_path):
     np.testing.assert_array_equal(t.response(500, az, distance=1), t.p[:, 1, 0])
 
 
+@pytest.mark.parametrize("radius, dtype", [(.5, np.float32), (.3, np.float32), (.3, float)])
+def test_rounded_source_ring(tmp_path, radius, dtype):
+    path = tmp_path / "ring.h5"
+    angles = np.arange(0, 360, 30)
+    grid = direction_grid(angles).astype(np.float32)
+    sources = grid.astype(dtype) * radius
+    write_free_field([[.45, 0, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    expected = np.sqrt(np.mean(np.abs(t.p.astype(complex))**2, axis=1))
+    np.testing.assert_allclose(t.azimuth_rms(), expected)
+    np.testing.assert_allclose(t.azimuth_rms(distance=radius), expected)
+    np.testing.assert_array_equal(t.response(1000, 30, distance=radius), t.p[:, 1, 0])
+    ring = t.interpolate_azimuths(angles, distance=radius)
+    np.testing.assert_allclose(ring.p, t.p)
+    np.testing.assert_allclose(ring.response(1000, 30, distance=radius), t.p[:, 1, 0])
+    if radius == .5:
+        implicit = t.interpolate_azimuths(30)
+        np.testing.assert_allclose(implicit.response(1000, 30, distance=radius), t.p[:, 1, 0])
+
+
+def test_rounded_point_source_directions(tmp_path):
+    path = tmp_path / "sources.h5"
+    angles = np.arange(0, 90)
+    sources = (.3 * direction_grid(angles)).astype(np.float32)
+    write_free_field([[.15, 0, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    stored, _ = t.az_el
+    for i, az in enumerate(angles):
+        np.testing.assert_array_equal(t.response(1000, az, distance=.3), t.p[:, i, 0])
+        np.testing.assert_array_equal(t.response(1000, stored[i], distance=.3), t.p[:, i, 0])
+
+
+def test_scaled_source_direction(tmp_path):
+    path = tmp_path / "scaled.h5"
+    grid = direction_grid(11, 53).astype(np.float32).astype(float)
+    write_free_field([[.1, 0, 0]], None, [1000], path, sources=.3 * grid, verbose=False)
+    t = load_table(path)
+    np.testing.assert_array_equal(t.response(1000, 11, 53, distance=.3), t.p[:, 0, 0])
+
+
+@pytest.mark.parametrize("radius, step", [(.3, 30), (2.1, 45)])
+def test_mixed_source_coordinates(tmp_path, radius, step):
+    path = tmp_path / "ring.h5"
+    angles = np.arange(0, 360, step)
+    sources = radius * direction_grid(angles)
+    sources[::2] = sources[::2].astype(np.float32)
+    write_free_field([[.25, .01, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    expected = np.sqrt(np.mean(np.abs(t.p.astype(complex))**2, axis=1))
+    for distance in (None, radius):
+        np.testing.assert_allclose(t.azimuth_rms(distance=distance), expected)
+        ring = t.interpolate_azimuths(angles, distance=distance)
+        np.testing.assert_array_equal(ring.p, t.p)
+
+
+@pytest.mark.parametrize("radius, offset, step", [(.5, 0, 30), (.1, 13, 30), (.3, 45, 90)])
+def test_combined_stored_and_new_directions(tmp_path, radius, offset, step):
+    path = tmp_path / "ring.h5"
+    grid = direction_grid(np.arange(0, 360, step) + offset)
+    grid[::2] = grid[::2].astype(np.float32)
+    write_free_field([[.45, 0, 0]], None, [1000], path, sources=radius * grid, verbose=False)
+    t = load_table(path)
+    expected = np.sqrt(np.mean(np.abs(t.p.astype(complex))**2, axis=1))
+    np.testing.assert_allclose(t.azimuth_rms(distance=radius), expected)
+    np.testing.assert_allclose(t.azimuth_rms(), expected)
+    ring = t.interpolate_azimuths(offset + 10)
+    np.testing.assert_array_equal(ring.response(1000, offset + 10, distance=radius),
+                                  ring.p[:, 0, 0])
+
+
+def test_rounded_range_at_a_known_angle(tmp_path):
+    path = tmp_path / "sources.h5"
+    other = np.nextafter(np.float32(.3), np.float32(1))
+    sources = (other * direction_grid(26)).astype(np.float32)
+    write_free_field([[.25, .01, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    with pytest.raises(ValueError, match="Nearest distance"):
+        t.response(1000, 26, distance=.3)
+    np.testing.assert_array_equal(t.response(1000, 26, distance=other), t.p[:, 0, 0])
+
+
+@pytest.mark.parametrize("start", [0, 45])
+def test_close_rays_with_mixed_coordinates(tmp_path, start):
+    path = tmp_path / "sources.h5"
+    angles = [start, start + 1e-5]
+    sources = .3 * direction_grid(angles)
+    sources[1] = sources[1].astype(np.float32)
+    write_free_field([[.3, .001, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    for i, az in enumerate(angles):
+        np.testing.assert_array_equal(t.response(1000, az, distance=.3), t.p[:, i, 0])
+    expected = np.sqrt(np.mean(np.abs(t.p.astype(complex))**2, axis=1))
+    np.testing.assert_allclose(t.azimuth_rms(distance=.3), expected, rtol=1e-14)
+    np.testing.assert_allclose(t.azimuth_rms(), expected, rtol=1e-14)
+
+
+def test_exact_range_only_overrides_a_match_on_the_same_ray(tmp_path):
+    path = tmp_path / "ranges.h5"
+    sources = [[.3, 0, 0], [np.float32(.3), 0, 0], [0, np.float32(.3), 0]]
+    write_free_field([[.25, 0, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    expected = np.sqrt(np.mean(np.abs(t.p[:, [0, 2]].astype(complex))**2, axis=1))
+    np.testing.assert_allclose(t.azimuth_rms(distance=.3), expected, rtol=1e-14)
+
+
+@pytest.mark.parametrize("other", [.50000001, float(np.nextafter(np.float32(.5), np.float32(1)))])
+def test_close_source_ranges(tmp_path, other):
+    path = tmp_path / "ranges.h5"
+    sources = [[.5, 0, 0], [other, 0, 0]]
+    write_free_field([[.4999, 0, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    with pytest.raises(ValueError, match="multiple"):
+        t.response(1000, 0)
+    with pytest.raises(ValueError, match="multiple"):
+        t.azimuth_rms()
+    for i, distance in enumerate([.5, other]):
+        np.testing.assert_array_equal(t.response(1000, 0, distance=distance), t.p[:, i, 0])
+        np.testing.assert_allclose(t.azimuth_rms(distance=distance), abs(t.p[:, i]))
+
+
+def test_adjacent_radii_at_different_azimuths(tmp_path):
+    path = tmp_path / "ranges.h5"
+    other = np.nextafter(np.float32(.5), np.float32(1))
+    sources = [[.5, 0, 0], [0, other, 0]]
+    write_free_field([[.45, 0, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    with pytest.raises(ValueError, match="multiple ranges"):
+        t.azimuth_rms()
+    np.testing.assert_allclose(t.azimuth_rms(distance=.5), abs(t.p[:, 0]))
+
+
+@pytest.mark.parametrize("elevations", [0, [0, 1e-9]])
+def test_ambiguous_rounded_ranges(tmp_path, elevations):
+    path = tmp_path / "ranges.h5"
+    other = np.nextafter(np.float32(2.1), np.float32(3))
+    grid = direction_grid(2, elevations)
+    sources = np.vstack([2.1 * grid, other * grid]).astype(np.float32)
+    write_free_field([[.45, 0, 0]], None, [1000], path, sources=sources, verbose=False)
+    t = load_table(path)
+    with pytest.raises(ValueError, match="multiple ranges"):
+        t.azimuth_rms(distance=2.1)
+    with pytest.raises(ValueError, match="multiple ranges"):
+        t.response(1000, 2, distance=2.1)
+
+
 def test_level_and_duplicate_frequencies():
     p = np.array([[[0, 1j, 1j]], [[1j, 3+4j, 3+4j]]])
     t = Table(p, direction_grid(0), np.array([0, 500, 500]), np.zeros((2, 3)))
@@ -244,11 +389,25 @@ def test_frequency_checks_after_combining_tables():
     assert joined.attrs["frequency_interpolated"]
     assert "frequency_nodes_hz" not in joined.attrs
     for source in (joined, estimates, join_frequencies(joined, table.interpolate_frequencies(4.5))):
-        angled = source.interpolate_directions([15], [5])
-        with pytest.raises(ValueError, match="original samples"):
-            angled.suggest_frequency_checks(1.25, count=1)
+        for angled in (source.interpolate_directions([15], [5]), source.interpolate_azimuths(15)):
+            with pytest.raises(ValueError, match="original samples"):
+                angled.suggest_frequency_checks(1.25, count=1)
     original = join_frequencies(table.select(freqs=slice(3)), table.select(freqs=slice(3, None)))
     np.testing.assert_array_equal(original.suggest_frequency_checks([2.5, 1], count=1), [2.5])
+
+
+def test_azimuth_interpolation_metadata():
+    grid = direction_grid([0, 90, 180, 270], [0, 30])
+    attrs = dict(n_doa=8, n_az=4, n_el=2, setup_sha256="original", solve_seconds=5,
+                 c_sound=338., incidence="plane", origin_shift=[.1, .2, 0.])
+    t = Table(np.ones((1, 8, 1)), grid, np.array([500.]), np.zeros((1, 3)), attrs)
+    estimate = t.interpolate_azimuths([10, 35, 45])
+    assert estimate.p.shape == (1, 3, 1)
+    assert estimate.attrs["azimuth_step_deg"] == 90
+    for key in ("n_doa", "n_az", "n_el", "setup_sha256", "solve_seconds"):
+        assert key not in estimate.attrs and key in t.attrs
+    for key in ("c_sound", "incidence", "origin_shift"):
+        assert estimate.attrs[key] == t.attrs[key]
 
 
 def test_frequency_check_inputs():

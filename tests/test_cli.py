@@ -6,6 +6,77 @@ from stl2bem.analysis import load_table
 from stl2bem.shapes import icosphere
 
 
+def test_resume_preview(tmp_path, monkeypatch, capsys):
+    import h5py
+    from stl2bem import write_stl
+    from stl2bem.run import main
+
+    model = tmp_path / "sphere.stl"
+    path = tmp_path / "results" / "response.h5"
+    v, t = icosphere(.1, 1)
+    write_stl(model, v[t])
+    args = ["--stl", str(model), "--units", "m", "--backend", "numpy",
+            "--out", str(path), "--azimuths", "0", "90", "--save_adjoint",
+            "--frequencies", "0", "500", "1000", "--no_chief", "--n_receivers", "2"]
+    preview = args + ["--resume", "--dry_run"]
+    assert main(preview) == 0
+    assert "no existing table" in capsys.readouterr().out
+    assert not path.parent.exists()
+    path.parent.mkdir()
+    reference = path.with_name("response_free_field.h5")
+    reference.write_bytes(b"saved")
+    with pytest.raises(SystemExit, match="already exists"):
+        main(preview + ["--free_field"])
+    assert reference.read_bytes() == b"saved"
+    assert not path.exists()
+    with pytest.raises(SystemExit, match="--resume"):
+        main(args + ["--max_frequencies", "1"])
+    before = path.read_bytes()
+    read = h5py.Dataset.__getitem__
+
+    def read_metadata(dataset, key):
+        assert dataset.name not in ("/p", "/adjoint/rows")
+        return read(dataset, key)
+
+    def fail(*args, **kwargs):
+        pytest.fail("pressure data read during resume preview")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h5py.Dataset, "__getitem__", read_metadata)
+        patch.setattr(h5py.Dataset, "read_direct", fail)
+        assert main(preview) == 0
+        text = capsys.readouterr().out
+        assert "2 complete, 1 pending" in text and "next frequency 1000 Hz" in text
+        with pytest.raises(SystemExit, match="cannot resume"):
+            main([*preview, "--c_sound", "340"])
+    assert path.read_bytes() == before
+    main(args + ["--resume"])
+    np.testing.assert_array_equal(load_table(path).freqs, [0., 500., 1000.])
+    with h5py.File(path, "r+") as f:
+        f.attrs["convention"] = "exp(-jwt)"
+    previous = path.read_bytes()
+    for cmd in (preview, args + ["--resume"]):
+        with pytest.raises(SystemExit, match="convention"):
+            main(cmd)
+    assert path.read_bytes() == previous
+
+
+@pytest.mark.parametrize("angle, xyz", [(0, [1., 0., 0.]), (90, [0., 1., 0.])])
+def test_source_at_field_microphone_in_preview(tmp_path, angle, xyz):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+
+    v, t = icosphere(.1, 1)
+    model, mics = tmp_path / "body.stl", tmp_path / "mics.csv"
+    write_stl(model, v[t])
+    np.savetxt(mics, [xyz], delimiter=",")
+    cmd = ["--stl", str(model), "--units", "m", "--mics", str(mics), "--mic_units", "m",
+           "--receivers", "field", "--frequencies", "500", "--azimuths", str(angle),
+           "--source_distance", "1", "--backend", "numpy", "--dry_run", "--no_chief"]
+    with pytest.raises(SystemExit, match="point sources must not coincide"):
+        main(cmd)
+
+
 def test_command_line_without_chief_points(tmp_path):
     """--n_chief 0 solves with the CBIE alone: no CHIEF points in the table."""
     import h5py

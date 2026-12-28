@@ -15,9 +15,36 @@ def _box(n=8):
     return mesh_from_arrays(*box(0.3, 0.2, 0.15, n))
 
 
-@pytest.mark.parametrize("real", [np.float32, np.float64])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("k", [0., 2 * np.pi * 20000 / 343.])
+def test_point_source_distance_and_phase(dtype, k):
+    """Check the near-source amplitude and the far-source phase in the same block."""
+    import cupy as cp
+    from stl2bem.kernels import point_sources
+
+    rng = np.random.default_rng(73)
+    x = rng.normal(size=(33, 3)) * .1
+    n = rng.normal(size=x.shape)
+    n /= np.linalg.norm(n, axis=1)[:, None]
+    s = rng.normal(size=(19, 3))
+    s[0] = x[0] + [0., 1e-9, 0.]
+    s[1] *= 1e10
+    points = cp.asarray(x)[::-1]
+    sources = cp.asarray(s)[::2]
+    for normal in (None, n):
+        normals = cp.asarray(normal)[::-1] if normal is not None else None
+        for src, host in [(sources, s[::2]), (cp.asarray(s[1:2]), s[1:2])]:
+            expected = point_sources(k, host, x, dtype, np, bm_normals=normal)[::-1]
+            result = point_sources(k, src, points, dtype, cp, bm_normals=normals)
+            assert result.dtype == dtype
+            tol = 5e-6 if dtype == np.complex64 else 1e-12
+            np.testing.assert_allclose(result.get(), expected, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("real, cdt", [(np.float32, np.complex64), (np.float64, np.complex64),
+                                       (np.float64, np.complex128)])
 @pytest.mark.parametrize("order", [1, 3, 7])
-def test_impedance_gpu_products(real, order):
+def test_impedance_gpu_products(real, cdt, order):
     """Check the assembly, self terms, ILU entries and both products against CPU quadrature."""
     import cupy as cp
     from stl2bem import mesh_from_arrays
@@ -33,8 +60,7 @@ def test_impedance_gpu_products(real, order):
     args = m.verts, m.tris, m.centroids, m.normals, m.areas, order
     cpu = Elements(Backend("numpy"), *args, np.float64)
     gpu = Elements(Backend("cupy"), *args, real)
-    cdt = np.complex64 if real == np.float32 else np.complex128
-    tol = 3e-6 if real == np.float32 else 1e-12
+    tol = 3e-6 if cdt == np.complex64 else 1e-12
     ref = double_layer(k, targets, cpu, np.complex128)
     np.fill_diagonal(ref, .5)
     add_single_layer(ref, k, targets, cpu, d, 16)
@@ -60,6 +86,56 @@ def test_impedance_gpu_products(real, order):
         np.testing.assert_allclose(ahy, ref.conj().T @ y, rtol=tol, atol=tol)
         assert abs(np.vdot(ax, y) - np.vdot(x, ahy)) < tol * np.linalg.norm(ax) * np.linalg.norm(y)
         assert system.chief_residual(x, ref @ x) < 10 * tol
+
+
+@pytest.mark.parametrize("real, cdt", [(np.float32, np.complex64), (np.float64, np.complex64),
+                                       (np.float64, np.complex128)])
+@pytest.mark.parametrize("k", [0., 2.5, 88.])
+def test_gpu_hypersingular(real, cdt, k):
+    import cupy as cp
+    from stl2bem.kernels import Elements, _assemble_hypersingular, hypersingular
+
+    m = _box(3)
+    n = len(m.tris)
+    gpu = Elements(Backend("cupy"), m.verts, m.tris, m.centroids, m.normals, m.areas,
+                   real_dtype=real)
+    # An explicit tile size uses the array implementation.
+    ref = cp.asnumpy(hypersingular(k, gpu, cdt, tile=13))
+    tol = 2e-5 if cdt == np.complex64 else 1e-12
+    np.testing.assert_allclose(cp.asnumpy(hypersingular(k, gpu, cdt)), ref, atol=tol, rtol=tol)
+    a = cp.full((n + 3, n), 2j, dtype=cdt, order="F")
+    alpha = -.25j
+    _assemble_hypersingular(a[:n], k, gpu, alpha)
+    np.testing.assert_allclose(cp.asnumpy(a[:n]), 2j + alpha * ref, atol=tol, rtol=tol)
+    np.testing.assert_array_equal(cp.asnumpy(a[n:]), 2j)
+    factors = cp.linspace(.1, .5, 2 * n, dtype=real)[::2] * 1j
+    a[:n].fill(0)
+    _assemble_hypersingular(a[:n], k, gpu, factors)
+    np.testing.assert_allclose(cp.asnumpy(a[:n]), cp.asnumpy(factors)[:, None] * ref,
+                               atol=tol, rtol=tol)
+    with pytest.raises(ValueError):
+        _assemble_hypersingular(a[:n], k, gpu, factors[:-1])
+
+
+@pytest.mark.parametrize("precision", ["single", "double"])
+@pytest.mark.parametrize("quad", [1, 3, 7])
+def test_near_burton_miller(tmp_path, precision, quad):
+    import h5py
+    from stl2bem import direction_grid, load_table, solve_table
+
+    m = _box(3)
+    d = direction_grid([0, 33, 77, 128], [-18., 0.])
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [0., 415., 931.], d)
+    options = dict(formulation="burton-miller", integration="near", dyn_quad=quad,
+                   receivers=.24 * np.eye(3), verbose=False)
+    cpu, gpu = tmp_path / "cpu.h5", tmp_path / "gpu.h5"
+    solve_table(*args, cpu, backend="numpy", precision="double", adjoint=False, **options)
+    solve_table(*args, gpu, backend="cupy", precision=precision, adjoint=True, **options)
+    with h5py.File(gpu) as f:
+        assert f["near_setup_seconds"][1] > 0
+        assert f["near_setup_seconds"][2] == 0
+    tol = 1e-4 if precision == "single" else 1e-7
+    np.testing.assert_allclose(load_table(gpu).p, load_table(cpu).p, atol=tol, rtol=tol)
 
 
 @pytest.mark.parametrize("precision", ["single", "double"])
@@ -97,6 +173,65 @@ def test_impedance_gpu_tables(tmp_path, precision, point):
         for adjoint in (False, True):
             got = run("cupy", precision, solver, adjoint)
             np.testing.assert_allclose(got, ref, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+@pytest.mark.parametrize("integration", ["analytic", "near"])
+def test_gmres_impedance_correction(tmp_path, adjoint, integration):
+    import h5py
+    from stl2bem import load_table, solve_table, surface_receivers
+
+    m = _box(3)
+    rec, weights, _ = surface_receivers(m.verts[[0, 9, 22]], m, verbose=False)
+    panels = [3, 41]
+    src = m.centroids[panels] + .025 * m.normals[panels]
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [2100.], None)
+    opts = dict(receivers=rec, receiver_elements=weights, sources=src, use_chief=False,
+                impedance=[[510. - 100j], [750. + 250j]], rho=1.2,
+                material_ids=np.arange(len(m.tris)) % 3, integration=integration, verbose=False)
+    ref, out = tmp_path / "direct.h5", tmp_path / "iterative.h5"
+    solve_table(*args, ref, backend="numpy", precision="double", adjoint=False, **opts)
+    solve_table(*args, out, backend="cupy", precision="single", solver="iterative",
+                adjoint=adjoint, **opts)
+    with h5py.File(out) as f:
+        assert f.attrs["backend"] == "cupy"
+        assert f["solver_refined_columns"][0] == (len(rec) if adjoint else len(src))
+        assert f["solver_correction_residual"][0] <= f.attrs["gmres_correction_tol"]
+    np.testing.assert_allclose(load_table(out).p, load_table(ref).p, atol=1.e-5, rtol=1.e-3)
+
+
+@pytest.mark.parametrize("real,dtype", [(np.float32, np.complex64), (np.float64, np.complex128),
+                                         (np.float64, np.complex64), (np.float32, np.complex128)])
+def test_ordered_near_products(real, dtype):
+    import cupy as cp
+    from stl2bem.kernels import Elements, _NearCorrection
+
+    m = _box(3)
+    el = Elements(Backend("cupy"), m.verts, m.tris, m.centroids, m.normals, m.areas,
+                  real_dtype=real)
+    targets = np.vstack([m.centroids[::3] * 1.02, [[9., 8., 7.]]])
+    correction = _NearCorrection(targets, el, 0)
+    rng = np.random.default_rng(83)
+    for adjoint in (False, True):
+        a = correction.host.T if adjoint else correction.host
+        a = a.astype(dtype).tocsr()
+        for width in (1, 3, 8, 17, 32, 33, 65):
+            shape = (a.shape[1], width)
+            values = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(dtype)
+            ref = a @ values
+            x = cp.asarray(values)
+            # Each view represents the same input with a different storage order.
+            y = cp.asfortranarray(x)
+            z = cp.ascontiguousarray(x[::-1, ::-1])[::-1, ::-1]
+            first = correction.apply(x, adjoint)
+            for view in (x, y, z):
+                cp.testing.assert_array_equal(correction.apply(view, adjoint), first)
+            scale = np.max(abs(ref))
+            assert np.max(abs(cp.asnumpy(first) - ref)) <= 16 * np.finfo(dtype).eps * scale
+    with pytest.raises(ValueError, match="dimensions"):
+        correction.apply(x[:-1], True)
+    with pytest.raises(ValueError, match="complex"):
+        correction.apply(x.real, True)
 
 
 def test_gpu_impedance_thin_box(tmp_path):
@@ -245,10 +380,7 @@ def test_in_place_qr_solves_a_vector():
                                                          (np.float64, "near", 3),
                                                          (np.float32, "centroid", 1)])
 def test_fused_products_match_the_assembled_matrix(real, integration, dyn_quad):
-    """The matrix-free kernels (A X and A^H Y, entries evaluated on the fly) against the matrix of
-    the assembly kernel, for 1 to 21 columns (two passes of the kernel), CBIE and CHIEF rows and
-    receivers.
-    """
+    """Compare forward, adjoint and receiver products with assembled matrices."""
     import cupy as cp
     from stl2bem import chief_points
     from stl2bem.iterative import double_layer_apply
@@ -271,7 +403,7 @@ def test_fused_products_match_the_assembled_matrix(real, integration, dyn_quad):
     tg = np.vstack([m.centroids, pts])
     rng = np.random.default_rng(0)
     tol = 2e-6 if real == np.float32 else 1e-13
-    for cols in (1, 7, 8, 9, 10, 15, 16, 17, 18, 21, 32):
+    for cols in (1, 7, 8, 9, 10, 15, 16, 17, 18, 21, 26, 32, 33, 34, 35, 43, 65):
         X = cp.asarray(rng.standard_normal((N, cols))
                        + 1j * rng.standard_normal((N, cols)), dtype=cdt)
         Y = cp.asarray(rng.standard_normal((len(tg), cols))
@@ -283,6 +415,92 @@ def test_fused_products_match_the_assembled_matrix(real, integration, dyn_quad):
                           A.conj().T @ Y),
                          (double_layer_apply(k, rec, el, X, cdt, integration), Mr @ X)):
             assert float(cp.abs(got - ref).max()) < tol * float(cp.abs(ref).max()), cols
+
+
+@pytest.mark.parametrize("integration,quad", [("analytic", 3), ("near", 1)])
+def test_lsqr_row_products(integration, quad):
+    import cupy as cp
+    from stl2bem import mesh_from_arrays
+    from stl2bem.iterative import IterativeSystem
+    from stl2bem.kernels import Elements
+    from stl2bem.shapes import icosphere
+
+    mesh = mesh_from_arrays(*icosphere(.1, 3))
+    el = Elements(Backend("cupy"), mesh.verts, mesh.tris, mesh.centroids,
+                  mesh.normals, mesh.areas, dyn_quad=quad, real_dtype=np.float64)
+    system = IterativeSystem(22., el, .02 * np.eye(3), np.complex128, integration,
+                             chief_weight=.37, budget_mb=32.)
+    n, m = system.N, system.M
+    step = system._lsqr_pair(18)
+    assert step is not None
+    rng = np.random.default_rng(73)
+    x = cp.asarray(rng.normal(size=(n, 72)).view(complex)[:, ::2], order="F")
+    prev = cp.asarray(rng.normal(size=(m, 72)).view(complex))[:, 1::2]
+    for count, first in [(18, True), (18, False), (7, False), (1, False)]:
+        a = rng.uniform(.1, .7, size=count)
+        y = system.A(x[:, :count])
+        if first:
+            u, norms, h = step(x[:, :count], None, None)
+        else:
+            y -= prev[:, :count] * cp.asarray(a)
+            u, norms, h = step(x[:, :count], prev[:, :count], a)
+        reference = cp.linalg.norm(y, axis=0)
+        y /= reference
+        np.testing.assert_allclose(norms, cp.asnumpy(reference), rtol=2e-13)
+        for got, ref in ((u, y), (h, system.AH(y))):
+            assert cp.linalg.norm(got - ref) < 2e-13 * cp.linalg.norm(ref)
+    with pytest.raises(ValueError, match="dimensions"):
+        step(x[:-1], None, None)
+    with pytest.raises(ValueError, match="recurrence"):
+        step(x, prev, np.ones(2))
+    system.budget_mb = 1.
+    assert system._lsqr_pair(18) is None
+
+
+def test_lsqr_receiver_history(tmp_path):
+    import h5py
+    import stl2bem as bem
+    from stl2bem.shapes import icosphere
+
+    m = bem.mesh_from_arrays(*icosphere(.1, 3))
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, np.arange(900., 950., 10.),
+            bem.direction_grid([17., 53., 152.], [-30., 40.]))
+    opts = dict(panel_indices=[0, 13, 71, 249], backend="cupy", precision="double",
+                chief_points=.01 * np.eye(3), save_adjoint=True, integration="near",
+                dyn_quad=3, budget_mb=64., verbose=False)
+    path, ref = tmp_path / "history.h5", tmp_path / "direct.h5"
+    bem.solve_table(*args, ref, **opts)
+    bem.solve_table(*args, path, solver="iterative", reuse_adjoint=True, krylov="lsqr", **opts)
+    with h5py.File(path) as a, h5py.File(ref) as b:
+        expected = b["adjoint/rows"][:]
+        diff = np.linalg.norm(a["adjoint/rows"][:] - expected, axis=-1)
+        assert np.max(diff / np.linalg.norm(expected, axis=-1)) < 1.e-6
+        np.testing.assert_array_equal(a["solver_history_size"][:], [0, 1, 2, 3, 3])
+        np.testing.assert_array_equal(a["solver_reused_receivers"][:], [0, 4, 4, 4, 4])
+    np.testing.assert_allclose(bem.load_table(path).p, bem.load_table(ref).p,
+                               rtol=1.e-3, atol=1.e-5)
+
+
+@pytest.mark.parametrize("precision", ["single", "double"])
+def test_exterior_field_blocks(tmp_path, precision):
+    import stl2bem as bem
+    from stl2bem.shapes import icosphere
+
+    m = bem.mesh_from_arrays(*icosphere(.1, 1))
+    az = np.arange(0., 360., 10.)
+    rng = np.random.default_rng(839)
+    rec = rng.uniform(1., 2., size=(267, 3))
+    rec[::7] = m.centroids[:len(rec[::7])] + .005 * m.normals[:len(rec[::7])]
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [650., 720.],
+            bem.direction_grid(az, [0.]))
+    opts = dict(receivers=rec, adjoint=False, use_chief=False, integration="near",
+                dyn_quad=3, verbose=False)
+    path, ref = tmp_path / "field.h5", tmp_path / "direct.h5"
+    bem.solve_table(*args, ref, backend="numpy", precision="double", **opts)
+    bem.solve_table(*args, path, backend="cupy", precision=precision, solver="iterative",
+                    doa_chunk=17, budget_mb=4., **opts)
+    np.testing.assert_allclose(bem.load_table(path).p, bem.load_table(ref).p,
+                               rtol=1.e-3, atol=1.e-5)
 
 
 def test_iterative_matches_direct_on_the_gpu(tmp_path):
@@ -327,6 +545,28 @@ def test_iterative_matches_direct_on_the_gpu(tmp_path):
             solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, doa, str(cpu),
                         backend="numpy", solver="iterative", tol=tol, **kw)
             assert np.abs(load_table(cpu).p - ref).max() < agree * np.abs(ref).max()
+
+
+@pytest.mark.parametrize("n, columns, steps", [(5, 1, 2), (257, 17, 9), (8193, 3, 21)])
+def test_gmres_orthogonalization(n, columns, steps):
+    import cupy as cp
+    from stl2bem.iterative import _orthogonalize
+
+    rng = np.random.default_rng(87)
+    values = rng.standard_normal((2, columns, steps + 4, n))
+    vectors = (values[0] + 1j * values[1]) / np.sqrt(2*n)
+    start = rng.standard_normal((n, columns)) + 1j * rng.standard_normal((n, columns))
+    start[:, 0] *= 1.e-6
+    basis = vectors[:, :steps]
+    w = start.copy()
+    h = np.zeros((steps, columns), dtype=complex)
+    for _ in range(2):
+        dot = np.einsum("cin,nc->ic", basis.conj(), w)
+        h += dot
+        w -= np.einsum("cin,ic->nc", basis, dot)
+    output, coeff = _orthogonalize(cp.asarray(vectors)[:, :steps], cp.asarray(start), cp)
+    np.testing.assert_allclose(coeff, h, rtol=5e-12, atol=5e-13)
+    np.testing.assert_allclose(cp.asnumpy(output), w, rtol=5e-12, atol=5e-13)
 
 
 def test_gmres_on_the_gpu_matches_the_direct_cbie(tmp_path):
@@ -392,6 +632,60 @@ def test_qr_refinement_minimum_norm(extra):
     np.testing.assert_array_equal(actual[0], np.zeros(len(a)))
     error = np.linalg.norm(actual[1:] - target[1:], axis=1)
     assert np.all(error < 1e-9 * np.linalg.norm(target[1:], axis=1))
+
+
+@pytest.mark.parametrize("method", [b"qr", b"qr_retry", b"double"])
+def test_gpu_thin_gap_refinement(tmp_path, monkeypatch, method):
+    import h5py
+    import stl2bem as bem
+    from stl2bem import bem_core, cuda_kernels
+    from stl2bem.shapes import box
+
+    v, t = box(.2, .1, .03, (18, 9, 3))
+    pts = np.array([[0., 0., -.01525], [0., 0., .01525]])
+    m = bem.mesh_from_arrays(np.vstack([v + c for c in pts]), np.vstack([t, t + len(v)]))
+    az, el = np.arange(-180, 180, 30), [0., 27.]
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas,
+            [0., 897.5, 1900., 2700.], bem.direction_grid(az, el))
+    opts = dict(backend="cupy", receivers=[[.04, 0., .04], [-.011, -.015, .1], [.16, .02, .1]],
+                chief_band=True, chief_points=pts, verbose=False)
+    ref = tmp_path / "reference.h5"
+    path = tmp_path / "gap.h5"
+    bem.solve_table(*args, ref, adjoint=False, precision="double", **opts)
+    if method == b"qr_retry":
+        products = cuda_kernels.lsqr_products
+
+        def inaccurate(*args):
+            y, h = products(*args)
+            return y, 3 * h
+
+        monkeypatch.setattr(cuda_kernels, "lsqr_products", inaccurate)
+    calls = []
+    if method == b"double":
+        opts["budget_mb"] = 1.
+        layer = bem_core.double_layer
+
+        def count_receivers(k, targets, *args, **kwargs):
+            if len(targets) == len(opts["receivers"]):
+                calls.append(k)
+            return layer(k, targets, *args, **kwargs)
+
+        monkeypatch.setattr(bem_core, "double_layer", count_receivers)
+    opts.update(adjoint=True, precision="single", save_adjoint=True)
+    bem.solve_table(*args, path, **opts)
+    if method == b"double":
+        assert len(calls) == len(set(calls)) == 3
+    expected = bem.load_table(ref).p
+    np.testing.assert_allclose(bem.load_table(path).p, expected, rtol=1e-5, atol=1e-6)
+    again = bem.evaluate_directions(path, az, el)
+    np.testing.assert_allclose(again.p, expected, rtol=1e-5, atol=1e-6)
+    with h5py.File(path) as f:
+        assert 0 < f["chief_weight"][2] < 1
+        assert list(f["direct_method"]) == [b"dc", b"double", method, method]
+        times = f["frequency_seconds"][:]
+    bem.solve_table(*args, path, resume=True, **opts)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["frequency_seconds"][:], times)
 
 
 @pytest.mark.parametrize("retry", [True, False])
@@ -469,3 +763,27 @@ def test_saved_receiver_rows(tmp_path, solver, precision):
         actual = bem.evaluate_directions(cached, az, el, backend=backend, doa_chunk=2)
         atol = 3e-6 if precision == "single" else 2e-7
         np.testing.assert_allclose(actual.p, reference.p, rtol=0, atol=atol)
+
+
+def test_checked_receiver_rows_on_thin_body(tmp_path):
+    import h5py
+    import stl2bem as bem
+    from stl2bem.shapes import box, icosphere
+
+    v, t = box(.2, .2, .00055, 3)
+    u, s = icosphere(.1, 1, center=(.27, 0., 0.))
+    m = bem.mesh_from_arrays(np.vstack([v, u]), np.vstack([t, s + len(v)]))
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [3430 / (2 * np.pi)],
+            bem.direction_grid([0], [0, 90]))
+    options = dict(precision="double", panel_indices=[0, 1, 16], verbose=False, doa_chunk=1)
+    path, ref = tmp_path / "checked.h5", tmp_path / "reference.h5"
+    bem.solve_table(*args, ref, backend="numpy", **options)
+    bem.solve_table(*args, path, backend="cupy", solver="iterative", check_pressure=True,
+                    save_adjoint=True, **options)
+    p = bem.load_table(path).p
+    np.testing.assert_allclose(p, bem.load_table(ref).p, rtol=1e-3, atol=1e-5)
+    saved = bem.evaluate_directions(path, [0], [0, 90], backend="cupy", doa_chunk=1)
+    np.testing.assert_allclose(p, saved.p, rtol=1e-6, atol=1e-6)
+    with h5py.File(path) as f:
+        assert f["solver_row_residual"][0] <= 1e-5
+        assert f["solver_pressure_ratio"][0] <= 1

@@ -38,6 +38,31 @@ def test_only_unresolved_frequencies_continue(device, monkeypatch):
     assert any(row["status"] != "within" for row in high.checks)
 
 
+def test_independent_history_per_mesh(device, monkeypatch):
+    from stl2bem.iterative import IterativeSystem
+
+    def record(self, t, **options):
+        history = options.get("history")
+        if history is not None:
+            sizes.setdefault(self.N, []).append(len(history.rows))
+        return original(self, t, **options)
+
+    original = IterativeSystem.adjoint
+    sizes = {}
+    monkeypatch.setattr(IterativeSystem, "adjoint", record)
+    device.update(freqs=[700., 710., 720.], solver="iterative", chief_band=True)
+    cold = bem.refine_frequencies(**device)
+    assert not sizes
+    repeated = bem.refine_frequencies(**device, reuse_adjoint=True)
+    assert len(sizes) >= 3
+    assert all(sequence[0] == 0 for sequence in sizes.values())
+    assert any(max(sequence) > 0 for sequence in sizes.values())
+    for a, b in zip(cold, repeated):
+        assert a.status == b.status and a.triangles == b.triangles
+        if a.table is not None:
+            np.testing.assert_allclose(a.table.p, b.table.p, atol=1.e-5, rtol=1.e-3)
+
+
 def test_unused_levels_and_triangle_limit(device):
     zero, high = bem.refine_frequencies(**device, max_triangles=100)
     assert zero.status == "stable"

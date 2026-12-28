@@ -2,6 +2,83 @@
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-29
+
+### Added
+
+- `Table.original_microphones` preserves input row numbers after channel
+  selection. Use `write_csv(original_microphones=True)` to export them.
+- `inspect --elevation` selects all stored azimuths at one elevation.
+- `Table.interpolate_azimuths(normalize=True)` removes the free-field response
+  before interpolation and restores it at the requested angles.
+- `--dry_run --resume` checks a partial table without changing it.
+  In Python, `resume="check"` returns the status of each frequency.
+- `simulate(check_pressure=True)` compares forward and adjoint pressures
+  in double precision iterative solves. For LSQR it also checks the
+  receiver rows against the original equations.
+- `--reuse_adjoint` starts iterative receiver solves from earlier solutions
+  on a regular frequency grid. `inspect --progress` reports accepted guesses.
+- `solve_table(overwrite=False)` protects existing output files.
+- `rigid_sphere_point` accepts receivers at or beyond the source radius.
+- `simulate_vented` computes responses on rigid housings with a single
+  straight port and a cavity of constant cross section. It handles
+  coincident axial resonances of the cavity and port.
+
+### Changed
+
+- `solve_table` can give different pressures on closely spaced opposing
+  panels because it selects near integration by default.
+  Specify `integration="analytic"` to retain the previous integration rule.
+- `surface_receivers` shares the correction across nearby triangles on a
+  flat face by default. Use `--no_resolve_seams` to restrict it to touching
+  triangles.
+- `solve_table` corrects the Burton-Miller normal derivative on nearby
+  panels with `integration="near"` and reduces the derivative weight at
+  low frequencies. Start a new file when recomputing these responses.
+- `solve_table` can promote a single precision iterative sweep to double
+  precision for nearby point sources. Check memory use with `--dry_run`.
+- `solve_table` checks the LSQR preconditioner on rigid bodies with CHIEF
+  points and across narrow gaps. High amplification can trigger another
+  factorization or leave the frequency incomplete.
+- `solve_table` uses tighter GMRES stopping criteria and corrects selected
+  single precision solutions in double precision.
+- `--resume` repeats affected solves in compatible tables that lack current
+  precision or residual checks. `inspect --progress` flags unverified results.
+- `--resume` reports the stored and requested precision when they differ
+  for adjoint coordinates or receiver rows.
+- `solve_table` uses less temporary storage for direct CPU solves and
+  processes large microphone arrays in blocks with GMRES.
+- `estimate_cost` includes the pressure buffer, receiver blocks and GPU
+  work arrays. Specify the integration rule or use `--dry_run` with the mesh.
+- In new HDF5 files, `positions` and `centroids` share one dataset.
+
+### Fixed
+
+- `load_table` and `Table.select` update channel, frequency and direction
+  counts after selection. They reject out-of-range unsigned indices.
+- `load_table` checks stored point sources against their directions.
+- `write_csv` and `inspect --csv` find rounded directions when exporting
+  all frequencies. Interpolation at a stored angle preserves the source
+  coordinates.
+- `join_frequencies` checks source coordinates, phase origin and sound speed.
+  It preserves the phase of tables with rounded direction vectors.
+- `surface_receivers` accounts for rounding at binary STL edges and vertices,
+  including after mesh refinement. It rejects offsets that cross another wall.
+- `simulate` identifies misplaced microphones by input row, coordinates
+  and units. Resuming checks the CAD origin and length scale.
+- `solve_table` preserves the plane wave phase on translated meshes and
+  protects thin walls and narrow gaps from single precision rounding.
+- `solve_table` checks the original LSQR equations for tight tolerances
+  on rigid bodies with active CHIEF points or close opposing panels.
+- `solve_table` rejects CHIEF points on or outside the mesh and checks
+  point source separation before rounding coordinates.
+- `points_inside` counts a ray crossing a shared edge once.
+  `chief_points` samples widely separated shells individually.
+- `compute_p_total_panel_major` accepts centroid data without a triangle mesh
+  when CHIEF is disabled.
+- `rigid_sphere` and `rigid_sphere_point` handle zero frequency, including
+  the static scattered field of a point source.
+
 ## 0.8.0 - 2026-12-27
 
 ### Added
@@ -333,7 +410,7 @@ double-precision CPU tests in v0.2.1, the saved results from the per-microphone 
 less than 10⁻⁹ of the largest reference magnitude. In a 1 kHz benchmark on a box with 8 microphones, the default
 solver reduced time per frequency by factors of about 7–17 on the GPU and 5–19 on the CPU compared with v0.1.1. Both
 backends were profiled with 4,800 and 7,500 triangles, and the GPU was also profiled with 10,800. Each mesh was tested
-with 6,840 and 65,160 plane-wave directions. The hardware was an RTX 4060 Ti and an Intel Core i5-13500 (20 threads).
+with 6,840 and 65,160 plane-wave directions.
 See the [solver validation](docs/validation.md#performance) and
 [timing profiles](examples/benchmark/profile.json).
 

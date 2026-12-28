@@ -6,7 +6,8 @@ import h5py
 import numpy as np
 import pytest
 
-from stl2bem import direction_grid, load_table, mesh_from_arrays, solve_table, write_free_field
+from stl2bem import (direction_grid, load_table, mesh_from_arrays, solve_table, write_csv,
+                      write_free_field)
 from stl2bem.run import main
 from stl2bem.shapes import box
 
@@ -239,9 +240,13 @@ def test_progress_on_partial_table(table, tmp_path, monkeypatch, capsys):
     for flag in ("--azimuth", "--frequency"):
         with pytest.raises(SystemExit):
             main(table + ["--progress", flag, "0"])
+    for flag in ("--elevation", "--distance"):
+        with pytest.raises(SystemExit):
+            main(table + ["--progress", flag, "1", "--csv", str(output)])
+        assert "--progress reports all directions together" in capsys.readouterr().err
 
 
-def test_progress_pressure_failures(tmp_path):
+def test_progress_pressure_failures(tmp_path, capsys):
     path = tmp_path / "checks.h5"
     grid = direction_grid([0, 90])
     write_free_field([[.05, 0, 0]], grid, [100, 200, 300, 400], path, verbose=False)
@@ -258,6 +263,35 @@ def test_progress_pressure_failures(tmp_path):
         rows = list(csv.DictReader(stream))
     assert [r["status"] for r in rows] == ["complete", "pressure", "solver+pressure", "pending"]
     assert float(rows[1]["pressure_ratio"]) == 1.1 and rows[3]["pressure_ratio"] == ""
+    assert "initial_pressure_ratio" not in rows[0]
+    with h5py.File(path, "r+") as f:
+        f["solver_initial_pressure_ratio"] = [4.2, np.nan, 6.8, np.nan]
+    output = tmp_path / "retry.csv"
+    assert main(["inspect", str(path), "--progress", "--csv", str(output)]) == 0
+    text = capsys.readouterr().out
+    assert "First ratio" in text and "Final ratio" in text
+    with output.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[1]["initial_pressure_ratio"] == ""
+    assert float(rows[0]["initial_pressure_ratio"]) == 4.2
+    assert float(rows[0]["pressure_ratio"]) == 1.
+
+
+def test_export_rounded_direction(tmp_path):
+    path = tmp_path / "directions.h5"
+    write_free_field([[.1, .1, .1]], [[.707107, .707107, 0]], [500, 2000], path, verbose=False)
+    table = load_table(path)
+    expected = [table.response(f, 45)[0] for f in table.freqs]
+    for name, source in (("file", path), ("memory", table), ("command", None)):
+        output = tmp_path / (name + ".csv")
+        if source is None:
+            assert main(["inspect", str(path), "--azimuth", "45", "--csv", str(output)]) == 0
+        else:
+            assert write_csv(source, output, azimuth=45) == 2
+        with output.open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert [float(r["frequency_hz"]) for r in rows] == [500, 2000]
+        assert [complex(float(r["real"]), float(r["imag"])) for r in rows] == expected
 
 
 def test_export_direction_and_preserve_existing_file(table, tmp_path, capsys):
@@ -293,6 +327,71 @@ def test_export_all_directions(table, tmp_path, capsys):
         rows = list(csv.DictReader(f))
     assert len(rows) == 16 and float(rows[0]["azimuth_deg"]) == 0
     assert [int(row["microphone"]) for row in rows] == [1, 2] * 8
+
+
+def test_original_microphone_column(table, tmp_path):
+    with h5py.File(table[1], "r+") as f:
+        f["freq_done"][:] = 1
+    for i, source in enumerate((table[1], load_table(table[1], receivers=[1, 0, 1]))):
+        plain, numbered = tmp_path / f"{i}.csv", tmp_path / f"{i}-numbered.csv"
+        count = write_csv(source, plain, elevation=0)
+        assert count == write_csv(source, numbered, original_microphones=True)
+        with plain.open(newline="") as f, numbered.open(newline="") as g:
+            old, new = list(csv.reader(f)), list(csv.reader(g))
+        assert len(old[0]) == 10
+        assert [row[:-1] for row in new] == old
+        assert new[0][-1] == "original_microphone"
+        assert [int(row[-1]) for row in new[1:]] == ([1, 2] if i == 0 else [2, 1, 2]) * 16
+
+
+@pytest.mark.parametrize("hz, count", [(None, 48), (2000, 16)])
+def test_export_elevation(tmp_path, hz, count):
+    path = tmp_path / "sphere.h5"
+    grid = direction_grid([-90, 0, 90, 180], [-90, 0, 90])
+    write_free_field(np.zeros((4, 3)), grid, [0, 500, 2000], path, verbose=False)
+    full, ring = tmp_path / "all.csv", tmp_path / "ring.csv"
+    args = ["inspect", str(path)]
+    assert main(args + ["--csv", str(full)]) == 0
+    if hz is not None:
+        args += ["--frequency", str(hz)]
+    with pytest.raises(SystemExit, match="absent"):
+        main(args + ["--elevation", "1", "--csv", str(ring)])
+    assert not ring.exists()
+    assert main(args + ["--elevation", "0", "--csv", str(ring)]) == 0
+    with full.open(newline="") as f, ring.open(newline="") as g:
+        rows = list(csv.DictReader(f))
+        picked = list(csv.DictReader(g))
+    assert len(rows) == 144 and len(picked) == count
+    assert picked == [r for r in rows if float(r["elevation_deg"]) == 0
+                      and (hz is None or float(r["frequency_hz"]) == hz)]
+
+
+def test_ring_ignores_missing_data_at_other_elevations(table, tmp_path):
+    output = tmp_path / "horizontal.csv"
+    with h5py.File(table[1], "r+") as f:
+        f["p"][0, 1, 1] = np.nan
+    args = table + ["--frequency", "2000", "--csv", str(output)]
+    with pytest.raises(SystemExit, match="non-finite"):
+        main(args + ["--elevation", "30"])
+    assert not output.exists()
+    assert main(args + ["--elevation", "0"]) == 0
+    with output.open(newline="") as f:
+        assert len(list(csv.DictReader(f))) == 8
+
+
+def test_export_ring_at_distance(tmp_path):
+    path, output = tmp_path / "point.h5", tmp_path / "point.csv"
+    sources = [[1, 0, 0], [2, 0, 0], [0, 2, 0]]
+    write_free_field([[.2, 0, 0]], None, [500], path, sources=sources, verbose=False)
+    args = ["inspect", str(path), "--elevation", "0", "--csv", str(output)]
+    with pytest.raises(SystemExit, match="Specify distance"):
+        main(args)
+    assert not output.exists()
+    assert main(args + ["--distance", "2"]) == 0
+    with output.open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [float(r["distance_m"]) for r in rows] == [2., 2.]
+    assert [float(r["azimuth_deg"]) for r in rows] == [0., 90.]
 
 
 def test_point_source_distances(tmp_path, capsys):
@@ -400,7 +499,7 @@ def test_spectrum_rejects_duplicate_conflicts_and_nonfinite_pressure(table, tmp_
 
 @pytest.mark.parametrize("options", [
     ["--frequency", "500"], ["--frequency", "nan"], ["--frequency", "1000"],
-    ["--frequency", "2000", "--azimuth", "11"], ["--frequency", "2000", "--elevation", "0"],
+    ["--frequency", "2000", "--azimuth", "11"], ["--frequency", "2000", "--elevation", "1"],
 ])
 def test_invalid_selection_never_creates_a_file(table, tmp_path, options):
     output = tmp_path / "unavailable.csv"

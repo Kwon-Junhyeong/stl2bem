@@ -66,7 +66,7 @@ def field_on_points(mesh, freq, doa, points, chief=None, backend="auto", precisi
     min_clearance : float
         Minimum distance from the mesh surface [m].
     budget_mb : float
-        Memory for the temporaries of the solve [MB].
+        Memory for the temporaries of the solve [MiB].
     verbose : bool
         Print the progress of the solve.
 

@@ -23,6 +23,58 @@ def _elements(backend, real, order):
                     dyn_quad=order, real_dtype=real)
 
 
+def test_phase_shift_limits():
+    backend = Backend("numpy")
+    el = _elements(backend, np.float64, 3)
+    spread = np.linalg.norm(el.qp[1:] - el.qp[0], axis=2).max()
+    assert cpu_kernels._use_phase_shift(.12499 / spread, el.centroids, el)
+    assert not cpu_kernels._use_phase_shift(.12501 / spread, el.centroids, el)
+    assert not cpu_kernels._use_phase_shift(1., el.centroids + 2.**21, el)
+    assert not cpu_kernels._use_phase_shift(2.**-310, el.centroids, el)
+    for real, rule in ((np.float32, 3), (np.float64, 1), (np.float64, 7)):
+        other = _elements(backend, real, rule)
+        assert not cpu_kernels._use_phase_shift(.5, other.centroids, other)
+
+
+@pytest.mark.parametrize("k, shifted", [(1.7, True), (1.8, False)])
+def test_three_point_paired_products(k, shifted, monkeypatch):
+    pytest.importorskip("numba")
+    el = _elements(Backend("numpy"), np.float64, 3)
+    points = np.vstack((el.centroids, el.qp[:, 0], el.qp[:, 0] + 1.e-12 * el.normals[0]))
+    assert cpu_kernels._use_phase_shift(k, points, el) == shifted
+    x = np.eye(el.n, dtype=np.complex128)
+    args = k, points, el, x, None, None, 1., None, 1.
+    forward, reverse = cpu_kernels.lsqr_products(*args)
+    monkeypatch.setattr(cpu_kernels, "_use_phase_shift", lambda *args: False)
+    ref, ref_h = cpu_kernels.lsqr_products(*args)
+    for actual, expected in ((forward, ref), (reverse, ref_h)):
+        assert np.isfinite(actual).all()
+        if shifted:
+            np.testing.assert_allclose(actual, expected, rtol=1.e-13, atol=1.e-14)
+        else:
+            np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("columns", [2, 17])
+def test_adjoint_array_blocks(backend, columns):
+    el = _elements(backend, np.float64, 3)
+    xp = backend.xp
+    extra = backend.asarray([[0., 0., .05], [.01, 0., .03]])
+    x = xp.vstack((el.centroids, extra))
+    rng = np.random.default_rng(68)
+    values = rng.normal(size=(len(x), columns * 4)).view(complex)
+    rhs = backend.asarray(values)[:, 1::2]
+    before = rhs.copy()
+    matrix = double_layer(12., x, el, np.complex128, fused=False)
+    idx = xp.arange(el.n)
+    matrix[idx, idx] = .5
+    expected = matrix.conj().T @ rhs
+    actual = double_layer_apply(12., x, el, rhs, np.complex128, n_self=el.n, diag=.5,
+                                adjoint=True, budget_mb=.001, fused=False)
+    np.testing.assert_allclose(backend.asnumpy(actual), backend.asnumpy(expected), atol=2e-13)
+    np.testing.assert_array_equal(backend.asnumpy(rhs), backend.asnumpy(before))
+
+
 @pytest.mark.parametrize("order, columns", [(1, 17), (7, 33)])
 @pytest.mark.parametrize("real, tiny, tol", [(np.float32, 2.**-71, 3e-6),
                                              (np.float64, 2.**-530, 1e-13)])
@@ -105,3 +157,25 @@ def test_product_inputs(fused):
         apply(targets, rhs, n_self=1.5)
     with pytest.raises(ValueError, match="integration"):
         apply(targets, rhs, integration="unknown")
+
+
+@pytest.mark.parametrize("tilt", [0., 1.e-9])
+def test_planar_products(monkeypatch, tilt):
+    pytest.importorskip("numba")
+    vertices, triangles = box(.2, .16, .12, 10)
+    vertices += tilt * np.roll(vertices, 1, axis=1)
+    mesh = mesh_from_arrays(vertices, triangles)
+    el = Elements(Backend("numpy"), mesh.verts, mesh.tris, mesh.centroids, mesh.normals,
+                  mesh.areas, dyn_quad=3, real_dtype=np.float64)
+    targets = np.vstack((el.centroids, [[0., 0., .06 - 1.e-8]]))
+    _, width = cpu_kernels._plane_runs(el)
+    assert bool(len(width)) == (tilt == 0.)
+    assert cpu_kernels._use_phase_shift(7., targets, el)
+    rng = np.random.default_rng(3)
+    x = rng.normal(size=(el.n, 2)) + 1j * rng.normal(size=(el.n, 2))
+    previous = rng.normal(size=(len(targets), 2)) + 1j * rng.normal(size=(len(targets), 2))
+    args = 7., targets, el, x, previous, np.array([.2, .7]), .71, None, 16.
+    actual = cpu_kernels.lsqr_products(*args)
+    monkeypatch.setattr(cpu_kernels, "_use_phase_shift", lambda *args: False)
+    for product, ref in zip(actual, cpu_kernels.lsqr_products(*args)):
+        np.testing.assert_allclose(product, ref, rtol=1.e-12, atol=1.e-13)

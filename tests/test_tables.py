@@ -19,6 +19,93 @@ def table(tmp_path):
     return path
 
 
+def test_receiver_coordinate_names(table):
+    with h5py.File(table) as f:
+        assert f["positions"].id == f["centroids"].id
+        expected = f["positions"][:]
+    with h5py.File(table, "r+") as f:
+        del f["positions"]
+    np.testing.assert_array_equal(load_table(table).positions, expected)
+
+
+def test_resume_separate_coordinate_arrays(tmp_path):
+    m = mesh_from_arrays(*icosphere(.1, 0))
+    path = tmp_path / "previous.h5"
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [500.], np.eye(3), path)
+    opts = dict(backend="numpy", precision="double", panel_indices=[2, 4],
+                use_chief=False, verbose=False)
+    solve_table(*args, **opts)
+    with h5py.File(path, "r+") as f:
+        assert f["positions"].id == f["centroids"].id
+        del f["centroids"]
+        f["centroids"] = f["positions"][:]
+    status = solve_table(*args, resume="check", **opts)
+    assert status.tolist() == ["complete"]
+    with h5py.File(path, "r+") as f:
+        f["centroids"][0, 0] += .01
+    with pytest.raises(ValueError, match="centroids"):
+        solve_table(*args, resume="check", **opts)
+
+
+def test_elevation_groups_limit_total_spread(tmp_path):
+    path = tmp_path / "elevations.h5"
+    grid = bem.direction_grid(0, [12e-6, 0, 18e-6, 6e-6])
+    bem.write_free_field([[0, 0, .1]], grid, [500], path, verbose=False)
+    low = load_table(path, elevations=0)
+    all_rows = load_table(path)
+    np.testing.assert_array_equal(low.doa, all_rows.doa[[1, 3]])
+    np.testing.assert_allclose(all_rows.azimuth_rms(0), low.azimuth_rms(0))
+
+
+def test_direction_norm_after_storage(tmp_path):
+    path = tmp_path / "field.h5"
+    grid = np.array([[.8576, .1205, -.5]])
+    bem.write_free_field([[.1, 0., 0.]], grid, [1000., 2000.], path, verbose=False)
+    np.testing.assert_array_equal(load_table(path).doa, grid)
+    with h5py.File(path, "r+") as table:
+        del table["doa_grid"]
+        table["doa_grid"] = grid.astype(np.float32)
+    np.testing.assert_array_equal(load_table(path).doa, grid.astype(np.float32))
+    stored = load_table(path)
+    merged = bem.join_frequencies(stored.select(freqs=[0]), stored.select(freqs=[1]))
+    np.testing.assert_array_equal(merged.doa, grid.astype(np.float32))
+    np.testing.assert_array_equal(merged.freqs, [1000., 2000.])
+    with pytest.raises(ValueError, match="unit vectors"):
+        bem.write_free_field([[.1, 0., 0.]], grid.astype(np.float32), [1000.], path,
+                             verbose=False)
+
+
+def test_rounded_direction_lookup_and_join(tmp_path):
+    grid = np.array([[.707107, .707107, 0.]])
+    unit = grid / np.linalg.norm(grid)
+    rec = np.array([[100., 0., 0.]])
+    a, b = tmp_path / "a.h5", tmp_path / "b.h5"
+    bem.write_free_field(rec, grid, [1000., 2000.], a, verbose=False)
+    bem.write_free_field(rec, unit, [3000., 4000.], b, verbose=False)
+    joined = bem.join_frequencies(a, b)
+    for t in (load_table(a), joined, joined.interpolate_frequencies([1000., 2000.])):
+        np.testing.assert_array_equal(t.response(1000., 45., 0.), t.p[:, 0, 0])
+        np.testing.assert_allclose(free_field(t).p, t.p, atol=1e-7, rtol=0)
+        with pytest.raises(ValueError, match="absent"):
+            t.response(1000., 45.001, 0.)
+
+
+def test_join_checks_phase_of_legacy_directions(tmp_path):
+    grid = np.array([[.6, .8, 0]], np.float32)
+    rec = np.array([[60., 80., 0.]])
+    a, b = tmp_path / "current.h5", tmp_path / "legacy.h5"
+    bem.write_free_field(rec, grid, [10000.], a, verbose=False)
+    bem.write_free_field(rec, grid, [20000.], b, verbose=False)
+    with h5py.File(b, "r+") as f:
+        del f.attrs["normalized_directions"]
+        f["p"][:] = np.exp(2j * np.pi * 20000 / 343 * (rec @ grid.T))[:, :, None]
+    old = load_table(b)
+    np.testing.assert_allclose(free_field(old).p, old.p, rtol=1e-7)
+    for tables in ((a, b), (b, a), (old, load_table(a)), (load_table(a), old)):
+        with pytest.raises(ValueError, match="direction lengths"):
+            bem.join_frequencies(*tables)
+
+
 @pytest.mark.parametrize("ids", [[2, 3, 0, 1], [3, 0, 3], [-1, 0]])
 def test_channel_order(table, ids):
     options = dict(elevations=[0], band=(500, 1500))
@@ -200,6 +287,42 @@ def test_interpolate_point_sources(table):
     np.testing.assert_allclose(p.sources[0], t.sources[5])
 
 
+@pytest.mark.parametrize("point", [False, True])
+def test_azimuth_free_field_normalization(table, point, monkeypatch):
+    from stl2bem import analysis
+
+    monkeypatch.setattr(analysis, "_SPLINE_BLOCK_BYTES", 1)
+    axes = bem.direction_grid([193, 103, 13, 283], [-30, 0, 15, 40])
+    t = free_field(load_table(table), doa=axes, c=329.)
+    if point:
+        t.sources = 1.3 * t.doa
+        t = free_field(t)
+    gain = np.array([1., 2j, -1., .5+.1j])[:, None, None]
+    t.p *= gain
+    az = [328, 13, -32, 89, 103]
+    out = t.interpolate_azimuths(az, 15, normalize=True)
+    np.testing.assert_allclose(out.p, gain * free_field(out).p, atol=1e-13)
+    np.testing.assert_array_equal(out.p[:, [1, 4]], t.p[:, [10, 6]])
+    np.testing.assert_allclose(out.p, t.interpolate_directions(az, 15).p, atol=1e-13)
+    assert out.attrs["free_field_normalized"] is True
+    raw = t.interpolate_azimuths(az, 15)
+    np.testing.assert_array_equal(raw.p, t.interpolate_azimuths(az, 15, normalize=False).p)
+    assert np.max(abs(raw.p - out.p)) > .1
+    with pytest.raises(ValueError, match="normalize"):
+        t.interpolate_azimuths(az, 15, normalize="false")
+
+
+def test_interpolation_preserves_frequency_precision(table):
+    grid = bem.direction_grid([0, 90, 180, 270], [-20, 0, 20, 40])
+    t = load_table(table).select(freqs=0)
+    t.freqs = np.array([837.3], np.float32)
+    field = free_field(t, doa=grid)
+    for out in (field.interpolate_azimuths(0), field.interpolate_azimuths(0, normalize=True),
+                field.interpolate_directions(0, 0)):
+        assert out.freqs.dtype == t.freqs.dtype
+        np.testing.assert_array_equal(out.response(837.3, 0), field.response(837.3, 0))
+
+
 def test_incomplete_azimuths(table):
     t = load_table(table, elevations=0)
     for ids in [[0, 3, 6], [0, 3, 6, 6], [0, 3, 6, 10], np.arange(11)]:
@@ -263,6 +386,103 @@ def test_interpolate_direction_ranges(table):
     part = model.interpolate_directions([10., 100.], [15., -35.], distance=2.)
     np.testing.assert_allclose(part.sources, 2*part.doa, rtol=0, atol=1e-14)
     np.testing.assert_allclose(part.p, free_field(part).p, rtol=1e-13)
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_interpolate_source_at_receiver(table, normalize):
+    grid = bem.direction_grid([45, 135, 225, 315], [-30, 0, 30, 60])
+    t = free_field(load_table(table), doa=grid)
+    t.sources = .1 * grid
+    point = free_field(t)
+    with pytest.raises(ValueError, match="coincide"):
+        point.interpolate_azimuths(0, distance=.1, normalize=normalize)
+    with pytest.raises(ValueError, match="coincide"):
+        point.interpolate_directions(0, 0, distance=.1, normalize=normalize)
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_interpolate_stored_point_source(tmp_path, normalize):
+    path = tmp_path / "ring.h5"
+    grid = bem.direction_grid(np.arange(0, 360, 30), [-30, 0, 30, 60])
+    sources = (.1 * grid).astype(np.float32).astype(float)
+    mic = sources[[5]] * (1 + 1e-7)
+    bem.write_free_field(mic, None, [500.], path, sources=sources, verbose=False)
+    t = load_table(path)
+    a, e = t.az_el
+    az = [a[5], a[5] + 1e-7]
+    for out in (t.interpolate_azimuths(az, e[5], normalize=normalize),
+                t.interpolate_directions(az, e[5], normalize=normalize)):
+        np.testing.assert_array_equal(out.sources[0], sources[5])
+        np.testing.assert_array_equal(out.p[:, 0], t.p[:, 5])
+        assert not np.array_equal(out.sources[1], sources[5])
+    moved = t.interpolate_azimuths(a[5], e[5], distance=.1, normalize=normalize)
+    np.testing.assert_allclose(moved.sources, .1 * bem.direction_grid(a[5], e[5]), atol=1e-16,
+                               rtol=0)
+
+
+def test_interpolate_close_source(tmp_path):
+    grid = bem.direction_grid([0, 90, 180, 270], [-45, 0, 30, 65])
+    path = tmp_path / "point.h5"
+    bem.write_free_field([[1.00000001, 0., 0.]], None, [1000.], path, sources=grid, verbose=False)
+    t = load_table(path)
+    out = t.interpolate_directions([0., 1e-6, 5e-6, 8e-6], 0., distance=1.)
+    np.testing.assert_array_equal(out.p[:, 0], t.p[:, 1])
+    np.testing.assert_allclose(out.p, free_field(out).p, rtol=1e-7)
+    ring = t.interpolate_azimuths([0., 1e-6, 5e-6, 8e-6], distance=1., normalize=True)
+    np.testing.assert_array_equal(ring.p[:, 0], t.p[:, 1])
+    np.testing.assert_allclose(ring.p, free_field(ring).p, rtol=1e-7)
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_interpolate_normalized_directions(table, normalize):
+    az = np.arange(0, 360, 5)
+    grid = bem.direction_grid(az, [0, 10, 20, 30]).astype(np.float32)
+    field = free_field(load_table(table), doa=grid)
+    assert field.attrs["normalized_directions"]
+    for out in (field.interpolate_azimuths(az, normalize=normalize),
+                field.interpolate_directions(az, 0, normalize=normalize)):
+        np.testing.assert_array_equal(out.doa, grid[::4])
+        np.testing.assert_array_equal(out.p, field.p[:, ::4])
+        np.testing.assert_array_equal(out._wave_directions, field._wave_directions[::4])
+        np.testing.assert_array_equal(out.response(500, 35), field.response(500, 35))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("offset, level", [(59.13, 0.), (0., 52.5)])
+def test_interpolate_azimuths_from_previous_table(table, dtype, offset, level):
+    t = load_table(table).select(doa=np.arange(72) % 12)
+    az = offset + np.arange(72) * 5
+    t.doa = bem.direction_grid(az, level).astype(np.float32).astype(dtype)
+    t.attrs.pop("normalized_directions", None)
+    field = free_field(t)
+    for normalize in (True, False):
+        a, e = field.az_el
+        out = field.interpolate_azimuths(a, e[0], normalize=normalize)
+        np.testing.assert_array_equal(out.doa, field.doa)
+        np.testing.assert_array_equal(out.p, field.p)
+
+
+def test_interpolate_previous_directions(tmp_path):
+    grid = bem.direction_grid([45, 135, 225, 315], [-45, 0, 30, 65]).astype(np.float32)
+    path = tmp_path / "field.h5"
+    pos = np.array([[10000., 0., 0.]])
+    bem.write_free_field(pos, grid, [20000.], path, verbose=False)
+    with h5py.File(path, "r+") as f:
+        del f.attrs["normalized_directions"]
+        f["p"][:] = np.exp(2j * np.pi * 20000 / 343 * (pos @ grid.T))[:, :, None]
+        del f["doa_grid"]
+        f["doa_grid"] = grid
+    t = load_table(path)
+    out = t.interpolate_directions([45., 45.00002], 0.)
+    np.testing.assert_allclose(out.p, free_field(out).p, rtol=1e-7)
+    other = tmp_path / "other.h5"
+    bem.write_free_field(pos, bem.direction_grid(45.), [19999.], other, verbose=False)
+    for part in (out.select(doa=[0]), t.interpolate_azimuths(45.),
+                 t.interpolate_azimuths(45., normalize=True)):
+        np.testing.assert_array_equal(part.doa, grid[[1]])
+        np.testing.assert_array_equal(part.p, t.p[:, [1]])
+        with pytest.raises(ValueError, match="source directions"):
+            bem.join_frequencies(part, other)
 
 
 def test_incomplete_direction_grid(table):
@@ -345,6 +565,107 @@ def test_partial_read(table, monkeypatch):
     assert sum(calls) == t.p.size
 
 
+@pytest.mark.parametrize("index", [(2, 0, 2), np.array(2), slice(None, None, -1), []])
+def test_receiver_selection_matches_partial_read(table, index):
+    part = load_table(table, receivers=index)
+    selected = load_table(table).select(receivers=index)
+    np.testing.assert_array_equal(part.p, selected.p)
+    np.testing.assert_array_equal(part.original_microphones, selected.original_microphones)
+
+
+def test_original_microphones(table):
+    part = load_table(table, receivers=[2, 0, 2])
+    np.testing.assert_array_equal(part.original_microphones, [3, 1, 3])
+    masked = part.select(receivers=[True, True, False]).select(receivers=slice(None, None, -1))
+    for result in (masked, free_field(masked), masked.interpolate_frequencies([250, 500]),
+                   masked.interpolate_azimuths([30, 45]), masked.select(freqs=0)):
+        np.testing.assert_array_equal(result.original_microphones, [1, 3])
+    np.testing.assert_array_equal(masked.select(receivers=-1).original_microphones, [3])
+    assert free_field(masked, positions=masked.positions[::-1]).original_microphones is None
+
+
+def test_join_microphones_at_same_position(tmp_path):
+    path = tmp_path / "shared.h5"
+    bem.write_free_field([[.1, 0, 0]] * 2, np.eye(3), [500, 1000], path, verbose=False)
+    t = load_table(path)
+    low = t.select(freqs=0)
+    high = load_table(path, receivers=[0, 1], band=(1000, 1000))
+    joined = bem.join_frequencies(low, high)
+    np.testing.assert_array_equal(joined.original_microphones, [1, 2])
+    mixed = bem.join_frequencies(low, high.select(receivers=[1, 0]))
+    assert mixed.original_microphones is None
+    assert mixed.select(receivers=0).original_microphones is None
+    out = tmp_path / "mixed.csv"
+    with pytest.raises(ValueError, match="original microphone"):
+        bem.write_csv(mixed, out, original_microphones=True)
+    assert not out.exists()
+    assert bem.write_csv(mixed, out) == 12
+
+
+@pytest.mark.parametrize("index", [2**64 - 1, np.array([2**64 - 1], dtype=np.uint64)])
+def test_oversized_index(table, index):
+    full = load_table(table)
+    with pytest.raises(IndexError, match="receivers"):
+        load_table(table, receivers=index)
+    for key, name in (("receivers", "receivers"), ("doa", "directions"), ("freqs", "frequencies")):
+        with pytest.raises(IndexError, match=name):
+            full.select(**{key: index})
+    with pytest.raises(IndexError, match="sources"):
+        doa_error(full, full, sources=np.atleast_1d(index))
+    ok = full.select(receivers=np.array([3, 0, 3], dtype=np.uint64))
+    np.testing.assert_array_equal(ok.p, full.p[[-1, 0, -1]])
+
+
+def test_selected_axis_counts(table):
+    with h5py.File(table, "r+") as f:
+        f.attrs.update(n_az=12, n_el=3)
+    full = load_table(table)
+    part = load_table(table, receivers=[2, 0, 2], elevations=0, band=(500, 1000))
+    selected = full.select(receivers=[2, 0, 2], doa=slice(1, None, 3), freqs=[1, 2])
+    np.testing.assert_array_equal(part.p, selected.p)
+    for t in (part, selected):
+        assert tuple(t.attrs[k] for k in ("n_panels", "n_doa", "n_freq")) == t.p.shape
+        assert (t.attrs["n_az"], t.attrs["n_el"]) == (12, 1)
+    mask = np.tile([True, False, True], 12)
+    for t in (full.select(doa=mask), load_table(table, elevations=[-90, 90])):
+        assert (t.attrs["n_az"], t.attrs["n_el"]) == (12, 2)
+        assert t.select(doa=slice(1, None, 2)).attrs["n_el"] == 1
+    for idx in ([1, 4, 8, 10], [0, 1, 3, 3], [0, 1, 4, 3], [], [1, 1], [1, -35]):
+        subset = full.select(doa=idx)
+        assert "n_az" not in subset.attrs and "n_el" not in subset.attrs
+    assert full.attrs["n_az"] == 12 and full.attrs["n_el"] == 3
+    assert full.attrs["n_doa"] == 36
+
+
+@pytest.mark.parametrize("value", [11, 0, "12", 12.5])
+def test_inconsistent_grid_counts(table, value):
+    with h5py.File(table, "r+") as f:
+        f.attrs.update(n_az=value, n_el=3)
+    part = load_table(table, elevations=0)
+    assert "n_az" not in part.attrs and "n_el" not in part.attrs
+
+
+@pytest.mark.parametrize("name, value, message", [
+    ("doa_grid", [0., 0., 0.], "unit vectors"),
+    ("positions", [np.nan, 0., 0.], "receivers"),
+    ("freqs", -1., "frequencies"),
+])
+def test_load_invalid_axis(table, name, value, message):
+    with h5py.File(table, "r+") as f:
+        f[name][0] = value
+    with pytest.raises(ValueError, match=message):
+        load_table(table)
+
+
+def test_load_point_source_direction(tmp_path):
+    path = tmp_path / "point.h5"
+    bem.write_free_field([[.1, 0, 0]], None, [1000], path, sources=[[.7, 0, 0]], verbose=False)
+    with h5py.File(path, "r+") as f:
+        f["doa_grid"][0] = [-1, 0, 0]
+    with pytest.raises(ValueError, match="point sources and directions disagree"):
+        load_table(path)
+
+
 def test_disjoint_selection(table):
     with h5py.File(table, "r+") as f:
         f["freqs"][:] = [500, 0, 1500, 1000]
@@ -407,6 +728,21 @@ def test_resume_receiver_precision(tmp_path):
     np.testing.assert_array_equal(load_table(path).p, expected)
 
 
+def test_resume_centroid_quadrature(tmp_path):
+    mesh = mesh_from_arrays(*icosphere(.1, 1))
+    path = tmp_path / "centroid.h5"
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [500.], np.eye(3), path)
+    opts = dict(panel_indices=[0], use_chief=False, integration="centroid",
+                backend="numpy", verbose=False)
+    solve_table(*args, **opts)
+    before = path.read_bytes()
+    for mode in ("check", True):
+        with pytest.raises(ValueError, match="dyn_quad"):
+            solve_table(*args, dyn_quad=2, resume=mode, **opts)
+        assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("adjoint", [True, False])
 def test_resume_nonfinite_slice(tmp_path, adjoint):
     path = tmp_path / "p.h5"
@@ -437,6 +773,26 @@ def test_nonfinite_direct_pressure(tmp_path, monkeypatch, adjoint):
         solve(path, [.2, 0, 0], adjoint=adjoint)
     with h5py.File(path) as f:
         assert not f["freq_done"][:].any()
+
+
+@pytest.mark.parametrize("angle", [90, 180, 270, 360, 990, 1440, -990])
+def test_source_on_axis(tmp_path, angle):
+    source = bem.direction_grid([angle]) * .2
+    same = np.round(source[0], 1)
+    path = tmp_path / "axial.h5"
+    with pytest.raises(ValueError, match="coincide"):
+        solve(path, same, sources=source, precision="double")
+    with pytest.raises(ValueError, match="coincide"):
+        bem.write_free_field([same], None, [500], path, sources=source)
+    with pytest.raises(ValueError, match="coincide"):
+        bem.rigid_sphere_point(1., .1, [same], source)
+    assert not path.exists()
+    nearby = same + [0., 0., 1e-9]
+    bem.write_free_field([nearby], None, [500], path, sources=source, verbose=False)
+    table = load_table(path)
+    assert np.isfinite(table.p).all()
+    with pytest.raises(ValueError, match="coincide"):
+        free_field(table, positions=[same])
 
 
 def test_coincident_source(tmp_path):

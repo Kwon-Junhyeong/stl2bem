@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ._inputs import surface_vertices
 from .backend import gpu_available
 
 try:
@@ -14,7 +15,7 @@ except Exception:
     cp = None
 
 
-# three ray directions away from axes and diagonals; the majority vote guards against hits on edges
+# Ray directions away from axes and diagonals.
 _DIRS = np.array([[0.5121, 0.7043, 0.4919],
                   [-0.3131, 0.8090, 0.4988],
                   [0.7071, -0.1961, 0.6797]])
@@ -60,7 +61,7 @@ def _chief_weights(freqs, cutoff):
 
 
 def _hit_count(origins, d, v0, e1, e2, xp):
-    """Moeller-Trumbore: number of triangles crossed by the ray from each origin along d."""
+    """Count ray crossings, returning -1 for a ray that meets an edge or vertex."""
     pv = xp.cross(xp.broadcast_to(d, e2.shape), e2)
     det = xp.einsum("tk,tk->t", e1, pv)
     scale = xp.linalg.norm(e1, axis=1) * xp.linalg.norm(e2, axis=1)
@@ -68,6 +69,7 @@ def _hit_count(origins, d, v0, e1, e2, xp):
     inv = xp.where(ok, 1.0 / xp.where(ok, det, 1.0), 0.0)
 
     cnt = xp.zeros(len(origins), dtype=xp.int32)
+    edge_tol = np.sqrt(np.finfo(np.float64).eps)  # dimensionless barycentric distance
     step = max(1, int(2e6 // max(len(v0), 1)))  # origins per chunk: about 150 MB of temporaries
     for i in range(0, len(origins), step):
         tv = origins[i:i + step, None, :] - v0[None, :, :]
@@ -75,16 +77,21 @@ def _hit_count(origins, d, v0, e1, e2, xp):
         qv = xp.cross(tv, xp.broadcast_to(e1, tv.shape))
         w = (qv @ d) * inv
         t = xp.einsum("ptk,tk->pt", qv, e2) * inv
-        hit = ok[None, :] & (u >= 0) & (w >= 0) & (u + w <= 1) & (t > 0)
-        cnt[i:i + step] = hit.sum(axis=1)
+        del tv, qv
+        forward = ok[None, :] & (t > 0)
+        margin = xp.minimum(xp.minimum(u, w), 1 - (u + w))
+        ambiguous = (forward & (xp.abs(margin) <= edge_tol)).any(axis=1)
+        hits = (forward & (margin > 0)).sum(axis=1)
+        cnt[i:i + step] = xp.where(ambiguous, -1, hits)
     return cnt
 
 
 def points_inside(pts, verts, tris, use_gpu: bool = True):
     """Test which points lie inside a closed triangle surface.
 
-    A point is inside when at least two of three rays from it cross the surface an odd number of
-    times. The parity test is undefined for points on the surface.
+    Three rays vote on the parity of the number of crossings. Rays that meet edges or
+    vertices abstain. A tie uses the parity of the winding number of the closed shells.
+    The test is undefined for points on the surface.
 
     Parameters
     ----------
@@ -105,11 +112,23 @@ def points_inside(pts, verts, tris, use_gpu: bool = True):
     v = xp.asarray(verts[tris], dtype=xp.float64)
     v0, e1, e2 = v[:, 0], v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]
     P = xp.asarray(pts, dtype=xp.float64)
-    odd = xp.zeros(len(pts), dtype=xp.int32)
+    votes = xp.zeros(len(pts), dtype=xp.int32)
     for d in _DIRS:
-        odd += _hit_count(P, xp.asarray(d), v0, e1, e2, xp) % 2
-    out = odd >= 2
-    return cp.asnumpy(out) if xp is not np else out
+        counts = _hit_count(P, xp.asarray(d), v0, e1, e2, xp)
+        votes += xp.where(counts < 0, 0, 2 * (counts % 2) - 1)
+    if xp is not np:
+        votes = cp.asnumpy(votes)
+    inside = votes > 0
+    tied = np.flatnonzero(votes == 0)
+    if tied.size:
+        from .panels import solid_angle
+
+        a, b, c = (v if xp is np else cp.asnumpy(v)).transpose(1, 0, 2)
+        points = P[tied] if xp is np else cp.asnumpy(P[tied])
+        for index, point in zip(tied, points):
+            winding = solid_angle(point, a, b, c).sum() / (4 * np.pi)
+            inside[index] = round(winding) % 2
+    return inside
 
 
 def _nearest_surface_dist(pts, centroids):
@@ -148,6 +167,42 @@ def _fps(pts, n, rng):
 
 # CHIEF points per unit of (k_max x depth of the body)^2, see chief_points(k_max=...)
 PER_KR2 = 0.25
+
+
+def _candidate_boxes(mesh, volume):
+    """Separate widely spaced shells without changing the sampling of a single body."""
+    if mesh.info.get("shell_count", 2) < 2:
+        return None
+    from .stl_io import _edge_report
+    _, _, labels = _edge_report(mesh.tris)
+    if labels is None or labels.max() == 0:
+        return None
+    lower = np.full((labels.max() + 1, 3), np.inf)
+    upper = np.full_like(lower, -np.inf)
+    for vertex in mesh.tris.T:
+        np.minimum.at(lower, labels, mesh.verts[vertex])
+        np.maximum.at(upper, labels, mesh.verts[vertex])
+    sizes = np.prod(upper - lower, axis=1)
+    if 0 < sizes.sum() < .5 * volume:
+        return lower, upper, sizes
+    return None
+
+
+def _sample_boxes(boxes, count, rng):
+    """Sample at uniform density, counting an overlap only in its first box."""
+    lower, upper, sizes = boxes
+    choice = rng.choice(len(sizes), size=count, p=sizes / sizes.sum())
+    points = rng.uniform(lower[choice], upper[choice])
+    keep = np.ones(count, dtype=bool)
+    for i in np.unique(choice):
+        if not i:
+            continue
+        overlap = ((lower[:i] < upper[i]) & (upper[:i] > lower[i])).all(axis=1)
+        if overlap.any():
+            mask = choice == i
+            for j in np.flatnonzero(overlap):
+                keep[mask] &= ~((points[mask] >= lower[j]) & (points[mask] <= upper[j])).all(1)
+    return points[keep]
 
 
 def chief_points(mesh, n: int = 20, seed: int = 0, oversample: int = 60,
@@ -205,7 +260,8 @@ def chief_points(mesh, n: int = 20, seed: int = 0, oversample: int = 60,
     if rule not in ("depth", "parts"):
         raise ValueError(f"unknown CHIEF rule {rule!r} (depth or parts)")
     rng = np.random.default_rng(seed)
-    lo, hi = mesh.verts.min(0), mesh.verts.max(0)
+    used = surface_vertices(mesh.verts, mesh.tris)
+    lo, hi = used.min(0), used.max(0)
     if min_clearance is None:
         min_clearance = 0.75 * mesh.info.get("edge_mean_m", 0.0)
 
@@ -213,14 +269,19 @@ def chief_points(mesh, n: int = 20, seed: int = 0, oversample: int = 60,
     if value.ndim or value.dtype.kind not in "iuf" or not np.isfinite(value) or value < 0:
         raise ValueError("min_clearance must be a finite nonnegative distance")
     min_clearance = float(value)
+    volume = float(np.prod(hi - lo))
+    boxes = _candidate_boxes(mesh, volume)
+    if boxes is not None:
+        volume = float(boxes[2].sum())
 
     def candidates(count):
-        c = rng.uniform(lo, hi, size=(count, 3))
+        c = (rng.uniform(lo, hi, size=(count, 3)) if boxes is None
+             else _sample_boxes(boxes, count, rng))
         c = c[points_inside(c, mesh.verts, mesh.tris, use_gpu=use_gpu)]
         return c, (_nearest_surface_dist(c, mesh.centroids) if len(c) else np.zeros(0))
 
     if rule == "parts":
-        return _chief_points_parts(mesh, n, rng, candidates, float(np.prod(hi - lo)), oversample,
+        return _chief_points_parts(mesh, n, rng, candidates, volume, oversample,
                                    clear_frac, min_clearance, verbose, k_max)
     n_draw = max(n * oversample, 200)
     cand, clear = candidates(n_draw)

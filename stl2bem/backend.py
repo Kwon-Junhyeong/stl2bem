@@ -1,8 +1,4 @@
-"""Array backend: CuPy on an NVIDIA GPU when one can be used, NumPy and SciPy on the CPU otherwise.
-
-The solver is written once against ``Backend.xp`` (the array module) and the linear-algebra methods
-of ``Backend``, so the same code runs on the CPU and on the GPU.
-"""
+"""Array operations and linear solvers for NumPy, SciPy and CuPy."""
 from __future__ import annotations
 
 import warnings
@@ -10,6 +6,7 @@ import warnings
 import numpy as np
 import scipy.linalg as _sp_la
 from scipy.linalg import blas as _sp_blas
+from scipy.linalg import lapack as _lapack
 
 import functools
 
@@ -49,9 +46,89 @@ def gpu_available() -> tuple[bool, str]:
         return False, f"CuPy cannot use the GPU ({type(e).__name__})"
 
 
-# Householder QR on the GPU without forming Q (cuSOLVER geqrf and unmqr, cuBLAS trsm), for
-# column-major complex matrices. Q is applied to the few columns that need it and is not stored,
-# which saves one N^2 matrix and the call to orgqr.
+def _few_chief_rows(n, count):
+    return n >= 512 and 0 < count <= min(n // 16, 64)
+
+
+def _chief_matrix(n, count, dtype, assemble, *, separate):
+    """Assemble in the storage used by the double precision factorization."""
+    rows = n if separate else n + count
+    a = np.empty((rows, n), dtype=np.complex128, order="F")
+    if np.dtype(dtype) == np.complex64:
+        # Pack single precision columns into the first half of the allocation.
+        values = np.ndarray(a.shape, dtype=dtype, buffer=a, order="F")
+    else:
+        values = a
+    extra = np.empty((count, n), dtype=dtype) if separate else values[n:]
+    assemble(values[:n], extra)
+    if values is not a:
+        # Expand from the end so unread columns stay intact.
+        for stop in range(n, 0, -64):
+            block = slice(max(0, stop - 64), stop)
+            a[:, block] = values[:, block].copy(order="F")
+    return a, extra if separate else None
+
+
+def _cpu_chief(b, extra, *, overwrite_a=False):
+    """Factor [B; D] through B and the smaller system I + U U^H, U B = D.
+
+    Return None if B is nearly singular or the update is too large.
+    """
+    n = len(b)
+    scale = max(np.abs(b[:, i:i+64]).sum(axis=0).max() for i in range(0, n, 64))
+    lu, piv, info = _lapack.zgetrf(b, overwrite_a=overwrite_a)
+    if info:
+        return None
+    reciprocal, info = _lapack.zgecon(lu, scale)
+    limit = 64 * np.sqrt(np.finfo(float).eps)
+    if info or not reciprocal > limit:
+        return None
+    u = _sp_la.lu_solve((lu, piv), extra.T, trans=1, check_finite=False).T
+    # Even a scalar update can lose digits in the final subtraction.
+    if not reciprocal > limit * (1 + np.vdot(u, u).real):
+        return None
+    h = u @ u.conj().T
+    h.flat[::len(h) + 1] += 1.
+    factor = _sp_la.cho_factor(h, check_finite=False)
+    return "chief", lu, piv, u, factor
+
+
+def _cpu_qr(a):
+    """Column-pivoted QR with the Householder vectors and R in one array."""
+    geqp3 = _lapack.get_lapack_funcs("geqp3", (a,))
+    _, _, _, work, info = geqp3(a, lwork=-1, overwrite_a=True)
+    if info:
+        raise np.linalg.LinAlgError(f"geqp3 workspace query failed (info = {info})")
+    qr, order, tau, _, info = geqp3(a, lwork=int(work[0].real), overwrite_a=True)
+    if info:
+        raise np.linalg.LinAlgError(f"geqp3 failed (info = {info})")
+    diag = np.abs(qr.diagonal())
+    if diag.min() <= np.finfo(float).eps * max(a.shape) * diag.max():
+        raise np.linalg.LinAlgError("rank deficient least-squares matrix")
+    return "qr_pivoted", qr, tau, order - 1
+
+
+def _cpu_cholesky(gram):
+    """Reject the normal equations when rounding can cost half the available digits."""
+    # POCON needs the 1-norm before factorization. Only the upper triangle
+    # is defined. Accumulate columns and their reflections in small blocks.
+    sums = -gram.diagonal().real.copy()
+    for first in range(0, len(gram), 64):
+        last = min(first + 64, len(gram))
+        part = np.abs(gram[:last, first:last])
+        part[first:] = np.triu(part[first:])
+        sums[first:last] += part.sum(axis=0)
+        sums[:last] += part.sum(axis=1)
+    scale = sums.max()
+    potrf, pocon = _lapack.get_lapack_funcs(("potrf", "pocon"), (gram,))
+    factor, info = potrf(gram, clean=False, overwrite_a=True)
+    if info:
+        return None
+    reciprocal, info = pocon(factor, scale)
+    if info or not reciprocal > np.sqrt(np.finfo(float).eps):
+        return None
+    return factor, False
+
 
 def _check_info(info, routine):
     """Raise LinAlgError if a cuSOLVER routine reported a failure."""
@@ -89,6 +166,18 @@ def _apply_q(a, tau, c, adjoint):
     `_Q_BLOCK` reflectors: block [j0, j1) acts on the rows from j0 on and is the QR of the trailing
     submatrix ``a[j0:, j0:j1]``. Q^H c applies the blocks first to last, Q c last to first.
     """
+    if isinstance(a, np.ndarray):
+        multiply, trans = (_lapack.zunmqr, "C") if np.iscomplexobj(a) else (_lapack.dormqr, "T")
+        args = ("L", trans if adjoint else "N", a, tau, c)
+        _, work, info = multiply(*args, -1, overwrite_c=True)
+        if info:
+            raise np.linalg.LinAlgError(f"apply Q workspace query failed (info = {info})")
+        out, _, info = multiply(*args, int(work[0].real), overwrite_c=True)
+        if info:
+            raise np.linalg.LinAlgError(f"apply Q failed (info = {info})")
+        if out is not c:
+            c[:] = out
+        return
     from cupy.cuda import device
     from cupy_backends.cuda.libs import cublas, cusolver
     m, n = a.shape
@@ -120,6 +209,14 @@ def _solve_r(a, c, adjoint):
 
     R is the upper n x n triangle of the in-place QR a (m, n), and c (m, k) is column-major.
     """
+    if isinstance(a, np.ndarray):
+        trtrs = _lapack.get_lapack_funcs("trtrs", (a,))
+        out, info = trtrs(a, c, trans=2 if adjoint else 0, overwrite_b=True)
+        if info:
+            raise np.linalg.LinAlgError(f"trtrs failed (info = {info})")
+        if out is not c:
+            c[:] = out
+        return
     from cupy.cuda import device
     from cupy_backends.cuda.libs import cublas
     m, n = a.shape
@@ -215,25 +312,42 @@ class Backend:
         return self._la.solve_triangular(r, b, lower=False)
 
     def matrix(self, m, n, dtype):
-        """Empty (m, n) system matrix.
+        """Allocate the system matrix in the layout used by the factorization."""
+        # A tall complex64 matrix on the CPU changes layout when promoted to complex128.
+        promote = not self.gpu and m > n and np.dtype(dtype) == np.complex64
+        return self.xp.empty((m, n), dtype=dtype, order="C" if promote else "F")
 
-        It is column-major on the GPU, where it is factorized in place, and row-major on the CPU,
-        where the rows are assembled.
-        """
-        return self.xp.empty((m, n), dtype=dtype, order="F" if self.gpu else "C")
+    def _factor_chief(self, n, count, dtype, assemble, *, rebuild=None):
+        """Assemble the boundary and CHIEF rows in the layout needed by the solver."""
+        if self.gpu:
+            a = self.matrix(n + count, n, dtype)
+            assemble(a[:n], a[n:])
+            return self.lstsq_factor(a, overwrite_a=True)
+        compact = _few_chief_rows(n, count)
+        if compact:
+            b, extra = _chief_matrix(n, count, dtype, assemble, separate=True)
+            fac = _cpu_chief(b, extra, overwrite_a=True)
+            del b, extra
+            if fac is not None:
+                return fac
+            # LU overwrote the boundary rows. Rebuild them for pivoted QR.
+            if rebuild is not None:
+                dtype, assemble = np.complex128, rebuild
+        a, _ = _chief_matrix(n, count, dtype, assemble, separate=False)
+        if compact:
+            return _cpu_qr(a)
+        return self.lstsq_factor(a, overwrite_a=True)
 
-    def lstsq_factor(self, a):
+    def lstsq_factor(self, a, *, overwrite_a=False):
         """Factor a tall matrix (m >= n) for repeated least-squares solves.
 
         On the GPU the factorization is a Householder QR (cuSOLVER), in place and without forming
         Q when `a` is a column-major complex matrix from `matrix`; `a` is then overwritten.
 
-        On the CPU the normal equations A^H A x = A^H b are formed in double precision and
-        factorized by Cholesky, which is several times faster than dense QR in common LAPACK
-        builds. The rounding error of the Gram matrix in complex128, cond(A)^2 * 1e-16, stays far
-        below the error already present in a matrix assembled in single precision, for the
-        moderate condition numbers of CHIEF-augmented systems. The Gram matrix is a Hermitian
-        rank-k update (herk), half the work of a general product.
+        On the CPU, a few extra rows can be incorporated after LU of the
+        leading square block. Otherwise, solve the full system by Cholesky
+        on the double precision normal equations or by column-pivoted QR.
+        On the CPU, overwrite_a permits QR to reuse A.
 
         Returns
         -------
@@ -248,30 +362,51 @@ class Backend:
         cplx = np.iscomplexobj(a)
         # column-major for BLAS
         a64 = np.asfortranarray(a, dtype=np.complex128 if cplx else np.float64)
+        m, n = a64.shape
+        if cplx and _few_chief_rows(n, m - n):
+            factor = _cpu_chief(a64[:n], a64[n:])
+            if factor is not None:
+                return factor
         # upper triangle of the Gram matrix
         gram = _sp_blas.zherk(1.0, a64, trans=2) if cplx else _sp_blas.dsyrk(1.0, a64, trans=1)
-        c = _sp_la.cho_factor(gram, lower=False, overwrite_a=True, check_finite=False)
+        c = _cpu_cholesky(gram)
+        if c is None:
+            del gram
+            if not overwrite_a and np.shares_memory(a, a64):
+                a64 = a64.copy(order="F")
+            return _cpu_qr(a64)
         return ("chol", a64, c)
 
     def lstsq_solve(self, fac, b):
         """Least-squares solution (n, k) of the factored system for right-hand sides b (m, k)."""
-        if fac[0] == "qr_inplace":
-            if b.ndim == 1:
-                return self.lstsq_solve(fac, b[:, None])[:, 0]
-            _, a, tau = fac
-            c = _cp.asfortranarray(b, dtype=a.dtype)
-            if c is b:
-                c = c.copy(order="F")
+        if b.ndim == 1:
+            return self.lstsq_solve(fac, b[:, None])[:, 0]
+        if fac[0] == "chief":
+            _, lu, piv, u, h = fac
+            n = len(lu)
+            y = _sp_la.cho_solve(h, b[n:] - u @ b[:n], check_finite=False)
+            rhs = u.conj().T @ y
+            rhs += b[:n]
+            x = _sp_la.lu_solve((lu, piv), rhs, check_finite=False)
+            return x.astype(np.result_type(b.dtype, np.complex64), copy=False)
+        if fac[1].dtype.kind != "c" and np.iscomplexobj(b):  # real system, complex right-hand sides
+            return (self.lstsq_solve(fac, b.real)
+                    + 1j * self.lstsq_solve(fac, b.imag)).astype(b.dtype, copy=False)
+        if fac[0] in ("qr_inplace", "qr_pivoted"):
+            _, a, tau = fac[:3]
+            c = self.xp.array(b, dtype=a.dtype, order="F", copy=True)
             _apply_q(a, tau, c, adjoint=True)
             _solve_r(a, c, adjoint=False)
+            if fac[0] == "qr_pivoted":
+                out = np.result_type(b.dtype, np.complex64) if a.dtype.kind == "c" else a.dtype
+                x = np.empty((a.shape[1], c.shape[1]), dtype=out)
+                x[fac[3]] = c[:a.shape[1]]
+                return x
             return c[:a.shape[1]]
         if fac[0] == "qr":
             _, q, r = fac
             return self._la.solve_triangular(r, q.conj().T @ b, lower=False)
         _, a64, c = fac
-        if a64.dtype.kind != "c" and np.iscomplexobj(b):  # real system, complex right-hand sides
-            return (self.lstsq_solve(fac, b.real)
-                    + 1j * self.lstsq_solve(fac, b.imag)).astype(b.dtype, copy=False)
         out = np.result_type(b.dtype, np.complex64) if a64.dtype.kind == "c" else b.dtype
         b64 = np.asfortranarray(b, dtype=a64.dtype)
         rhs = (_sp_blas.zgemm(1.0, a64, b64, trans_a=2) if a64.dtype.kind == "c"
@@ -287,9 +422,21 @@ class Backend:
         of the normal equations W = (A G^-1 t^H)^H, G = A^H A. W keeps the precision of the
         factor, which is double on the CPU.
         """
-        if fac[0] == "qr_inplace":
-            _, a, tau = fac
-            y = _cp.zeros((a.shape[0], t.shape[0]), dtype=a.dtype, order="F")
+        if t.ndim == 1:
+            return self.lstsq_adjoint(fac, t[None, :])[0]
+        if fac[0] == "chief":
+            _, lu, piv, u, h = fac
+            w = _sp_la.lu_solve((lu, piv), t.T, trans=1, check_finite=False).T
+            y = _sp_la.cho_solve(h, u @ w.conj().T, check_finite=False).conj().T
+            w -= y @ u
+            return np.hstack((w, y))
+        if fac[1].dtype.kind != "c" and np.iscomplexobj(t):  # real system, complex rows
+            return self.lstsq_adjoint(fac, t.real) + 1j * self.lstsq_adjoint(fac, t.imag)
+        if fac[0] in ("qr_inplace", "qr_pivoted"):
+            _, a, tau = fac[:3]
+            if fac[0] == "qr_pivoted":
+                t = t[:, fac[3]]
+            y = self.xp.zeros((a.shape[0], t.shape[0]), dtype=a.dtype, order="F")
             y[:a.shape[1]] = t.conj().T
             _solve_r(a, y, adjoint=True)
             _apply_q(a, tau, y, adjoint=False)
@@ -298,11 +445,12 @@ class Backend:
             _, q, r = fac
             return (q @ self._la.solve_triangular(r, t.conj().T, trans=2, lower=False)).conj().T
         _, a64, c = fac
-        if a64.dtype.kind != "c" and np.iscomplexobj(t):  # real system, complex rows
-            return self.lstsq_adjoint(fac, t.real) + 1j * self.lstsq_adjoint(fac, t.imag)
-        z = _sp_la.cho_solve(c, np.asarray(t, dtype=a64.dtype).conj().T, overwrite_b=True,
-                             check_finite=False)
-        return (a64 @ z).conj().T
+        rhs = np.array(t.T, dtype=a64.dtype, order="F", copy=True)
+        np.conjugate(rhs, out=rhs)
+        z = _sp_la.cho_solve(c, rhs, overwrite_b=True, check_finite=False)
+        w = a64 @ z
+        np.conjugate(w, out=w)
+        return w.T
 
     def lu_factor(self, a):
         """LU factorization of a square matrix, which is overwritten."""
@@ -313,26 +461,32 @@ class Backend:
         return self._la.lu_solve(lu_piv, b, overwrite_b=True)
 
     def lu_adjoint(self, lu_piv, t):
-        """Rows W = t A^-1 (k, n) for rows t (k, n), from k solves of A^H W^H = t^H."""
+        """Rows W = t A^-1 (k, n) for rows t (k, n)."""
+        if not self.gpu:
+            return self._la.lu_solve(lu_piv, t.T, trans=1).T
         return self._la.lu_solve(lu_piv, t.conj().T, trans=2).conj().T
 
-    def _refine_adjoint(self, a, t):
+    def _refine_adjoint(self, a, t, *, products=None):
         """Solve W A = T with single precision factors and double precision residuals.
 
-        For a tall matrix the GPU keeps W^H in the column space of A. A and T
-        remain available for a double precision solve on failure.
+        For a tall matrix the GPU keeps W^H in the column space of A. With
+        products supplied the single precision matrix is overwritten. The
+        caller can reassemble it in double precision if refinement fails.
         """
         xp = self.xp
         m, n = a.shape
         tall = m > n
         if tall and not self.gpu:
             raise ValueError("QR refinement requires the GPU backend")
+        if products is not None and (not tall or a.dtype != xp.complex64):
+            raise ValueError("paired products require a tall single precision matrix")
         steps, ratio = 0, np.nan
         try:
             with warnings.catch_warnings(), np.errstate(over="raise", invalid="raise"):
                 warnings.simplefilter("error", _sp_la.LinAlgWarning)
-                factors = (self.lstsq_factor if tall else self.lu_factor)(
-                    a.astype(xp.complex64, order="F"))
+                low = a if products is not None else a.astype(xp.complex64, order="F")
+                factors = (self.lstsq_factor if tall else self.lu_factor)(low)
+                del low
             scale = xp.linalg.norm(t, axis=1)
             scale = xp.where(scale > 0, scale, 1.)
             if tall:
@@ -347,14 +501,21 @@ class Backend:
                     _solve_r(factors[1], work, adjoint=True)
                     _solve_r(factors[1], work, adjoint=False)
                     z += work[:n]
-                    w = (a @ z).conj().T
+                    if products is None:
+                        w = (a @ z).conj().T
+                    else:
+                        y, h = products(z)
+                        w = y.conj().T
+                        residual = t - h.conj().T
+                        del y, h
                 else:
                     update = self.lu_adjoint(factors, residual.astype(xp.complex64))
                     if steps == 0:
                         w = update.astype(xp.complex128)
                     else:
                         w += update
-                residual = t - w @ a
+                if products is None:
+                    residual = t - w @ a
                 ratio = float(xp.max(xp.linalg.norm(residual, axis=1) / scale))
                 if not np.isfinite(ratio) or ratio >= previous:
                     break
