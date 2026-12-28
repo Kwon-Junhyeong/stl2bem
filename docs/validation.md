@@ -323,9 +323,10 @@ HDF5 and loading the completed table. They exclude interpreter startup.
 Both versions used the double-precision direct solver on an Intel Core
 i5-13500 with six BLAS threads and up to 16 NumPy assembly threads.
 The processes had access to 14 physical cores. Times are medians from
-seven paired runs with alternating order.
+seven paired runs with alternating order. The comparison uses the 0.9.0
+wheel and the development build that introduced geometry reuse in 0.10.0.
 
-| Range | Step | Frequencies | 0.9.0 | 0.10.0 |
+| Range | Step | Frequencies | 0.9.0 | 0.10.0 (development) |
 |---|---:|---:|---:|---:|
 | 100 to 2,000 Hz | 100 Hz | 20 | 3.11 s | 1.73 s |
 | 0 to 2,000 Hz | 31.25 Hz | 65 | 9.57 s | 5.45 s |
