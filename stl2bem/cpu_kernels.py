@@ -1,4 +1,4 @@
-"""Compute boundary matrix products with Numba.
+"""Assemble boundary matrices and compute matrix products with Numba.
 
 Geometry arrays have shape (3, N). Each thread writes disjoint rows of A X or
 Aᴴ Y. The impedance term uses cached single-layer entries for near interactions.
@@ -21,13 +21,13 @@ MAX_TILE = 64
 
 
 def available() -> bool:
-    """True if Numba can be imported."""
-    return nb is not None
+    """True if Numba can compile the kernels."""
+    return nb is not None and not nb.config.DISABLE_JIT
 
 
 def supported(el, integration: str) -> bool:
     """True if the compiled products apply: Numba installed, NumPy arrays, analytic integration."""
-    return nb is not None and not el.bk.gpu and integration == "analytic"
+    return available() and not el.bk.gpu and integration == "analytic"
 
 
 def phase_in_range(k, x, el) -> bool:
@@ -42,6 +42,20 @@ def phase_in_range(k, x, el) -> bool:
     # Beyond these ranges the split multiples of pi/2 lose precision.
     limit = 2**13 if el.real_dtype == np.float32 else 2**20
     return abs(float(k)) * math.hypot(*span) <= limit
+
+
+def _use_phase_shift(k, targets, el):
+    """Bound the phase difference from the first quadrature point on each panel."""
+    if el.real_dtype != np.float64 or targets.dtype != np.float64 or len(el.qw) != 3:
+        return False
+    # For kr >= 0.1 the divisor r cubed must stay in the normal double range.
+    if not 2.**-300 <= k <= 2.**300 or not phase_in_range(k, targets, el):
+        return False
+    if not hasattr(el, "_cpu_phase_span"):
+        el._cpu_phase_span = max(np.linalg.norm(q - el.qp[0], axis=1).max(initial=0.)
+                                 for q in el.qp[1:])
+    # Allow for roundoff in two phases of up to 2**20 radians.
+    return bool(k * el._cpu_phase_span <= .125 - 32 * np.finfo(np.float64).eps * 2**20)
 
 
 def _sincos(u):
@@ -165,8 +179,12 @@ if nb is not None:
     def _dynamic(k, r):
         """Numerator and denominator of ((z - 1) exp(z) + 1) / r^2 for z = -jkr."""
         u = k * r
-        one, zero, half, inv2pi, inv4pi, small, e8, e144, e3, e30 = _constants(u)
         sn, cs = _sincos(u)
+        return _dynamic_parts(k, r, u, sn, cs)
+
+    @nb.njit(inline="always", **jit)
+    def _dynamic_parts(k, r, u, sn, cs):
+        one, zero, half, inv2pi, inv4pi, small, e8, e144, e3, e30 = _constants(u)
         u2 = u * u
         # Cancel r^2 before division when the quadrature point is close to the target.
         sr = (k * k) * (-half + u2 * (e8 - u2 * e144))
@@ -175,28 +193,89 @@ if nb is not None:
         ni = si if u < small else sn - u * cs
         return nr, ni, sn, cs, one if u < small else r * r
 
+    @nb.njit(inline="always", **jit)
+    def _panel_angle(x0, x1, x2, V0, V1, V2, N2, j, zero):
+        a0 = V0[0, j] - x0; a1 = V0[1, j] - x1; a2 = V0[2, j] - x2
+        b0 = V1[0, j] - x0; b1 = V1[1, j] - x1; b2 = V1[2, j] - x2
+        c0 = V2[0, j] - x0; c1 = V2[1, j] - x1; c2 = V2[2, j] - x2
+        la = math.sqrt(a0 * a0 + a1 * a1 + a2 * a2)
+        lb = math.sqrt(b0 * b0 + b1 * b1 + b2 * b2)
+        lc = math.sqrt(c0 * c0 + c1 * c1 + c2 * c2)
+        trip = a0 * N2[0, j] + a1 * N2[1, j] + a2 * N2[2, j]
+        den = (la * lb * lc + (a0 * b0 + a1 * b1 + a2 * b2) * lc
+               + (a0 * c0 + a1 * c1 + a2 * c2) * lb + (b0 * c0 + b1 * c1 + b2 * c2) * la)
+        edge = (trip == zero) & (den >= -(f4(32) * np.finfo(V0.dtype).eps) * la * lb * lc)
+        angle = zero if edge else _atan2(trip, den)
+        return angle
+
+    @nb.njit(inline="always", **jit)
+    def _shifted_dynamic(k, r, phase, sn, cs):
+        # The first omitted Taylor terms are below 3e-18 for |d| <= 1/8.
+        u = k * r
+        d = u - phase
+        y = d * d
+        sd = d + d * y * (-1/6 + y * (1/120 + y * (-1/5040 + y/362880)))
+        cd = 1 + y * (-1/2 + y * (1/24 + y * (-1/720 + y * (1/40320 - y/3628800))))
+        return _dynamic_parts(k, r, u, sn * cd + cs * sd, cs * cd - sn * sd)
+
+    @nb.njit(inline="always", **jit)
+    def _separation(x, y, z, qp, normal, q, j):
+        dx = x - qp[q, 0, j]
+        dy = y - qp[q, 1, j]
+        dz = z - qp[q, 2, j]
+        return (math.sqrt(dx * dx + dy * dy + dz * dz),
+                dx * normal[0, j] + dy * normal[1, j] + dz * normal[2, j])
+
+    @nb.njit(**jit)
+    def _shifted_row(x, y, z, k, V0, V1, V2, N2, NR, QP, wq, er, ei, first, stop):
+        """Use one sine and cosine pair per triangle for the three-point rule."""
+        inv2pi, inv4pi = 1 / (2 * math.pi), 1 / (4 * math.pi)
+        # Nonnegative indices let the compiler vectorize the panel loop.
+        for offset in range(stop - first):
+            j = np.uint64(first + offset)
+            angle = _panel_angle(x, y, z, V0, V1, V2, N2, j, 0.)
+            r0, h0 = _separation(x, y, z, QP, NR, 0, j)
+            r1, h1 = _separation(x, y, z, QP, NR, 1, j)
+            r2, h2 = _separation(x, y, z, QP, NR, 2, j)
+            a0, b0, sn, cs, t0 = _dynamic(k, r0)
+            a1, b1, _, _, t1 = _shifted_dynamic(k, r1, k * r0, sn, cs)
+            a2, b2, _, _, t2 = _shifted_dynamic(k, r2, k * r0, sn, cs)
+            w0 = wq[0, j] * (h0 / ((r0 if r0 > 0. else 1.) * t0)) * inv4pi
+            w1 = wq[1, j] * (h1 / ((r1 if r1 > 0. else 1.) * t1)) * inv4pi
+            w2 = wq[2, j] * (h2 / ((r2 if r2 > 0. else 1.) * t2)) * inv4pi
+            er[j] = angle * inv2pi + w0 * a0 + w1 * a1 + w2 * a2
+            ei[j] = w0 * b0 + w1 * b1 + w2 * b2
+
+    @nb.njit(**jit)
+    def _planar_row(x, y, z, k, V0, V1, V2, N2, NR, QP, wq, er, ei, first, stop, h):
+        """Retain near panels and all panels outside the target's plane."""
+        # Keep a margin around the target where rounding can affect the solid angle.
+        lo, hi = stop, first
+        for j in range(first, stop):
+            if (abs(V0[0, j] - x) <= 4 * h and abs(V0[1, j] - y) <= 4 * h
+                    and abs(V0[2, j] - z) <= 4 * h):
+                lo = min(j, lo)
+                hi = j + 1
+        er[first:stop] = 0.
+        ei[first:stop] = 0.
+        for a, b in ((0, first), (lo, hi), (stop, len(er))):
+            if a < b:
+                _shifted_row(x, y, z, k, V0, V1, V2, N2, NR, QP, wq, er, ei, a, b)
+
     @nb.njit(**jit)
     def _row(x0, x1, x2, k, V0, V1, V2, N2, NR, QP, wq, er, ei, v):
         """er + j ei = row of M for the target x (every element)."""
         one, zero, half, inv2pi, inv4pi, small, e8, e144, e3, e30 = _constants(x0)
         N = V0.shape[1]
         for j in range(N):
-            a0 = V0[0, j] - x0; a1 = V0[1, j] - x1; a2 = V0[2, j] - x2
-            b0 = V1[0, j] - x0; b1 = V1[1, j] - x1; b2 = V1[2, j] - x2
-            c0 = V2[0, j] - x0; c1 = V2[1, j] - x1; c2 = V2[2, j] - x2
-            la = math.sqrt(a0 * a0 + a1 * a1 + a2 * a2)
-            lb = math.sqrt(b0 * b0 + b1 * b1 + b2 * b2)
-            lc = math.sqrt(c0 * c0 + c1 * c1 + c2 * c2)
-            trip = a0 * N2[0, j] + a1 * N2[1, j] + a2 * N2[2, j]
-            den = (la * lb * lc + (a0 * b0 + a1 * b1 + a2 * b2) * lc
-                   + (a0 * c0 + a1 * c1 + a2 * c2) * lb + (b0 * c0 + b1 * c1 + b2 * c2) * la)
+            angle = _panel_angle(x0, x1, x2, V0, V1, V2, N2, j, zero)
             r0 = x0 - QP[0, 0, j]; r1 = x1 - QP[0, 1, j]; r2 = x2 - QP[0, 2, j]
             r = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
             rn = r0 * NR[0, j] + r1 * NR[1, j] + r2 * NR[2, j]
             rs = r if r > zero else one
             nr, ni, sn, cs, divisor = _dynamic(k, r)
             w = wq[0, j] * (rn / rs) * inv4pi / divisor
-            er[j] = _atan2(trip, den) * inv2pi + w * nr
+            er[j] = angle * inv2pi + w * nr
             ei[j] = w * ni
             if v is not None:
                 v[j] = complex(cs, -sn) * (wq[0, j] * inv4pi / rs)
@@ -241,7 +320,9 @@ if nb is not None:
             rs = r if r > zero else one
             nr, ni, sn, cs, divisor = _dynamic(k, r)
             w = wj * (rn / rs) * inv4pi / divisor
-            er[t] = _atan2(trip, den) * inv2pi + w * nr
+            edge = (trip == zero) & (den >= -(f4(32) * np.finfo(V0.dtype).eps) * la * lb * lc)
+            angle = zero if edge else _atan2(trip, den)
+            er[t] = angle * inv2pi + w * nr
             ei[t] = w * ni
             if v is not None:
                 v[t] = complex(cs, -sn) * (wj * inv4pi / rs)
@@ -258,6 +339,83 @@ if nb is not None:
                 ei[t] += w * ni
                 if v is not None:
                     v[t] += complex(cs, -sn) * (wj * inv4pi / rs)
+
+    @nb.njit(parallel=True, **jit)
+    def _columns(xt, k, v0, v1, v2, n2, normals, qp, weights, out, boundary=True):
+        """Fill a double-layer matrix in column order."""
+        n = xt.shape[1]
+        for j in nb.prange(v0.shape[1]):
+            er = np.empty(n, xt.dtype)
+            ei = np.empty(n, xt.dtype)
+            _col(j, xt, k, v0, v1, v2, n2, normals, qp, weights, er, ei, None)
+            for i in range(n):
+                out[i, j] = complex(er[i], ei[i])
+            if boundary:
+                out[j, j] = 0.
+
+    @nb.njit(inline="always", **jit)
+    def _edge_gradient(a0, a1, a2, b0, b1, b2, la, lb):
+        """Contribution of one edge to the solid angle gradient."""
+        cx, cy, cz = a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0
+        ll = la * lb
+        dot = a0 * b0 + a1 * b1 + a2 * b2
+        # Near an edge, ll + dot can cancel.
+        den = (cx * cx + cy * cy + cz * cz) / (ll - dot) if dot < 0 else ll + dot
+        factor = (la + lb) / (ll * den)
+        return cx * factor, cy * factor, cz * factor
+
+    @nb.njit(**jit)
+    def _hyper_col(j, k, v0, v1, v2, x, normal, area, qp, weights, er, ei):
+        """Normal derivative for one source triangle and all target centroids."""
+        n = x.shape[1]
+        for i in range(n):
+            a0, a1, a2 = v0[0] - x[0, i], v0[1] - x[1, i], v0[2] - x[2, i]
+            b0, b1, b2 = v1[0] - x[0, i], v1[1] - x[1, i], v1[2] - x[2, i]
+            c0, c1, c2 = v2[0] - x[0, i], v2[1] - x[1, i], v2[2] - x[2, i]
+            la = math.sqrt(a0 * a0 + a1 * a1 + a2 * a2)
+            lb = math.sqrt(b0 * b0 + b1 * b1 + b2 * b2)
+            lc = math.sqrt(c0 * c0 + c1 * c1 + c2 * c2)
+            ax, ay, az = _edge_gradient(a0, a1, a2, b0, b1, b2, la, lb)
+            bx, by, bz = _edge_gradient(b0, b1, b2, c0, c1, c2, lb, lc)
+            cx, cy, cz = _edge_gradient(c0, c1, c2, a0, a1, a2, lc, la)
+            er[i] = ((ax + bx + cx) * normal[0, i] + (ay + by + cy) * normal[1, i]
+                     + (az + bz + cz) * normal[2, i]) / (4 * math.pi)
+            ei[i] = 0.
+        if k == 0.:
+            return
+        ny0, ny1, ny2 = normal[0, j], normal[1, j], normal[2, j]
+        for q in range(len(weights)):
+            y0, y1, y2 = qp[q, j, 0], qp[q, j, 1], qp[q, j, 2]
+            w = weights[q] * area
+            for i in range(n):
+                rx, ry, rz = x[0, i] - y0, x[1, i] - y1, x[2, i] - y2
+                nx0, nx1, nx2 = normal[0, i], normal[1, i], normal[2, i]
+                nxny = nx0 * ny0 + nx1 * ny1 + nx2 * ny2
+                rnx = rx * nx0 + ry * nx1 + rz * nx2
+                rny = rx * ny0 + ry * ny1 + rz * ny2
+                r = math.sqrt(rx * rx + ry * ry + rz * rz)
+                rs = r if r > 0. else 1.
+                s = k * r
+                u = s * s
+                fr, fi, sn, cs, div = _dynamic(k, r)
+                ar = -k * k * (.5 + u * (.125 - u / 48.)) if s < .1 else 3. * fr + u * cs
+                ai = k * k * u * s / 15. if s < .1 else 3. * fi - u * sn
+                scale = w / (4 * math.pi * rs * div) if r > 0. else 0.
+                orient = (rnx / rs) * (rny / rs)
+                er[i] += scale * (fr * nxny - ar * orient)
+                ei[i] += scale * (fi * nxny - ai * orient)
+
+    @nb.njit(parallel=True, **jit)
+    def _hyper_columns(out, k, alpha, v0, v1, v2, x, normals, areas, qp, weights, diagonal):
+        """Add the hypersingular term using the analytic finite part on the diagonal."""
+        n = x.shape[1]
+        for j in nb.prange(n):
+            er = np.empty(n, np.float64)
+            ei = np.empty(n, np.float64)
+            _hyper_col(j, k, v0[j], v1[j], v2[j], x, normals, areas[j], qp, weights, er, ei)
+            er[j], ei[j] = diagonal[j].real, diagonal[j].imag
+            for i in range(n):
+                out[i, j] += alpha[i] * complex(er[i], ei[i])
 
     @nb.njit(parallel=True, **jit)
     def _forward(x, k, n_self, diag, tile, V0, V1, V2, N2, NR, QP, wq, X, out, layer):
@@ -282,6 +440,53 @@ if nb is not None:
                     for j in range(N):
                         blk[t - t0, j] += v[j] * d[j]
             out[t0:t1] = np.dot(blk, X)
+
+    @nb.njit(parallel=True, **jit)
+    def _paired_rows(targets, k, V0, V1, V2, N2, NR, QP, wq, x, previous, scale, weight,
+                     tile, u, partial, saved, reuse, shift, bounds, width_by_row):
+        """Use each row tile for both products before reusing its workspace."""
+        n, width = x.shape
+        m, groups = len(targets), len(partial)
+        for worker in nb.prange(groups):
+            first = worker * m // groups
+            stop = (worker + 1) * m // groups
+            er = np.empty(n, targets.dtype)
+            ei = np.empty(n, targets.dtype)
+            for start in range(first, stop, tile):
+                count = min(tile, stop - start)
+                offset = start - first
+                keep = offset + count <= saved.shape[1]
+                if keep:
+                    a = saved[worker, offset:offset + count]
+                else:
+                    a = np.empty((count, n), x.dtype)
+                if not keep or not reuse:
+                    for i in range(count):
+                        p = targets[start + i]
+                        r = start + i
+                        if shift and r < len(width_by_row) and 0. < k * width_by_row[r] <= .5:
+                            _planar_row(p[0], p[1], p[2], k, V0, V1, V2, N2, NR, QP, wq,
+                                        er, ei, bounds[r, 0], bounds[r, 1], width_by_row[r])
+                        elif shift:
+                            _shifted_row(p[0], p[1], p[2], k, V0, V1, V2, N2, NR, QP, wq,
+                                         er, ei, 0, n)
+                        else:
+                            _row(p[0], p[1], p[2], k, V0, V1, V2, N2, NR, QP, wq, er, ei, None)
+                        for j in range(n):
+                            a[i, j] = complex(er[j], ei[j])
+                        if start + i < n:
+                            a[i, start + i] = .5
+                z = np.dot(a, x)
+                for i in range(count):
+                    r = start + i
+                    factor = 1. if r < n else weight
+                    for j in range(width):
+                        value = factor * (z[i, j] + u[r, j])
+                        if len(previous):
+                            value -= previous[r, j] * scale[j]
+                        u[r, j] = value
+                        z[i, j] = factor * value.conjugate()
+                partial[worker] += np.dot(a.T, z)
 
     @nb.njit(parallel=True, **jit)
     def _adjoint(XT, k, n_self, diag, tile, V0, V1, V2, N2, NR, QP, wq, Y, out, layer):
@@ -319,12 +524,161 @@ def _geometry(el):
     if g is None:
         rdt = el.real_dtype
         t = lambda a: np.ascontiguousarray(np.asarray(a).T, dtype=rdt)
+        wq = np.empty((len(el.qw), el.n), dtype=rdt)
+        for i, weight in enumerate(el.qw):
+            np.multiply(weight, el.areas, out=wq[i], dtype=np.float64)
         qp = np.ascontiguousarray(np.asarray(el.qp).transpose(0, 2, 1), dtype=rdt)
-        wq = np.ascontiguousarray(np.asarray(el.qw)[:, None] * np.asarray(el.areas)[None],
-                                  dtype=rdt)
         g = (t(el.v0), t(el.v1), t(el.v2), t(el.n2), t(el.normals), qp, wq)
         el._cpu_geometry = g
     return g
+
+
+def boundary_columns(k, el, out):
+    """Write the double layer at the centroids into the first N rows of out."""
+    if out.ndim != 2 or len(out) < el.n or out.shape[1] != el.n:
+        raise ValueError("the output must hold the square boundary matrix")
+    xt = np.ascontiguousarray(el.centroids.T)
+    _columns(xt, np.dtype(el.real_dtype).type(k), *_geometry(el), out)
+
+
+def target_columns(k, targets, el, out):
+    """Write the double layer at off-panel targets into out."""
+    if out.shape != (len(targets), el.n) or targets.shape != (len(targets), 3):
+        raise ValueError("incompatible target and output shapes")
+    xt = np.ascontiguousarray(targets.T, dtype=el.real_dtype)
+    _columns(xt, np.dtype(el.real_dtype).type(k), *_geometry(el), out, False)
+
+
+def add_hypersingular(k, el, out, alpha, qp, weights, diagonal):
+    """Accumulate the normal derivative in a double precision matrix."""
+    if (out.shape != (el.n, el.n) or np.shape(diagonal) != (el.n,)
+            or np.shape(qp) != (len(weights), el.n, 3)):
+        raise ValueError("invalid hypersingular operator dimensions")
+    xt = np.ascontiguousarray(el.centroids.T)
+    normals = np.ascontiguousarray(el.normals.T)
+    factors = np.ascontiguousarray(np.broadcast_to(alpha, (el.n,)), dtype=np.complex128)
+    _hyper_columns(out, float(k), factors, el.v0, el.v1, el.v2, xt,
+                   normals, el.areas, np.asarray(qp), weights, diagonal)
+
+
+def paired_layout(n, columns, budget_mb):
+    """Worker count and rows per tile for a double precision LSQR step."""
+    capacity = int(budget_mb * 2**20 // 16)
+    # A partial sum, its next increment and a complex row per worker.
+    fixed = n * (2 * columns + 1)
+    per_row = n + columns
+    groups = min(nb.get_num_threads(), max(1, capacity // (fixed + 8 * per_row)))
+    tile = min(MAX_TILE, (capacity // groups - fixed) // per_row)
+    return groups, max(0, tile)
+
+
+def _saved_shape(n, columns, budget_mb):
+    """Reserve at most half the surface rows without changing worker ranges."""
+    groups, tile = paired_layout(n, columns, budget_mb)
+    if tile != MAX_TILE or groups != nb.get_num_threads():
+        return None
+    capacity = int(budget_mb * 2**20 // 16) // groups
+    workspace = n * (2 * columns + 1) + tile * (n + columns)
+    tiles = min(n // (2 * tile * groups), (capacity - workspace) // (n * tile))
+    if tiles < 1:
+        return None
+    return groups, tiles * tile, n
+
+
+def _saved_rows(n, columns, budget_mb):
+    shape = _saved_shape(n, columns, budget_mb)
+    if shape is None:
+        return None
+    try:
+        return np.empty(shape, dtype=np.complex128)
+    except MemoryError:
+        return None
+
+
+def _plane_runs(el):
+    """Contiguous runs of axis-aligned source panels and their shared plane."""
+    if hasattr(el, "_cpu_plane_runs"):
+        return el._cpu_plane_runs
+    n = el.n
+    bounds = np.zeros((n, 2), dtype=np.int64)
+    width = np.zeros(n)
+    for d in range(3):
+        p = el.v0[:, d]
+        same = (p == el.v1[:, d]) & (p == el.v2[:, d])
+        if not same.any():
+            continue
+        for a in range(3):
+            if a != d:
+                same &= (el.normals[:, a] == 0.) & (el.n2[:, a] == 0.)
+        same &= (np.abs(el.normals[:, d]) <= 1.) & (el.n2[:, d] != 0.)
+        cut = np.flatnonzero((p[1:] != p[:-1]) | (same[1:] != same[:-1])) + 1
+        edges = np.r_[0, cut, n]
+        for i in np.flatnonzero(np.diff(edges) >= 128):
+            start, stop = edges[i:i+2]
+            if not same[start]:
+                continue
+            part = slice(start, stop)
+            origin = el.v0[part]
+            h = max(np.abs(g[part] - origin).max() for g in (el.v1, el.v2, *el.qp))
+            if not 2.**-300 <= h <= 2.**300:
+                continue
+            offset = p[start]
+            center = (offset + offset + offset) / 3
+            if (abs(center - offset) > 2.**-47 * h
+                    or np.max(np.abs(el.qp[:, part, d] - offset)) > 2.**-47 * h
+                    or np.max(el.areas[part]) > h * h
+                    or not np.all(el.centroids[part, d] == center)):
+                continue
+            bounds[part] = start, stop
+            width[part] = h
+    el._cpu_plane_runs = bounds, width if width.any() else np.empty(0)
+    return el._cpu_plane_runs
+
+
+def lsqr_products(k, targets, el, x, previous, scale, weight, corrections, budget_mb,
+                  saved=None, reuse=False):
+    """Compute u = A x - previous * scale and A^H u with one evaluation of each row."""
+    n, m = el.n, len(targets)
+    x = np.ascontiguousarray(x, dtype=np.complex128)
+    if x.ndim != 2 or x.shape[0] != n or targets.shape != (m, 3) or m < n:
+        raise ValueError("invalid LSQR input or target dimensions")
+    if previous is None:
+        previous = np.empty((0, x.shape[1]), x.dtype)
+        scale = np.empty(0)
+    else:
+        if previous.shape != (m, x.shape[1]) or np.shape(scale) != (x.shape[1],):
+            raise ValueError("invalid LSQR recurrence dimensions")
+        previous = np.ascontiguousarray(previous)
+    groups, tile = paired_layout(n, x.shape[1], budget_mb)
+    if not tile:
+        raise ValueError("insufficient workspace for paired LSQR products")
+    if saved is None:
+        saved = np.empty((groups, 0, n), dtype=x.dtype)
+    elif (saved.ndim != 3 or saved.shape[0] != groups or saved.shape[2] != n
+          or tile != MAX_TILE):
+        raise ValueError("inconsistent LSQR row partition")
+    partial = np.zeros((groups, n, x.shape[1]), x.dtype)
+    u = np.zeros((m, x.shape[1]), x.dtype)
+    if corrections:
+        for part, correction in corrections:
+            u[part] = k**2 * correction.apply(x, False)
+    shift = _use_phase_shift(k, targets, el)
+    if shift and n >= 128 and np.array_equal(targets[:n], el.centroids):
+        bounds, width = _plane_runs(el)
+    else:
+        bounds, width = np.empty((0, 2), np.int64), np.empty(0)
+    _paired_rows(targets, k, *_geometry(el), x, previous, scale, weight, tile, u, partial,
+                 saved, reuse, shift, bounds, width)
+    h = partial.sum(axis=0)
+    del partial
+    np.conjugate(h, out=h)
+    if corrections:
+        for part, correction in corrections:
+            y = u[part]
+            if weight != 1. and part.start == n:
+                y = weight * y
+            h += k**2 * correction.apply(y, True)
+    return u, h
 
 
 def double_layer_apply_cpu(k: float, x, el, X, n_self: int = 0, diag: float = 0.0,
