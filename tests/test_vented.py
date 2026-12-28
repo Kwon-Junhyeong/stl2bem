@@ -44,6 +44,15 @@ def test_pressure_driven_column():
         np.testing.assert_allclose(flux, [[expected]], rtol=2e-10, atol=1e-24)
 
 
+@pytest.mark.parametrize("depth,length", [(.032, .032), (.032, .064), (.064, .032)])
+def test_pressure_driven_resonance(depth, length):
+    mode = (np.zeros(1), np.ones((1, 1)), np.ones(1))
+    for k in np.pi / .032 + np.array([-.001, 0., .001]):
+        flux = _junction(k, mode, mode, depth, length, admittance=True)
+        expected = -k * np.tan(k * (depth + length))
+        np.testing.assert_allclose(flux, [[expected]], rtol=2e-10, atol=1e-12)
+
+
 def test_low_frequency_limit():
     table = housing(freqs=[0., .0001, .01, .1])
     np.testing.assert_array_equal(table.p[..., 0], 1.)

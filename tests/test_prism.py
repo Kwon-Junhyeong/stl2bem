@@ -41,6 +41,25 @@ def _area(xy):
     return (x @ np.roll(y, -1) - y @ np.roll(x, -1)) / 2
 
 
+@pytest.mark.parametrize("depth,length", [(32., 32.), (32., 64.), (64., 32.)])
+def test_coincident_axial_resonances(tmp_path, depth, length):
+    from stl2bem import simulate_vented
+
+    verts, tris = _surface(_solid())
+    mm = 1000 * verts
+    roof = 4. + depth + length
+    mm[:, 2] = np.interp(mm[:, 2], [-2.5, -1.5, 1.5, 2.5], [0., 4., 4. + depth, roof])
+    path = write_stl(tmp_path / "column.stl", mm[tris])
+    # Each air column spans one or two half wavelengths of 32 mm.
+    f = 343. / (2 * .032)
+    table = simulate_vented(path, [[-6., 0., roof]], units="mm", azimuths=[0., 90.],
+                            freqs=[f - 1, f - .001, f, f + .001, f + 1], max_edge=18.,
+                            section_edge=4., port_layers=3)
+    p = table.p
+    np.testing.assert_allclose(p[..., 2], (p[..., 1] + p[..., 3]) / 2, atol=2e-6, rtol=1e-6)
+    np.testing.assert_allclose(p[..., 2], (p[..., 0] + p[..., 4]) / 2, atol=2e-5, rtol=1e-5)
+
+
 def test_housing_sections():
     mesh = build_mesh(EXAMPLE / "housing.stl", units="mm", verbose=False)
     points = np.loadtxt(EXAMPLE / "mics.csv", delimiter=",") * .001 - mesh.info["origin_shift"]
