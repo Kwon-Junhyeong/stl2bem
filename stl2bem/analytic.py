@@ -1,16 +1,19 @@
 """Evaluate spherical scattering solutions in the exp(+jωt) convention.
 
-The source direction is opposite to the propagation direction. The series
-uses the complex conjugate of the exp(-jωt) solution.
+The source direction is opposite to the propagation direction. Outgoing waves
+use spherical Hankel functions of the second kind.
 """
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial.distance import cdist
 from scipy.special import eval_legendre, spherical_jn, spherical_yn
+
+from ._inputs import check_separation, coordinates, directions, unit_directions
 
 
 def _n_terms(x_max: float) -> int:
-    """Number of terms of the plane-wave series for the largest argument kr."""
+    """Truncation order for the scattered field at x_max = ka."""
     return int(x_max + 10 * max(x_max, 1e-3) ** (1 / 3) + 12)
 
 
@@ -25,16 +28,6 @@ def _hankel(n, x, derivative=False):
     h = np.empty(np.broadcast(j, y).shape, np.complex128)
     h.real, h.imag = j, y
     return h
-
-
-def _inverse_hprime(n, ka):
-    """1 / h_n'(ka), zero where h_n'(ka) overflows, and the index of the first such n."""
-    hp = _hankel(n, ka, True)
-    ok = np.isfinite(hp)
-    inv = np.zeros(len(n), np.complex128)
-    inv[ok] = 1.0 / hp[ok]
-    bad = np.nonzero(~ok)[0]
-    return inv, (int(bad[0]) if len(bad) else len(n))
 
 
 def _check_dropped(mag, first_dropped, n_total=None, rtol=1e-14):
@@ -54,21 +47,113 @@ def _check_dropped(mag, first_dropped, n_total=None, rtol=1e-14):
                                  "(sources very close to the points, or ka very small)")
 
 
-def _radial(n, ka, kr, inv_hp):
-    """Bracket j_n(kr) - j_n'(ka) / h_n'(ka) h_n(kr) for points off the surface.
+def _sphere_inputs(k, a, points):
+    for value, name in ((k, "wavenumber"), (a, "radius")):
+        x = np.asarray(value)
+        if x.ndim or x.dtype.kind not in "iuf" or not np.isfinite(x):
+            raise ValueError(f"{name} must be a finite real scalar")
+    if k < 0 or a <= 0:
+        raise ValueError("expected a nonnegative wavenumber and a positive radius")
+    x = coordinates(np.atleast_2d(points), "points")
+    r = np.linalg.norm(x, axis=1)
+    if (r < a * (1 - 1e-6)).any():
+        raise ValueError("points inside the sphere")
+    # Accept the small inward rounding of a surface point stored in single precision.
+    if (r < a).any():
+        x = x * (np.maximum(r, a) / r)[:, None]
+        r = np.maximum(r, a)
+    return float(k), float(a), x, r
 
-    Returns the bracket (n, P) and the largest size of its scattered part for every n. Where
-    h_n'(ka) overflowed (``inv_hp = 0``) the scattered part is set to zero: |h_n(kr)| <= |h_n'(ka)|
-    for kr >= ka, so that is also where h_n(kr) may overflow, and the true size of the scattered
-    part is below |j_n'(ka)|.
-    """
-    jn = spherical_jn(n[:, None], kr[None])
-    live = inv_hp != 0
-    sc = np.zeros((len(n), len(kr)), np.complex128)
-    if live.any():
-        sc[live] = ((spherical_jn(n[live], ka, True) * inv_hp[live])[:, None]
-                    * _hankel(n[live, None], kr[None]))
-    return jn - sc, np.abs(sc).max(axis=1)
+
+@np.errstate(under="ignore")
+def _sphere_coefficients(z, order):
+    """Return the outgoing Hankel ratios and rigid scattering coefficients at z = ka."""
+    # R[n] = z h[n+1] / h[n] for h of the second kind. The outgoing solution
+    # is dominant at large orders. Recur forwards for R and backwards for
+    # B[n] = i z j[n] h[n] using the Wronskian, without forming h[n] itself.
+    # Start the backward recurrence 16 orders beyond the last retained term.
+    ratio = np.empty(order + 1 + 16, complex)
+    ratio[0] = 1 + 1j * z
+    for n in range(1, len(ratio)):
+        ratio[n] = 2 * n + 1 - z * z / ratio[n - 1]
+    product = 0j
+    coeff = np.empty(order + 1, complex)
+    for n in range(len(ratio) - 1, -1, -1):
+        product = (product * (z * z / ratio[n]) - 1) / ratio[n]
+        if n <= order:
+            # z h'[n] / h[n] = n - R[n].
+            coeff[n] = (2 * n + 1) * (product - 1 / (n - ratio[n]))
+    return ratio, coeff
+
+
+def _static_scattering(a, x, r, directions, s):
+    """Sum the Neumann image series for a point source at zero frequency."""
+    u = (a / r)[:, None]
+    q = u * (a / s)
+    # The distance to the image can be small even when both radii round to a.
+    gap = ((r - a) / r)[:, None] + u * ((s - a) / s)
+    angle = cdist(x / r[:, None], directions)
+    d = np.hypot(gap, np.sqrt(q) * angle)
+    # The integral of the Legendre generating function supplies 1 / (n + 1).
+    integral = np.log1p(2 * q / (d + gap))
+    np.divide(integral, q, out=integral, where=q > 0)
+    return np.where(q > 0, u * (1 / d - integral), 0.)
+
+
+@np.errstate(under="ignore")
+def _add_scattering(out, mu, k, a, r, s, ratio, coeff):
+    """Accumulate one block of point and source pairs with two Legendre orders."""
+    z = k * a
+    u = (a / r)[:, None]
+    v = a / s if s is not None else 0.
+    # Start at order zero. At each order the receiver factor is h(kr)/h(ka).
+    # The source factor also divides out the free field at the origin.
+    receiver = u * np.exp(-1j * k * (r - a)[:, None])
+    source = np.exp(1j * z)
+    rx = u + 1j * z
+    rs = v + 1j * z
+    prev, poly = 0., 1.
+    for n, weight in enumerate(coeff):
+        out += (weight * receiver) * source * poly
+        receiver *= rx / ratio[n]
+        source = source * (rs / ratio[n])
+        rx = (2 * n + 3) * u - z * z / rx
+        if s is not None:
+            rs = (2 * n + 3) * v - z * z / rs
+        prev, poly = poly, ((2 * n + 1) * mu * poly - n * prev) / (n + 1)
+
+
+def _rigid_pressure(k, a, x, r, dirs, sources=None, s=None):
+    if k > 0:
+        order = _n_terms(k * a)
+        if s is not None:
+            q = (a / r.min()) * (a / s.min())
+            if q > 1e-15 ** (1 / 3000):
+                raise ValueError("source and receiver too close to the sphere for the series")
+            if q > 0:
+                order += int(np.ceil(np.log(1e-15) / np.log(q)))
+        ratio, coeff = _sphere_coefficients(k * a, order)
+    out = np.empty((len(x), len(dirs)), complex)
+    rows = max(1, 65536 // len(dirs))
+    for start in range(0, len(x), rows):
+        sl = slice(start, start + rows)
+        pos, radii, p = x[sl], r[sl], out[sl]
+        if sources is None:
+            p[:] = np.exp(1j * k * (pos @ dirs.T))
+        else:
+            dist = cdist(pos, sources)
+            check_separation(dist, s)
+            # Rationalize |x - source| - s for distant sources.
+            dr = (radii[:, None] ** 2 - 2 * (pos @ sources.T)) / (dist + s)
+            p[:] = (s / dist) * np.exp(-1j * k * dr)
+        if k > 0:
+            mu = np.clip((pos / radii[:, None]) @ dirs.T, -1., 1.)
+            _add_scattering(p, mu, k, a, radii, s, ratio, coeff)
+        elif sources is not None:
+            p += _static_scattering(a, pos, radii, dirs, s)
+    if not np.isfinite(out).all():
+        raise FloatingPointError("nonfinite pressure in the rigid sphere solution")
+    return out
 
 
 def rigid_sphere(k: float, a: float, points, doa) -> np.ndarray:
@@ -77,7 +162,7 @@ def rigid_sphere(k: float, a: float, points, doa) -> np.ndarray:
     Parameters
     ----------
     k : float
-        Wavenumber [rad/m].
+        Nonnegative wavenumber [rad/m].
     a : float
         Radius of the sphere, centred at the origin [m].
     points : array_like, shape (P, 3)
@@ -91,36 +176,13 @@ def rigid_sphere(k: float, a: float, points, doa) -> np.ndarray:
         Total pressure in the package convention, for incident waves of unit amplitude at the
         origin.
 
-    Raises
-    ------
-    ValueError
-        If a point lies inside the sphere.
-    FloatingPointError
-        If a factor of the series overflows before the series has converged.
+    Notes
+    -----
+    At zero frequency the total pressure is one for every pair.
     """
-    points = np.atleast_2d(np.asarray(points, np.float64))
-    doa = np.atleast_2d(np.asarray(doa, np.float64))
-    r = np.linalg.norm(points, axis=1)
-    if (r < a * (1 - 1e-6)).any():
-        raise ValueError("points inside the sphere")
-    rhat = points / r[:, None]
-    cos_g = -(rhat @ doa.T)  # u = -d
-    ka = k * a
-    n = np.arange(_n_terms(k * r.max()) + 1)
-    inv_hp, first = _inverse_hprime(n, ka)  # 1 / h_n^(1)'(ka)
-    P = np.stack([eval_legendre(int(m), cos_g) for m in n])  # (n, P, D)
-    on = np.isclose(r, a, rtol=1e-6)
-    out = np.empty(cos_g.shape, np.complex128)
-    if on.any():
-        coef = (2 * n + 1) * (1j ** n) * (1j / ka ** 2) * inv_hp
-        _check_dropped(np.abs(coef), first)
-        out[on] = np.einsum("n,npd->pd", coef, P[:, on])
-    if (~on).any():
-        radial, sc_max = _radial(n, ka, k * r[~on], inv_hp)  # (n, P')
-        _check_dropped((2 * n + 1) * sc_max, first)
-        coef = (2 * n + 1) * (1j ** n)
-        out[~on] = np.einsum("n,np,npd->pd", coef, radial, P[:, ~on])
-    return np.conj(out)
+    k, a, x, r = _sphere_inputs(k, a, points)
+    d = unit_directions(directions(np.atleast_2d(doa)))
+    return _rigid_pressure(k, a, x, r, d)
 
 
 def impedance_sphere(k, a, points, doa, normalized_admittance):
@@ -129,7 +191,7 @@ def impedance_sphere(k, a, points, doa, normalized_admittance):
     if not np.isfinite(beta) or beta.real < 0 or a <= 0 or k < 0:
         raise ValueError("expected a positive radius, nonnegative k and finite passive beta")
     points = np.atleast_2d(np.asarray(points, np.float64))
-    doa = np.atleast_2d(np.asarray(doa, np.float64))
+    doa = unit_directions(directions(np.atleast_2d(doa)))
     r = np.linalg.norm(points, axis=1)
     if (r < a * (1 - 1e-12)).any():
         raise ValueError("points inside the sphere")
@@ -160,13 +222,13 @@ def rigid_sphere_point(k: float, a: float, points, sources) -> np.ndarray:
     Parameters
     ----------
     k : float
-        Wavenumber [rad/m].
+        Nonnegative wavenumber [rad/m].
     a : float
         Radius of the sphere, centred at the origin [m].
     points : array_like, shape (P, 3)
         Points on or outside the sphere [m].
     sources : array_like, shape (S, 3)
-        Source positions [m], each farther from the origin than every point.
+        Source positions [m], outside the sphere and distinct from all receivers.
 
     Returns
     -------
@@ -174,71 +236,23 @@ def rigid_sphere_point(k: float, a: float, points, sources) -> np.ndarray:
         Total pressure in the package convention, divided by the free-field pressure that the
         source produces at the origin, like the tables of stl2bem.
 
-    Raises
-    ------
-    ValueError
-        If a point lies inside the sphere, or is not closer to the origin than every source, or is
-        so close to a source that the series needs more than 3000 terms.
-    FloatingPointError
-        If a factor of the series overflows before the series has converged.
-
     Notes
     -----
-    Physics form (e^{-iwt}) for a source at distance r_s, a <= r < r_s and
-    cos gamma = r_hat . s_hat:
+    The incident pressure is evaluated directly, so receivers may be farther
+    from the centre than the sources. At zero frequency the scattered field
+    is the static solution with zero normal derivative of the total pressure.
 
-        p = (ik / 4 pi) sum_n (2n + 1) h_n(k r_s) [j_n(kr) - j_n'(ka) / h_n'(ka) h_n(kr)]
-            P_n(cos gamma).
-
-    On the surface the bracket is i / ((ka)^2 h_n'(ka)) by the Wronskian, and the free field at
-    the origin is exp(i k r_s) / (4 pi r_s). The series takes the terms of the plane-wave series
-    at the largest kr, since the bracket decays fast beyond n ~ kr whatever the distance of the
-    source, and enough further terms for (r_max / r_s,min)^n to fall below 1e-13, since
-    h_n(k r_s) grows for n > k r_s.
+    For positive frequencies the series for the scattered field decays as
+    (a**2 / (r * s))**n at high orders, where r and s are the distances of
+    the receiver and source from the centre. A ValueError is raised if this
+    factor needs more than 3000 orders to fall below 1e-15.
     """
-    points = np.atleast_2d(np.asarray(points, np.float64))
-    sources = np.atleast_2d(np.asarray(sources, np.float64))
-    r = np.linalg.norm(points, axis=1)
-    rs = np.linalg.norm(sources, axis=1)
-    if (r < a * (1 - 1e-6)).any():
-        raise ValueError("points inside the sphere")
-    if r.max() >= rs.min():
-        raise ValueError("every point must be closer to the center than every source")
-    cos_g = (points / r[:, None]) @ (sources / rs[:, None]).T  # (P, S)
-    ka = k * a
-    ratio = r.max() / rs.min()  # the terms decay like ratio^n
-    n_max = _n_terms(k * r.max()) + int(np.ceil(np.log(1e-13) / np.log(ratio)))
-    if n_max > 3000:
-        raise ValueError(f"points too close to the sources for the series ({n_max} terms, "
-                         f"r / r_s = {ratio:.4f})")
-    n = np.arange(n_max + 1)
-    on = np.isclose(r, a, rtol=1e-6)
-    hs = _hankel(n[:, None], k * rs[None])  # (n, S)
-    # sources close to the points need many terms, and h_n(k r_s) grows without bound in n: keep the
-    # terms before it overflows, which must have converged (checked below with the whole terms)
-    ok = np.isfinite(hs).all(axis=1)
-    cut = int(np.argmin(ok)) if not ok.all() else len(n)
-    n, hs = n[:cut], hs[:cut]
-    inv_hp, first = _inverse_hprime(n, ka)  # 1 / h_n'(ka)
-    P = np.stack([eval_legendre(int(m), cos_g) for m in n])  # (n, P, S)
-    out = np.empty(cos_g.shape, np.complex128)
-    hs_max = np.abs(hs).max(axis=1)
-    if on.any():
-        coef = (2 * n + 1) * (1j / ka ** 2) * inv_hp  # (n,)
-        _check_dropped(np.abs(coef) * hs_max, first)
-        _check_dropped(np.abs(coef) * hs_max, cut, n_total=n_max + 1, rtol=1e-10)
-        out[on] = np.einsum("n,ns,nps->ps", coef, hs, P[:, on])
-    if (~on).any():
-        radial, sc_max = _radial(n, ka, k * r[~on], inv_hp)  # (n, P')
-        _check_dropped((2 * n + 1) * sc_max * hs_max, first)
-        _check_dropped((2 * n + 1) * np.abs(radial).max(axis=1) * hs_max, cut, n_total=n_max + 1,
-                       rtol=1e-10)
-        out[~on] = np.einsum("n,np,ns,nps->ps", 2 * n + 1, radial, hs, P[:, ~on])
-    out *= 1j * k / (4 * np.pi)
-    if not np.isfinite(out).all():
-        raise FloatingPointError("series overflow; move the sources farther from the points")
-    free0 = np.exp(1j * k * rs) / (4 * np.pi * rs)  # free field at the origin
-    return np.conj(out / free0[None, :])
+    k, a, x, r = _sphere_inputs(k, a, points)
+    src = coordinates(np.atleast_2d(sources), "sources")
+    s = np.linalg.norm(src, axis=1)
+    if (s <= a).any():
+        raise ValueError("sources must lie outside the sphere")
+    return _rigid_pressure(k, a, x, r, src / s[:, None], src, s)
 
 
 def interior_dirichlet_ka(n_max: int = 3, count: int = 3) -> list[tuple[float, int]]:

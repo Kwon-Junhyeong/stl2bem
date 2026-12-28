@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- `rigid_sphere_point` accepts receivers at or beyond the source radius.
+
+### Fixed
+
+- `rigid_sphere` and `rigid_sphere_point` handle zero frequency, including
+  the static scattered field of a point source.
+
 ## 0.8.0 - 2026-12-27
 
 ### Added
