@@ -805,6 +805,9 @@ def _run(args):
     if args.out is None:
         _report_passages(args)
         return 0
+    output = Path(args.out)
+    if output.exists() and any(output.samefile(part) for part in args.parts):
+        raise ValueError("--out must differ from every input STL file")
     if args.c_sound is not None and args.f_max is None:
         raise ValueError("--c_sound requires --f_max")
     if args.pitch is None:
