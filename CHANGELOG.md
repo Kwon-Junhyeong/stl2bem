@@ -16,6 +16,8 @@
 
 - `surface_receivers` accounts for rounding at binary STL edges and vertices,
   including after mesh refinement. It rejects offsets that cross another wall.
+- `points_inside` counts a ray crossing a shared edge once.
+  `chief_points` samples widely separated shells individually.
 - `rigid_sphere` and `rigid_sphere_point` handle zero frequency, including
   the static scattered field of a point source.
 
