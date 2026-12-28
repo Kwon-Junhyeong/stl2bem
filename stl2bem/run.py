@@ -402,6 +402,18 @@ def _sampling(args):
     return freqs, direction_grid(az, el)
 
 
+def _check_output_paths(outputs, *inputs):
+    """Check all exports before replacing the first file."""
+    seen = [Path(src) for src in inputs if src is not None]
+    for path in outputs:
+        target = path.resolve()
+        for other in seen:
+            linked = path.exists() and other.exists() and path.samefile(other)
+            if linked or target == other.resolve():
+                raise SystemExit(f"{file_label(path)}: input and output files must be distinct")
+        seen.append(path)
+
+
 def _run(args):
     t0 = time.perf_counter()
     budget = _SolveBudget.begin(args.time_limit)
@@ -799,6 +811,8 @@ def _run(args):
         outputs.append(ff_path)
     if args.sofa:
         outputs += [path.with_suffix(".sofa") for path in outputs]
+    if args.overwrite or args.resume:
+        _check_output_paths(outputs, model, args.mics, args.materials)
     if not args.overwrite and (args.resume or not args.dry_run):
         for path in outputs:
             if args.resume and path == out_path:

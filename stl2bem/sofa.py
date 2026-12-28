@@ -127,6 +127,8 @@ def write_sofa(table, path, compression: int = 4, **kwargs) -> Path:
     """
     import sofar as sf
     path = Path(path).with_suffix(".sofa")
+    if not isinstance(table, Table) and path.exists() and path.samefile(table):
+        raise ValueError("SOFA output must differ from the input table")
     sf.write_sofa(str(path), to_sofa(table, **kwargs), compression=compression)
     return path
 
