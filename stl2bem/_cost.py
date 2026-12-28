@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from ._inputs import workspace_mb
+from ._inputs import positive_count, workspace_mb
 from .backend import _Q_BLOCK, _few_chief_rows
 
 
@@ -286,8 +286,9 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         raise ValueError("estimate_cost needs integration='analytic', 'near' or 'centroid'. "
                          "Use --dry_run to select integration from the mesh.")
     # Promote small NumPy integers before computing storage in bytes.
-    counts = n_elem, n_panel, n_doa, n_chief, n_freq, doa_chunk, dyn_quad, itemsize
-    N, R, D, n_chief, n_freq, doa_chunk, dyn_quad, itemsize = (
+    counts = (n_elem, n_panel, n_doa, n_chief, n_freq, n_free, doa_chunk,
+              dyn_quad, itemsize, correction_nnz)
+    (N, R, D, n_chief, n_freq, n_free, doa_chunk, dyn_quad, itemsize, correction_nnz) = (
         int(v) if isinstance(v, np.integer) else v for v in counts)
     wide = double_coordinates and itemsize == 8
     extra = 0
@@ -327,6 +328,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if check_pressure and (solver != "iterative" or itemsize != 16 or mixed):
         raise ValueError("check_pressure requires the double-precision iterative solver")
     if solver == "iterative":
+        maxiter = positive_count(maxiter, "maxiter")
         if mixed and krylov == "lsqr":
             raise ValueError("mixed precision requires krylov='auto' or 'gmres'")
         if krylov not in ("auto", "lsqr", "gmres"):
@@ -334,7 +336,6 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         if krylov == "auto" and not n_chief:
             krylov = "gmres"
         if gpu_multiprocessors is not None:
-            from ._inputs import positive_count
             gpu_multiprocessors = positive_count(gpu_multiprocessors, "gpu_multiprocessors")
         if (mixed or (gpu and integration != "centroid")) and dyn_quad not in (1, 3, 7):
             raise ValueError("dyn_quad must be 1, 3 or 7")
