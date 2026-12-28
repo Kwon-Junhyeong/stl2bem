@@ -4,7 +4,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from stl2bem.analysis import Table
+from stl2bem.analysis import Table, free_field
 from stl2bem.sofa import to_sofa, write_sofa
 
 sf = pytest.importorskip("sofar")
@@ -14,6 +14,14 @@ sf = pytest.importorskip("sofar")
 def table():
     p = np.ones((2, 3, 2), dtype=np.complex64)
     return Table(p, np.eye(3), np.array([0., 500.]), np.eye(3)[:2] * .02)
+
+
+def test_transfer_function_description(table):
+    assert "boundary element" not in to_sofa(table).GLOBAL_Comment
+    comment = to_sofa(free_field(table)).GLOBAL_Comment
+    assert "Free-field" in comment and "boundary element" not in comment
+    table.attrs["setup_sha256"] = "model"
+    assert "boundary element" in to_sofa(table).GLOBAL_Comment
 
 
 @pytest.mark.parametrize("value", [np.nan, complex(0, np.inf)])
