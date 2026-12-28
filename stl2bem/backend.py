@@ -1,8 +1,4 @@
-"""Array backend: CuPy on an NVIDIA GPU when one can be used, NumPy and SciPy on the CPU otherwise.
-
-The solver is written once against ``Backend.xp`` (the array module) and the linear-algebra methods
-of ``Backend``, so the same code runs on the CPU and on the GPU.
-"""
+"""Array operations and linear solvers for NumPy, SciPy and CuPy."""
 from __future__ import annotations
 
 import warnings

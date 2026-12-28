@@ -1,8 +1,4 @@
-"""Microphone transfer functions on STL and STEP models with rigid or impedance boundaries.
-
-The solver uses the conventional boundary integral equation with CHIEF points, for plane waves (far
-field) or point sources (near field), on the GPU (CuPy) or the CPU (NumPy).
-"""
+"""Microphone transfer functions on STL and STEP models with rigid or impedance boundaries."""
 from .adjoint import evaluate_directions
 from .analysis import Table, load_table
 from .analytic import rigid_sphere, rigid_sphere_point

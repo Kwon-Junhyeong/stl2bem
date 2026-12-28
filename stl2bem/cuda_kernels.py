@@ -1,12 +1,4 @@
-"""GPU boundary matrices and matrix-free products.
-
-The kernel computes the quantities of ``kernels._fill_rows`` (the exact static part by the solid
-angle and the dynamic part G - G0 with the triangle rule, or the one-point centroid rule) in
-registers, without temporaries of size (tile x N x 3). The result is written straight into the
-output with its own strides, so the rows of a column-major system matrix are filled in place.
-For impedance boundaries the direct solver adds the single layer in place. The iterative
-products include it before conjugation, including on the diagonal.
-"""
+"""CUDA kernels for boundary matrices, matrix-free products and point sources."""
 from __future__ import annotations
 
 import functools
