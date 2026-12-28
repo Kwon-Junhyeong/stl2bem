@@ -523,6 +523,15 @@ def test_gmres_rotation_scale(scale):
     assert res.max() <= 1e-8
 
 
+@pytest.mark.parametrize("scale", [1.e-166, 1.e155])
+def test_gmres_complex_triangular_solve(scale):
+    a = np.array([[2 + 1j, 1 - 1j], [1j, 3 - 2j]])
+    b = np.eye(2, dtype=complex)
+    x, steps, res, _ = gmres(lambda v: scale * (a @ v), b, 1e-8, 4, 2, np)
+    np.testing.assert_allclose(a @ (scale * x), b, rtol=0., atol=1e-12)
+    assert np.all(steps == 2) and res.max() <= 1e-8
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 def test_gmres_initial_solution(mixed):
     rng = np.random.default_rng(31)
