@@ -242,9 +242,12 @@ def simulate_vented(model, mics, *, units, freqs, azimuths, max_edge, section_ed
                     continue
                 k = 2 * np.pi * (f / float(c))
                 depth, length = ceiling - floor, roof - ceiling
-                low = k * max(depth, length) < 1e-3
-                trace = _junction(k, room, neck, depth, length, admittance=low, limit=limit)
-                p = _transfer(k, wall, patch, points, grid, trace, single, admittance=low)
+                # At coincident axial poles the two uniform modes impose the same
+                # flux constraint. Prescribe the aperture pressure instead.
+                admittance = (k * max(depth, length) < 1e-3 or
+                              max(abs(np.sin(k * depth)), abs(np.sin(k * length))) < 5e-4)
+                trace = _junction(k, room, neck, depth, length, admittance=admittance, limit=limit)
+                p = _transfer(k, wall, patch, points, grid, trace, single, admittance=admittance)
                 write_frequency(table, i, p.astype(np.complex64))
         if out is None:
             return load_table(path)

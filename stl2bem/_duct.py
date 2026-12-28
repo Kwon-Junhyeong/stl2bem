@@ -104,7 +104,7 @@ def _project(modes, weights):
 
 
 def _junction(k, cavity, port, depth, length, *, admittance=False, limit=None):
-    """Map upward derivatives to mean pressures, or reverse the map near DC."""
+    """Map upward derivatives to mean pressures, or reverse the map at axial poles."""
     gamma = np.sqrt((port[0] - k*k).astype(complex))
     decay = np.exp(-gamma * length)
     delta = -np.expm1(-2 * gamma * length)

@@ -21,7 +21,8 @@
 - `solve_table(overwrite=False)` protects existing output files.
 - `rigid_sphere_point` accepts receivers at or beyond the source radius.
 - `simulate_vented` computes responses on rigid housings with a single
-  straight port and a cavity of constant cross section.
+  straight port and a cavity of constant cross section. It handles
+  coincident axial resonances of the cavity and port.
 
 ### Changed
 
