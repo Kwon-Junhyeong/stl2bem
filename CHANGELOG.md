@@ -44,6 +44,8 @@
   single precision solutions in double precision.
 - `--resume` repeats affected solves in compatible tables that lack current
   precision or residual checks. `inspect --progress` flags unverified results.
+- `--resume` reports the stored and requested precision when adjoint row
+  types differ.
 - `solve_table` uses less temporary storage for direct CPU solves and
   processes large microphone arrays in blocks with GMRES.
 - `estimate_cost` includes the pressure buffer, receiver blocks and GPU

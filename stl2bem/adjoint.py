@@ -82,8 +82,11 @@ def _prepare_rows(f, new, centers, normals, interior, positions, scale, real, co
     for key, x in geometry.items():
         if g[key].dtype != real or not np.array_equal(g[key][:], np.asarray(x, dtype=real)):
             raise ValueError(f"cannot resume: adjoint {key} differ from solver inputs")
-    if g["rows"].shape != shape or g["rows"].dtype != complex_type:
+    if g["rows"].shape != shape:
         raise ValueError("cannot resume: invalid adjoint rows")
+    if g["rows"].dtype != complex_type:
+        raise ValueError(f"cannot resume: adjoint row precision differs "
+                         f"(stored {g['rows'].dtype}, requested {np.dtype(complex_type)})")
     return g["rows"]
 
 
