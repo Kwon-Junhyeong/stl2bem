@@ -11,6 +11,9 @@ from stl2bem.shapes import box
 
 
 def main(out):
+    for name in ("box.stl", "mics.csv", "pad.npz", "rigid.h5", "pad.h5", "changes.csv"):
+        if (out / name).exists() or (out / name).is_symlink():
+            raise FileExistsError(f"{name} already exists. Choose a new output directory.")
     out.mkdir(parents=True, exist_ok=True)
     verts, tris = box(0.16, 0.10, 0.05, (8, 5, 3))
     write_stl(out / "box.stl", verts[tris])
