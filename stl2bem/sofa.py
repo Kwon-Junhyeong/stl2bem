@@ -15,10 +15,9 @@ from ._inputs import check_source_distance, coordinates, directions, frequencies
 from ._metadata import file_error, file_label, table_attribute
 from .analysis import Table, load_table
 
-COMMENT = ("Transfer functions computed by the boundary element method (stl2bem). Data[m, r, n] is "
-           "the complex pressure at receiver r for source m at frequency n, relative to the "
-           "free-field pressure the source produces at the coordinate origin; spectra of received "
-           "signals (FFT kernel exp(-jwt)) are S(w) * Data. ")
+COMMENT = ("Data[m, r, n] is the complex pressure at receiver r for source m at frequency n, "
+           "relative to the free-field pressure at the origin. With the FFT kernel exp(-jwt), "
+           "the received spectrum is S(w) * Data. ")
 COMMENT_PLANE = "Sources are plane waves: the SourcePosition distance is nominal (1 m)."
 COMMENT_POINT = "Sources are point sources (near field) at SourcePosition."
 
@@ -89,7 +88,12 @@ def to_sofa(table, title: str = "", author_contact: str = "", organization: str 
     s.ReceiverPosition = np.asarray(t.positions, np.float64)
     body = str(t.attrs.get("body_id", "stl2bem table"))
     s.GLOBAL_Title = title or table_attribute("body_id", body)
-    s.GLOBAL_Comment = COMMENT + (COMMENT_PLANE if t.sources is None else COMMENT_POINT)
+    method = ""
+    if t.attrs.get("mesh_type") in ("free_field", b"free_field"):
+        method = "Free-field transfer functions without a scattering body. "
+    elif "setup_sha256" in t.attrs:
+        method = "Transfer functions computed by the boundary element method. "
+    s.GLOBAL_Comment = method + COMMENT + (COMMENT_PLANE if t.sources is None else COMMENT_POINT)
     s.GLOBAL_Origin = f"stl2bem {__version__}"
     s.GLOBAL_History = "; ".join(
         f"{k}={t.attrs[k]}" for k in ("receiver_mode", "integration", "precision", "convention")
