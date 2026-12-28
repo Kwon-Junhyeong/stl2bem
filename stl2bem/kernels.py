@@ -12,6 +12,8 @@ import time
 
 import numpy as np
 
+from ._inputs import element_arrays
+
 # symmetric triangle rules (barycentric coordinates, weights summing to 1); Dunavant (1985)
 _A7, _B7 = 0.059715871789770, 0.470142064105115
 _C7, _D7 = 0.797426985353087, 0.101286507323456
@@ -28,6 +30,12 @@ QUAD_RULES = {
 
 class _CollapsedTriangle(ValueError):
     """Rounding the coordinates to single precision gives a zero-area triangle."""
+
+
+def _quadrature_rule(dyn_quad):
+    if dyn_quad not in QUAD_RULES:
+        raise ValueError(f"dyn_quad must be one of {sorted(QUAD_RULES)}")
+    return QUAD_RULES[dyn_quad]
 
 
 class Elements:
@@ -49,6 +57,8 @@ class Elements:
         Points of the triangle rule for the dynamic part of the kernel.
     real_dtype : dtype
         ``numpy.float32`` or ``numpy.float64``.
+    centroid_rule : bool, optional
+        Use only the supplied centroids, normals and areas for integration.
 
     Attributes
     ----------
@@ -67,18 +77,18 @@ class Elements:
     """
 
     def __init__(self, bk, verts, tris, centroids, normals, areas, dyn_quad: int = 1,
-                 real_dtype=np.float32):
-        if dyn_quad not in QUAD_RULES:
-            raise ValueError(f"dyn_quad must be one of {sorted(QUAD_RULES)}")
-        v = np.asarray(verts, np.float64)[np.asarray(tris)]  # (N, 3, 3)
-        if real_dtype == np.float32:
+                 real_dtype=np.float32, *, centroid_rule=False):
+        bary, w = _quadrature_rule(dyn_quad)
+        verts, tris, centroids, normals, areas = element_arrays(
+            verts, tris, centroids, normals, areas)
+        v = verts[tris]  # (N, 3, 3)
+        if real_dtype == np.float32 and not centroid_rule:
             rounded = v.astype(np.float32).astype(np.float64)
             edges = rounded[:, 1:] - rounded[:, :1]
             cross = np.cross(edges[:, 0], edges[:, 1])
             if np.any(np.all(cross == 0, axis=1)):
                 raise _CollapsedTriangle("triangle collapses in single precision. "
                                          "Recenter the mesh or use double precision.")
-        bary, w = QUAD_RULES[dyn_quad]
         qp = np.einsum("qa,nak->qnk", bary, v)  # (Q, N, 3)
         asr = lambda a: bk.asarray(np.ascontiguousarray(a), dtype=real_dtype)
         self.bk, self.n = bk, len(tris)
@@ -109,13 +119,40 @@ def _dynamic_factor(xp, k, r, cdtype):
     return (num / (4 * math.pi * radius * radius)).astype(cdtype), rs
 
 
+def _compiled_columns(el, out, budget_mb, hyper=False):
+    """Use contiguous target columns when CPU geometry and output precision match."""
+    if (el.bk.gpu or el.n < 1024
+            or out.strides[0] != out.itemsize or out.strides[1] < el.n * out.itemsize):
+        return False
+    single = el.real_dtype == np.float32
+    if (hyper and single) or out.dtype != (np.complex64 if single else np.complex128):
+        return False
+    from . import cpu_kernels
+    if not cpu_kernels.available():
+        return False
+    # Transposed geometry and one complex column per worker.
+    geometry = np.dtype(el.real_dtype).itemsize * (18 + 4 * len(el.qw))
+    if hyper:
+        geometry += 8 * (6 + 7 * 3) + out.itemsize
+    per_element = geometry + cpu_kernels.nb.get_num_threads() * out.itemsize
+    # Include array headers and small temporaries in the geometry setup.
+    return el.n * per_element + 4096 <= budget_mb * 2**20
+
+
+def _static_angle(xp, trip, den, la, lb, lc):
+    """Half the signed solid angle, with cancellation at a coplanar edge."""
+    # A sliver can leave den slightly negative and atan2(0, den) equal to pi.
+    error = (32 * np.finfo(trip.dtype).eps) * la * lb * lc
+    return xp.where((trip == 0) & (den >= -error), 0, xp.arctan2(trip, den))
+
+
 def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "analytic",
                  exclude_self: bool = False, tile: int | None = None, budget_mb: float = 256.0,
                  threads: int | None = None, out=None, fused: bool = True):
     """Double-layer matrix M[t, j] = - int_{T_j} dG/dn_y (x_t, y) dS_y.
 
-    On the GPU one CUDA kernel computes every pair (`cuda_kernels`). On the CPU, tiles of rows are
-    filled by worker threads, which share the memory budget.
+    On the GPU one CUDA kernel computes every pair. CPU workers fill row tiles
+    or assemble columns directly in the storage used by the factorization.
 
     Parameters
     ----------
@@ -137,14 +174,14 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
     tile : int, optional
         Rows per tile on the CPU. Default: from `budget_mb`.
     budget_mb : float
-        Memory for the temporaries [MB].
+        Memory for the temporaries [MiB].
     threads : int, optional
         Worker threads on the CPU. Default: the number of cores, at most 16.
     out : array, shape (T, N), optional
         Array to fill, of any strides (rows of the system matrix, for example). Default: a new
         array.
     fused : bool
-        Use the CUDA kernel on the GPU. False uses the array expressions of the CPU path.
+        Use CUDA or Numba kernels when available. False uses array expressions.
 
     Returns
     -------
@@ -174,6 +211,12 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
         from .cuda_kernels import double_layer_gpu, supported
         if supported(el, M):
             return double_layer_gpu(k, x_all, el, M, integration, exclude_self)
+    if (fused and exclude_self and x_all is el.centroids and integration == "analytic"
+            and threads is None and tile is None and _compiled_columns(el, M, budget_mb)):
+        from . import cpu_kernels
+        if cpu_kernels.phase_in_range(k, x_all, el):
+            cpu_kernels.boundary_columns(k, el, M)
+            return M
     if threads is None:
         threads = 1 if bk.gpu else max(1, min(16, os.cpu_count() or 1))
     if tile is None:
@@ -215,8 +258,11 @@ def _fill_rows(k, x_all, el, M, t0, t1, cdtype, integration):
         la, lb, lc = (xp.sqrt((u * u).sum(-1)) for u in (a, b, c))
         trip = (a * el.n2[None]).sum(-1)  # (v0 - x) . n2
         den = (la * lb * lc + (a * b).sum(-1) * lc + (a * c).sum(-1) * lb + (b * c).sum(-1) * la)
-        del a, b, c, la, lb, lc
-        blk = (xp.arctan2(trip, den) / two_pi).astype(cdtype)  # Omega / (4 pi)
+        del a, b, c
+        angle = _static_angle(xp, trip, den, la, lb, lc)
+        del la, lb, lc
+        blk = (angle / two_pi).astype(cdtype)  # Omega / (4 pi)
+        del angle
         del trip, den
         dyn = None
         for q, w in enumerate(el.qw):
@@ -255,35 +301,81 @@ def _by_rows(xp, n_rows, n_cols, cdtype, fill):
     return out
 
 
-def plane_waves(k: float, doa, points, cdtype, xp):
+def _bm_terms(k, lengths, normals, xp):
+    """Coupling per boundary row and the corresponding incident-field normals."""
+    if normals is None or k == 0:
+        return None, None
+    if lengths is None:
+        return -1j / k, normals
+    # Keep the derivative weight bounded as k tends to zero. The same
+    # factor multiplies both sides, including saved rows at new directions.
+    length = xp.minimum(1. / k, (k * lengths) * lengths)
+    return -1j * length, normals * (k * length)[:, None]
+
+
+def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None):
     """Incident field exp(+jk d.x) of plane waves.
 
     `doa` (D, 3) holds the unit vectors towards the sources and `points` (P, 3) the evaluation
-    points, both as arrays of the module `xp`. Returns an array of shape (P, D).
+    points, both as arrays of the module `xp`. With `bm_normals`, return the
+    Burton-Miller right-hand side (1 + n.d) exp(+jk d.x). Shape (P, D).
     """
     ph = points @ doa.T
-    return _by_rows(xp, *ph.shape, cdtype, lambda r0, r1: xp.exp((1j * k) * ph[r0:r1]))
+    if ph.dtype == np.float64 and cdtype == np.complex64:
+        # Keep phase reduction in double precision without a complex128 field.
+        ph *= k
+        out = xp.empty(ph.shape, dtype=cdtype)
+        xp.cos(ph, out=out.real)
+        xp.sin(ph, out=out.imag)
+    else:
+        out = _by_rows(xp, *ph.shape, cdtype, lambda r0, r1: xp.exp((1j * k) * ph[r0:r1]))
+    if bm_normals is not None and k != 0:
+        del ph
+        gain = bm_normals.astype(doa.dtype, copy=False) @ doa.T
+        gain += 1
+        out *= gain
+    return out
 
 
-def point_sources(k: float, sources, points, cdtype, xp):
+def point_sources(k: float, sources, points, cdtype, xp, *, bm_normals=None, fused=True):
     """Incident field of point sources (monopoles), normalized to 1 at the origin.
 
     The field is (r0 / r) exp(-jk (r - r0)) with r = |x - s| and r0 = |s|. Far away (r0 >> |x|) it
     tends to the plane wave exp(+jk d.x) with d = s / r0, so the tables of point sources and of
     plane waves share one normalization. `sources` (S, 3) and `points` (P, 3) are arrays of the
-    module `xp`. Returns an array of shape (P, S).
+    module `xp`. With `bm_normals`, include the Burton-Miller normal derivative
+    for k > 0. Returns an array of shape (P, S).
     """
+    if fused and xp is not np and np.dtype(cdtype) in (np.complex64, np.complex128):
+        from .cuda_kernels import point_sources_gpu
+        return point_sources_gpu(k, sources, points, cdtype, bm_normals)
     # double precision: r - r0 is a small difference of large numbers when the source is far away
     x = points.astype(xp.float64)
     s = sources.astype(xp.float64)
     xs, xx = x @ s.T, (x * x).sum(axis=1)
     r0 = xp.sqrt((s * s).sum(axis=1))[None, :]
+    normals = None
+    if bm_normals is not None and k != 0:
+        normals = bm_normals.astype(xp.float64, copy=False)
 
     def fill(a, b):
         diff = x[a:b, None, :] - s[None, :, :]
         r = xp.sqrt((diff * diff).sum(axis=2))
+        if normals is not None:
+            diff *= normals[a:b, None, :]
+            projection = diff.sum(axis=2) / r
+        del diff
         dr = (xx[a:b, None] - 2 * xs[a:b]) / (r + r0)  # r - r0 without cancellation
-        return (r0 / r) * xp.exp((-1j * k) * dr)
+        field = (r0 / r) * xp.exp((-1j * k) * dr)
+        if normals is not None:
+            # (-j/k) dp/dn = p (j/(kr) - 1) (x - s).n/r
+            del dr
+            gain = xp.empty(r.shape, dtype=xp.complex128)
+            xp.subtract(1., projection, out=gain.real)
+            xp.divide(projection, r, out=gain.imag)
+            gain.imag /= k
+            field *= gain
+        return field
     return _by_rows(xp, len(x), len(s), cdtype, fill)
 
 
@@ -367,45 +459,84 @@ def _inv_r_self(xp, v0, v1, v2, c):
     return tot
 
 
-def _triangle_inv_r(points, v0, v1, v2, normals):
-    """Integrate 1/r for paired targets and triangles, including points on an edge."""
+def _triangle_inv_r(points, v0, v1, v2, normals, target_normals=None):
+    """Integrate 1/r and optionally differentiate height times the integral."""
     a, b, c = v0 - points, v1 - points, v2 - points
 
     def dot(u, v):
         return np.einsum("ij,ij->i", u, v)
 
-    height = np.abs(dot(a, normals))
+    signed = dot(a, normals)
+    height = np.abs(signed)
     la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
     den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la
     omega = 2 * np.arctan2(np.abs(dot(a, np.cross(b - a, c - a))), den)
     total = -height * omega
+    if target_normals is not None:
+        projection = dot(target_normals, normals)
+        flux = 0.
     for u, v in ((a, b), (b, c), (c, a)):
         edge = v - u
         tangent = edge / np.linalg.norm(edge, axis=1)[:, None]
-        dist = dot(u, np.cross(tangent, normals))  # signed outward distance in the plane
+        outward = np.cross(tangent, normals)
+        dist = dot(u, outward)
         radius = np.hypot(dist, height)
         radius[radius == 0] = 1  # zero edge contribution when the target lies on the line
-        total += dist * (np.arcsinh(dot(v, tangent) / radius)
-                         - np.arcsinh(dot(u, tangent) / radius))
-    return total
+        line = np.arcsinh(dot(v, tangent) / radius) - np.arcsinh(dot(u, tangent) / radius)
+        total += dist * line
+        if target_normals is not None:
+            flux += dot(target_normals, outward) * line
+    if target_normals is None:
+        return total
+    # The normal component of the gradient gives the solid angle. The
+    # tangential component is an edge integral by the divergence theorem.
+    return total, projection * (total - height * omega) + signed * flux
 
 
-def _correction_coefficients(x, points, normals, areas, qp, weights):
-    """Coefficient of k squared in the quadrature error of each paired double layer."""
+def _correction_coefficients(x, points, normals, areas, qp, weights, target_normals=None):
+    """Coefficients of k squared for the double layer and its normal derivative."""
     a, b, c = points.transpose(1, 0, 2)
     height = np.einsum("ij,ij->i", x - a, normals)
-    exact = height * _triangle_inv_r(x, a, b, c, normals)
+    exact = _triangle_inv_r(x, a, b, c, normals, target_normals)
+    if target_normals is not None:
+        exact, derivative = exact
     sampled = 0.
     for q, weight in zip(qp, weights):
         delta = x - q
         radius = np.linalg.norm(delta, axis=1)
         radius[radius == 0] = 1.
         sampled += weight * np.einsum("ij,ij->i", delta, normals) / radius
-    return (sampled * areas - exact) / (8 * math.pi)
+    value = (sampled * areas - height * exact) / (8 * math.pi)
+    if target_normals is None:
+        return value, None
+    # The hypersingular operator always uses the seven-point triangle rule.
+    bary, weights = QUAD_RULES[7]
+    projection = np.einsum("ij,ij->i", target_normals, normals)
+    sampled = 0.
+    for b, weight in zip(bary, weights):
+        delta = x - np.einsum("a,nak->nk", b, points)
+        radius = np.linalg.norm(delta, axis=1)
+        radius[radius == 0] = 1.
+        dx = np.einsum("ij,ij->i", delta, target_normals)
+        dy = np.einsum("ij,ij->i", delta, normals)
+        sampled += weight * (projection - dx * dy / radius**2) / radius
+    return value, (sampled * areas - derivative) / (8 * math.pi)
 
 
 def _correction_radii(vertices, centres):
     return 4 * np.linalg.norm(vertices - centres[:, None], axis=2).max(1)
+
+
+def _near_indices(points, centres, radii):
+    """Exclude distant field points before building the search tree."""
+    if not len(centres) or len(points) < max(4096, 2 * len(centres)):
+        return None
+    keep = np.ones(len(points), dtype=bool)
+    for axis in range(3):
+        low = np.nextafter(np.min(centres[:, axis] - radii), -np.inf)
+        high = np.nextafter(np.max(centres[:, axis] + radii), np.inf)
+        keep &= (points[:, axis] >= low) & (points[:, axis] <= high)
+    return None if keep.all() else np.flatnonzero(keep)
 
 
 def count_correction_pairs(mesh, receivers=None):
@@ -426,17 +557,23 @@ def count_correction_pairs(mesh, receivers=None):
     from scipy.spatial import cKDTree
 
     points = mesh.centroids
+    radii = _correction_radii(mesh.verts[mesh.tris], mesh.centroids)
     if receivers is not None:
         positions = np.asarray(receivers, dtype=float)
         if positions.ndim != 2 or positions.shape[1] != 3:
             raise ValueError("receivers must have shape (R, 3)")
-        points = np.vstack((points, positions))
-    radii = _correction_radii(mesh.verts[mesh.tris], mesh.centroids)
+        if not np.isfinite(positions).all():
+            raise ValueError("receiver coordinates must be finite")
+        selected = _near_indices(positions, points, radii)
+        if selected is not None:
+            positions = positions[selected]
+        if len(positions):
+            points = np.vstack((points, positions))
     counts = cKDTree(points).query_ball_point(mesh.centroids, radii, return_length=True)
     return int(counts.sum()) - len(mesh.tris)
 
 
-def _near_matrix(x, el, n_self):
+def _near_matrix(x, el, n_self, derivative=False):
     """Sparse geometric correction for the leading dynamic term of the double layer."""
     from scipy.sparse import coo_matrix
     from scipy.spatial import cKDTree
@@ -448,10 +585,11 @@ def _near_matrix(x, el, n_self):
     areas = host(el.areas).astype(np.float64)
     qp = host(el.qp).astype(np.float64)
     radii = _correction_radii(vertices, centres)
-    tree = cKDTree(x)
+    selected = _near_indices(x, centres, radii)
+    tree = cKDTree(x if selected is None else x[selected])
     counts = tree.query_ball_point(centres, radii, return_length=True)
     ends = counts.cumsum()
-    rows, cols, values = [], [], []
+    rows, cols, values, normal_values = [], [], [], []
     start = 0
     chunk = 16384
     while start < el.n:
@@ -464,53 +602,75 @@ def _near_matrix(x, el, n_self):
             continue
         hits = tree.query_ball_point(centres[group], radii[group], return_sorted=False)
         i = np.concatenate(hits).astype(np.intp, copy=False)
+        if selected is not None:
+            i = selected[i]
         j = np.repeat(np.arange(group.start, stop), counts[group])
         keep = (i != j) | (i >= n_self)
         i, j = i[keep], j[keep]
         for p in range(0, len(i), chunk):
             r, s = i[p:p + chunk], j[p:p + chunk]
-            coeff = _correction_coefficients(x[r], vertices[s], normals[s], areas[s],
-                                             qp[:, s], el.qw)
+            coeff, normal = _correction_coefficients(
+                x[r], vertices[s], normals[s], areas[s], qp[:, s], el.qw,
+                normals[r] if derivative else None)
             # Taper the correction between three and four source radii.
             u = np.clip(4 - 4 * np.linalg.norm(x[r] - centres[s], axis=1) / radii[s], 0, 1)
-            coeff *= u * u * (3 - 2 * u)
+            taper = u * u * (3 - 2 * u)
+            coeff *= taper
             use = coeff != 0
+            if derivative:
+                normal *= taper
+                use |= normal != 0
+                normal_values.append(normal[use].astype(el.real_dtype))
             rows.append(r[use].astype(np.int32))
             cols.append(s[use].astype(np.int32))
             values.append(coeff[use].astype(el.real_dtype))
     shape = (len(x), el.n)
     if not values:
-        return coo_matrix(shape, dtype=el.real_dtype)
-    return coo_matrix((np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))),
-                      shape=shape)
+        return (coo_matrix(shape, dtype=el.real_dtype),
+                np.empty(0, dtype=el.real_dtype) if derivative else None)
+    matrix = coo_matrix((np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))),
+                        shape=shape)
+    return matrix, np.concatenate(normal_values) if derivative else None
 
 
 class _NearCorrection:
     """Frequency-independent entries shared by matrix assembly and products."""
 
-    def __init__(self, targets, el, n_self):
+    def __init__(self, targets, el, n_self, derivative=False):
         self.targets = targets
         self.n_self = n_self
         start = time.perf_counter()
-        self.host = _near_matrix(targets, el, n_self)
+        self.host, normal = _near_matrix(targets, el, n_self, derivative)
+        self.normal = el.bk.asarray(normal) if derivative else None
         self.setup_seconds = time.perf_counter() - start
         self.bk = el.bk
         self.entries = self.operator = self.lookup = None
+        self.device_rows = {}
 
-    def add(self, block, k):
+    def add(self, block, k, alpha=None):
         if self.entries is None:
             a = self.host
             self.entries = tuple(self.bk.asarray(t) for t in (a.row, a.col, a.data))
         row, col, values = self.entries
+        if alpha is not None:
+            if np.ndim(alpha):
+                alpha = alpha.astype(block.dtype, copy=False)[row]
+            values = values + alpha * self.normal
+            del alpha
         block[row, col] += k ** 2 * values
 
     def apply(self, x, adjoint):
+        if self.bk.gpu:
+            if x.ndim != 2 or len(x) != self.host.shape[0 if adjoint else 1]:
+                raise ValueError("incompatible near correction dimensions")
+            from .cuda_kernels import near_product
+            if adjoint not in self.device_rows:
+                matrix = (self.host.T if adjoint else self.host).tocsr()
+                arrays = matrix.indptr, matrix.indices, matrix.data
+                self.device_rows[adjoint] = tuple(self.bk.asarray(a) for a in arrays)
+            return near_product(self.device_rows[adjoint], x)
         if self.operator is None or self.operator.dtype != x.dtype:
-            matrix = self.host.tocsr().astype(x.dtype)
-            if self.bk.gpu:
-                from cupyx.scipy.sparse import csr_matrix
-                matrix = csr_matrix(matrix)
-            self.operator = matrix
+            self.operator = self.host.tocsr().astype(x.dtype)
         # Entries are real, so the adjoint uses the transpose.
         return (self.operator.T if adjoint else self.operator) @ x
 
@@ -518,6 +678,14 @@ class _NearCorrection:
         if self.lookup is None:
             self.lookup = self.host.tocsr()
         return np.asarray(self.lookup[rows, cols]).ravel()
+
+
+def _correct_burton_miller(block, k, el, alpha):
+    """Apply both near corrections on the same set of off-diagonal pairs."""
+    if el._near_self is None or el._near_self.normal is None:
+        centres = el.bk.asnumpy(el.centroids).astype(np.float64)
+        el._near_self = _NearCorrection(centres, el, el.n, derivative=True)
+    el._near_self.add(block, k, alpha)
 
 
 def _near_blocks(x, el, n_self=0):
@@ -617,7 +785,7 @@ def hypersingular(k: float, el: Elements, cdtype, tile: int | None = None,
     tile : int, optional
         Rows per tile. Default: from `budget_mb`.
     budget_mb : float
-        Memory for the temporaries [MB].
+        Memory for the temporaries [MiB].
     threads : int, optional
         Worker threads on the CPU. Default: the number of cores, at most 16.
 
@@ -626,18 +794,55 @@ def hypersingular(k: float, el: Elements, cdtype, tile: int | None = None,
     H : array of complex, shape (N, N)
         ``H[i, j]`` is d/dn_x of ``M[i, j]`` at the centroid x of element i, with its normal n_i.
     """
+    H = el.bk.xp.empty((el.n, el.n), dtype=cdtype)
+    _assemble_hypersingular(H, k, el, None, tile=tile, budget_mb=budget_mb, threads=threads)
+    return H
+
+
+def _hypersingular_tiles(n, single, gpu, budget_mb, threads=None):
+    """Worker count, rows per tile and estimated workspace in bytes."""
+    if threads is None:
+        threads = 1 if gpu else max(1, min(16, os.cpu_count() or 1))
+    fixed = n * (7 * 3 + 2) * (4 if single else 8)  # quadrature coordinates and diagonal
+    row_bytes = n * (480 if single else 960)
+    rows = max(1, int((budget_mb * 2**20 - fixed) // max(1, row_bytes)))
+    threads = min(threads, rows)
+    tile = min(n, rows // threads)
+    return threads, tile, fixed + min(n, tile * threads) * row_bytes
+
+
+def _assemble_hypersingular(out, k, el, alpha, *, tile=None, budget_mb=256., threads=None):
+    """Add alpha H to out (N, N), or write H if alpha is None."""
     bk, xp = el.bk, el.bk.xp
-    N = el.n
+    N, cdtype = el.n, out.dtype
     bary, w = QUAD_RULES[7]
     v0, v1, v2 = el.v0, el.v1, el.v2
-    qp = [bk.asarray(b[0] * bk.asnumpy(v0) + b[1] * bk.asnumpy(v1) + b[2] * bk.asnumpy(v2),
-                     dtype=el.real_dtype) for b in bary]  # 7 x (N, 3)
-    if threads is None:
-        threads = 1 if bk.gpu else max(1, min(16, os.cpu_count() or 1))
+    qp = xp.empty((len(bary), N, 3), dtype=el.real_dtype)
+    for i, b in enumerate(bary):
+        qp[i] = b[0] * v0 + b[1] * v1 + b[2] * v2
+    diagonal = _hypersingular_diagonal(k, el, cdtype, qp, w, budget_mb)
+    if bk.gpu and tile is None and threads is None:
+        from .cuda_kernels import hypersingular_gpu, supported
+        if supported(el, out):
+            hypersingular_gpu(out, k, el, alpha, qp, w, diagonal)
+            return
+    if alpha is not None:
+        alpha = xp.broadcast_to(xp.asarray(alpha, dtype=cdtype), (N,))
+    if (alpha is not None and threads is None and tile is None
+            and _compiled_columns(el, out, budget_mb, True)):
+        from .cpu_kernels import add_hypersingular
+        # The seven-point rule can extend beyond the centroids used by the double layer.
+        points = qp.reshape(-1, 3)
+        span = np.maximum(points.max(0) - el.centroids.min(0),
+                          el.centroids.max(0) - points.min(0))
+        if 0. <= k * math.hypot(*span) <= 2**20:
+            add_hypersingular(k, el, out, alpha, qp, w, diagonal)
+            return
+    threads, rows_per_tile, _ = _hypersingular_tiles(
+        N, el.real_dtype == np.float32, bk.gpu, budget_mb, threads)
     if tile is None:
-        per_pair = 480 if el.real_dtype == np.float32 else 960
-        tile = int(max(8, min(N, budget_mb * 2 ** 20 / threads // max(1, N * per_pair))))
-    H = xp.empty((N, N), dtype=cdtype)
+        tile = rows_per_tile
+    idx = xp.arange(N)
 
     def rows(t0):
         t1 = min(t0 + tile, N)
@@ -655,7 +860,12 @@ def hypersingular(k: float, el: Elements, cdtype, tile: int | None = None,
             Rny = (R * el.normals[None]).sum(-1)
             blk += float(wq) * (B * nxny - A * (Rnx * Rny) / (rs * rs)) * el.areas[None]
             del R, r, A, B, rs, Rnx, Rny
-        H[t0:t1] = blk
+        blk[idx[:t1 - t0], idx[t0:t1]] = diagonal[t0:t1]
+        if alpha is None:
+            out[t0:t1] = blk
+        else:
+            blk *= alpha[t0:t1, None]
+            out[t0:t1] += blk
 
     starts = list(range(0, N, tile))
     if threads > 1 and len(starts) > 1:
@@ -666,23 +876,36 @@ def hypersingular(k: float, el: Elements, cdtype, tile: int | None = None,
         for t0 in starts:
             rows(t0)
 
-    # diagonal: static finite part + dynamic part with the 1/r singularity integrated analytically
-    c = el.centroids
-    g = _grad_solid_angle(xp, c, v0, v1, v2)  # (N, 3)
-    static = ((g * el.normals).sum(-1) / (4 * math.pi)).astype(cdtype)
-    dyn = 0
-    for q, wq in enumerate(w):
-        R = c - qp[q]
-        r = xp.sqrt((R * R).sum(-1))
-        dyn = dyn + float(wq) * _b_regular(xp, k, r, cdtype)
-    dyn = dyn * el.areas - (k * k / (8 * math.pi)) * _inv_r_self(xp, v0, v1, v2, c)
-    idx = xp.arange(N)
-    H[idx, idx] = static + dyn.astype(cdtype)
-    return H
+
+def _hypersingular_diagonal(k, el, cdtype, qp, w, budget_mb=256.):
+    """Static finite part and dynamic part with the 1/r term integrated analytically."""
+    xp = el.bk.xp
+    diagonal = xp.empty(el.n, dtype=cdtype)
+    step = max(1, int(budget_mb * 2**20 // 1024))
+    for start in range(0, el.n, step):
+        rows = slice(start, start + step)
+        v0, v1, v2 = el.v0[rows], el.v1[rows], el.v2[rows]
+        c = el.centroids[rows]
+        g = _grad_solid_angle(xp, c, v0, v1, v2)
+        static = ((g * el.normals[rows]).sum(-1) / (4 * math.pi)).astype(cdtype)
+        del g
+        dyn = 0
+        for q, wq in enumerate(w):
+            R = c - qp[q][rows]
+            r = xp.sqrt((R * R).sum(-1))
+            dyn = dyn + float(wq) * _b_regular(xp, k, r, cdtype)
+        dyn = dyn * el.areas[rows] - (k * k / (8 * math.pi)) * _inv_r_self(xp, v0, v1, v2, c)
+        diagonal[rows] = static + dyn.astype(cdtype)
+    return diagonal
 
 
 def plane_waves_dn(k: float, doa, points, normals, cdtype, xp):
     """Normal derivative jk (n.d) exp(+jk d.x) of the plane waves, shape (P, D)."""
+    if points.dtype == np.float64 and cdtype == np.complex64:
+        field = plane_waves(k, doa, points, cdtype, xp)
+        field *= 1j * k
+        field *= normals @ doa.T
+        return field
     nd, ph = normals @ doa.T, points @ doa.T
     return _by_rows(xp, *ph.shape, cdtype,
                     lambda r0, r1: (1j * k) * nd[r0:r1] * xp.exp((1j * k) * ph[r0:r1]))
