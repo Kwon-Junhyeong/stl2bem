@@ -21,7 +21,7 @@ def main():
     except OSError:
         parser.error("cannot read the head STL")
     if digest != HEAD_SHA256:
-        parser.error("use the Booster T1 head mesh linked in examples/README.md")
+        parser.error("use the H2.STL mesh linked under Directivity in the main README")
     mics = Path(__file__).with_name("t1_mics.csv")
     table = bem.simulate(args.mesh, mics, units="m", max_edge=0.028, freqs=[500, 1000, 1500, 2000],
                          azimuths=np.arange(360), recenter="none")

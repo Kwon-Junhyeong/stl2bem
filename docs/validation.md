@@ -39,7 +39,6 @@ Six objects modeled in Fusion and exported as STL in mm, with 3,800 to 12,000 tr
 ![surface pressure](img/fig_gallery_surface.png)
 
 The maps show the level a surface microphone would measure relative to the incident wave.
-Each frequency matches the corresponding [pressure animation](../examples#gallery-models).
 
 ![resonances](img/fig_resonance.png)
 

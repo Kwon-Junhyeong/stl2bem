@@ -272,7 +272,7 @@ For a microphone off the surface, the report gives the displacement along
 each axis. If several surface positions are equally close, check which one
 the solver selected. A dry run leaves the output directory untouched.
 
-In the [housing example](../examples/README.md#microphone-array), the point
+In the [housing example](../README.md#quick-start), the point
 `(12, 0, 20)` mm is at the centre of the port opening. The four microphones
 in `mics.csv` are on the lid.
 
@@ -312,8 +312,8 @@ Set `--n_receivers` to at most the triangle count.
 
 ## Pressure around the body
 
-This slice passes through the centre of the housing. The [gallery](../examples#gallery-models)
-shows slices through six other models.
+This slice passes through the centre of the housing. The [gallery script](../examples/gallery/run.py)
+computes slices through six other models.
 
 ```python
 import stl2bem as bem
@@ -810,7 +810,7 @@ sealed shell. In Python, pass `air_points=[[0, 0, 80]]`
 to `stl2bem.prep.voxel_union` and read `info["air_clearance"]` in input units.
 For surface microphones, place the check point in the adjacent air.
 
-In the [two-chamber example](../examples#arrays-and-cavities), the bore must
+In the [two-chamber example](../examples/devices/coupled.stl), the bore must
 connect the chambers. Two points in air can still have a blocked path between them.
 Use `--air_path` with both endpoints to check the entire straight segment.
 
@@ -868,7 +868,7 @@ to subdivide the surface. This takes one closed, consistently wound STL.
 It preserves the existing facets and cannot restore a missing opening.
 
 For a global limit, subdivide the STL directly in the solver. The
-[slotted enclosure](../examples/README.md#arrays-and-cavities) has a 2 mm opening
+[slotted enclosure](../examples/devices/slit.stl) has a 2 mm opening
 and four microphones. From `examples/devices`, limit the edges to 8 mm and compute
 the response at 2 kHz for four azimuths. The solver stops if subdivision would
 exceed 3,000 triangles.
@@ -987,7 +987,13 @@ if len(gaps):
 
 ## Sharing tables
 
-The [microphone array example](../examples/README.md#microphone-array) creates `table.h5`.
+To save the [quick start](../README.md#quick-start) responses as `table.h5`,
+run this command in [examples/array](../examples/array).
+
+```bash
+stl2bem --stl housing.stl --units mm --mics mics.csv --frequencies 2000 --azimuths 0 90 180 270 --precision double --out table.h5
+```
+
 The CLI stores the model filename without its directory. The `description` attribute
 identifies the input as STL or STEP.
 Choose filenames and a body name suitable for sharing. The body name also supplies the
@@ -1163,8 +1169,7 @@ frequency or a phase difference at another microphone.
 
 ## Combining frequency bands
 
-Use the [microphone array example](../examples/README.md#microphone-array) to
-create `table.h5` at 2000 Hz. In the same folder, calculate three lower frequencies.
+Use the [command above](#sharing-tables) to create `table.h5` at 2000 Hz. In the same folder, calculate three lower frequencies.
 
 ```bash
 stl2bem --stl housing.stl --units mm --mics mics.csv --frequencies 500 1000 1500 --azimuths 0 90 180 270 --precision double --out low.h5
@@ -1229,7 +1234,7 @@ between successive shared frequencies, so check their spacing. The three
 
 ## Output
 
-The commands below use `table.h5` from the [microphone array example](../examples/README.md#microphone-array)
+The commands below use [`table.h5`](#sharing-tables)
 and `grid.h5` from the [frequency sweep](#frequencies-and-source-directions).
 
 `stl2bem inspect` shows the dimensions, frequency range and number of completed
@@ -1606,7 +1611,7 @@ When a table records `n_az` and `n_el`, `load_table` and `Table.select` update
 both counts if the selected directions still form a grid in this order.
 For irregular selections they omit both counts from `Table.attrs`.
 For a custom grid, read the source vector from `doa_grid[d]` for each `p[:, d, :]`.
-The [directivity examples](../examples#directivity) start at −y, the front of the robot head.
+The [directivity script](../examples/devices/directivity.py) starts at −y, the front of the robot head.
 
 With `--check_pressure`, each solve must converge and the pressure ratio
 must be at most one. LSQR also requires a receiver row residual of at

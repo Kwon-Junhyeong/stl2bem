@@ -220,7 +220,7 @@
 
 ### Added
 
-- The [example meshes](examples#arrays-and-cavities) include a ported housing,
+- The [example meshes](examples) include a ported housing,
   two microphone arrays and two enclosures with open cavities.
 - [`stl2bem-prep --report_passages`](docs/usage.md#checking-straight-passages)
   locates straight openings in a closed STL. With `--pitch` it also checks
