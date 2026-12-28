@@ -273,12 +273,21 @@ def interior_dirichlet_ka(n_max: int = 3, count: int = 3) -> list[tuple[float, i
         Pairs ``(ka, n)``, sorted by ka.
     """
     from scipy.optimize import brentq
+
+    if not isinstance(count, (int, np.integer)) or count < 0:
+        raise ValueError("count must be a nonnegative integer")
     out = []
     for n in range(n_max + 1):
-        f = lambda x: spherical_jn(n, x)
-        xs = np.linspace(0.5, 20, 4000)
-        v = f(xs)
-        roots = [brentq(f, xs[i], xs[i + 1]) for i in range(len(xs) - 1)
-                 if v[i] * v[i + 1] < 0][:count]
-        out += [(float(x), n) for x in roots]
+        # The first positive zero exceeds n. Successive zeros are at least pi apart.
+        left = max(0.5, float(n))
+        value = spherical_jn(n, left)
+        found = 0
+        while found < count:
+            right = left + np.pi / 2
+            end = spherical_jn(n, right)
+            if end == 0 or (value != 0 and np.signbit(end) != np.signbit(value)):
+                root = brentq(lambda x: spherical_jn(n, x), left, right)
+                out.append((root, n))
+                found += 1
+            left, value = right, end
     return sorted(out)
