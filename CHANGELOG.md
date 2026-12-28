@@ -6,6 +6,7 @@
 
 - `Table.original_microphones` preserves input row numbers after channel
   selection. Use `write_csv(original_microphones=True)` to export them.
+- `inspect --elevation` selects all stored azimuths at one elevation.
 - `Table.interpolate_azimuths(normalize=True)` removes the free-field response
   before interpolation and restores it at the requested angles.
 - `solve_table(overwrite=False)` protects existing output files.
@@ -41,6 +42,9 @@
 
 - `load_table` keeps channel, frequency and direction counts in sync after
   selection. It checks stored point sources against their directions.
+- `write_csv` and `inspect --csv` find rounded directions when exporting
+  all frequencies. Interpolation at a stored angle preserves the source
+  coordinates.
 - `join_frequencies` checks source coordinates, phase origin and sound speed.
   It preserves the phase of tables with rounded direction vectors.
 - `surface_receivers` accounts for rounding at binary STL edges and vertices,

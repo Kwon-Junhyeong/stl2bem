@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import warnings
 from contextlib import closing, contextmanager, nullcontext
 from itertools import chain, islice
 from pathlib import Path
@@ -13,9 +14,11 @@ import numpy as np
 
 from ._inputs import coordinates, directions, frequencies
 from ._metadata import file_error, file_label
-from ._table_io import frequency_status, new_output, pressure_axes, read_pressure
+from ._table_io import (frequency_labels, frequency_status, new_output, pressure_axes,
+                        previous_precision_notice, previous_solves, read_pressure,
+                        warn_unverified_solve)
 from .chief import _interior_notice
-from .analysis import Table, _ring_indices, _rms_magnitude, load_table
+from .analysis import Table, _load_table, _ring_indices, _rms_magnitude
 from .bem_core import _format_size, _frequency_times, direction_grid
 
 _PREVIEW = 12
@@ -127,6 +130,8 @@ def _mesh_summary(f):
             f" with at least {int(f.attrs['min_circle_segments'])} segments each" if count else ""))
     if f.attrs.get("formulation") in ("burton-miller", b"burton-miller"):
         fields.append("Burton-Miller")
+        if f.attrs.get("bm_coupling") == "shell":
+            fields.append("low-frequency coupling per closed surface")
     elif "chief_points" in f:
         fields.append(f"{len(f['chief_points'])} CHIEF points")
         if "chief_weight" in f:
@@ -160,6 +165,27 @@ def _summary(path):
               f"{len(grid)} {kind}{'s' if len(grid) != 1 else ''}")
         if mesh := _mesh_summary(f):
             print(f"Mesh: {mesh}")
+        for previous, notice in previous_solves(f):
+            if previous[done].any():
+                print(f"Warning: {notice}")
+        if notice := previous_precision_notice(f, hz[done], pos, sources):
+            print(f"Warning: {notice}")
+        if "integration" in f.attrs:
+            rule = f.attrs["integration"]
+            if isinstance(rule, bytes):
+                rule = rule.decode()
+            points = f.attrs.get("dyn_quad") if rule != "centroid" else None
+            suffix = f", {points}-point dynamic rule" if points else ""
+            print(f"Integration: {rule}{suffix}")
+        if f.attrs.get("solver_precision") in ("double", b"double"):
+            print("Double precision iterative solve for nearby point sources")
+        elif f.attrs.get("matrix_precision") in ("double", b"double"):
+            print("Double precision matrix and receiver rows for thin walls or gaps")
+        elif f.attrs.get("coordinate_precision") in ("double", b"double"):
+            print("Double precision coordinates with single precision products")
+        if "matrix_rebuilt" in f:
+            count = np.count_nonzero(f["matrix_rebuilt"][:][done])
+            print(f"CHIEF matrices rebuilt in double precision for QR: {count}")
         print(f"File size: {_format_size(path.stat().st_size)}")
         if f.attrs.get("save_adjoint") and "adjoint/rows" in f:
             print("Adjoint rows saved for additional plane-wave directions")
@@ -190,12 +216,31 @@ def _progress_rows(f):
     """Read frequency status and recorded solve diagnostics without reading pressures."""
     hz, _, _, sources, done = pressure_axes(f)
     _, failed, mismatch = frequency_status(f, hz)
+    labels = frequency_labels(f, done, failed, mismatch)
+    for previous, _ in previous_solves(f):
+        labels[done & previous] = "unverified"
     fields = {}
     names = ("krylov", "iterations", "residual")
     if "solver_single_products" in f:
         names += ("products", "single_products")
-    else:
+    elif "solver_initial_pressure_ratio" in f:
+        names += ("initial_pressure_ratio", "pressure_ratio")
+    elif "solver_effective_tol" not in f:
         names += ("pressure_ratio",)
+    if "solver_effective_tol" in f:
+        names += ("effective_tol", "ilu_gain", "ilu_shifted", "equation_residual")
+    elif "gmres_tol" in f.attrs or "lsqr_tol" in f.attrs:
+        names += ("effective_tol",)
+    if "solver_row_residual" in f:
+        names += ("row_residual",)
+    if "solver_ilu_cutoff" in f:
+        names += ("ilu_cutoff",)
+    if "solver_refined_columns" in f:
+        names += ("refined_columns", "correction_residual")
+    if f.attrs.get("reuse_adjoint"):
+        if "products" not in names:
+            names += ("products",)
+        names += ("history_size", "reused_receivers")
     for name in names:
         key = "solver_" + name
         if key in f:
@@ -203,23 +248,21 @@ def _progress_rows(f):
                 raise ValueError(f"invalid {key} in pressure table")
             fields[name] = f[key][:]
     methods = f["direct_method"][:] if "direct_method" in f else None
+    rebuilt = f["matrix_rebuilt"][:] if "matrix_rebuilt" in f else None
     if methods is not None:
         steps = f["refinement_steps"][:]
         residuals = f["refinement_residual"][:]
     times = _frequency_times(f, len(hz))
     seconds = times[:] if times is not None else np.full(len(hz), np.nan)
     for i, freq in enumerate(hz):
-        if failed[i] and mismatch[i]:
-            status = "solver+pressure"
-        elif failed[i]:
-            status = "solver"
-        elif mismatch[i]:
-            status = "pressure"
-        else:
-            status = "complete" if done[i] else "pending"
+        status = str(labels[i])
         measured = status != "pending" and (freq != 0 or sources is not None)
         elapsed = seconds[i] if measured and seconds[i] >= 0 and np.isfinite(seconds[i]) else None
         row = dict(frequency_hz=freq, status=status, seconds=elapsed)
+        if rebuilt is not None:
+            row["matrix_rebuilt"] = int(rebuilt[i]) if measured else None
+            yield row
+            continue
         if methods is not None:
             tried = status != "pending" and methods[i] in (
                 b"refined", b"fallback", b"qr", b"qr_retry")
@@ -234,7 +277,11 @@ def _progress_rows(f):
                 value = value.decode("ascii")
             if name == "iterations" and value == -1:
                 value = None
+            if isinstance(value, (float, np.floating)) and np.isnan(value):
+                value = None
             row[name] = value
+        if "effective_tol" in row and row["effective_tol"] is None and row["krylov"]:
+            row["effective_tol"] = f.attrs.get(row["krylov"] + "_tol")
         yield row
 
 
@@ -259,29 +306,44 @@ def _progress(path, csv_path):
                     writer.writerow(row.values())
                 if row["status"] != "complete":
                     group = pending
-                elif row.get("direct_method") in ("fallback", "qr_retry"):
+                elif (row.get("matrix_rebuilt")
+                      or row.get("direct_method") in ("fallback", "qr_retry")
+                      or row.get("initial_pressure_ratio") is not None):
                     group = retries
                 else:
                     group = complete
                 if len(group) < _PREVIEW:
                     group.append(row)
-    if "direct_method" in first:
-        fmt = "{:>12} {:>17} {:>10} {:>10} {:>7} {:>14}"
-        print(fmt.format("Hz", "Status", "Seconds", "Method", "Steps", "Row residual"))
-    elif "single_products" in first:
-        fmt = "{:>12} {:>17} {:>10} {:>7} {:>7} {:>12} {:>10} {:>8}"
-        print(fmt.format("Hz", "Status", "Seconds", "Krylov", "Steps", "Residual",
-                         "Products", "Single"))
-    else:
-        fmt = "{:>12} {:>17} {:>10} {:>7} {:>7} {:>12} {:>15}"
-        print(fmt.format("Hz", "Status", "Seconds", "Krylov", "Steps", "Residual",
-                         "Pressure ratio"))
+    columns = {
+        "frequency_hz": ("Hz", 12), "status": ("Status", 17), "seconds": ("Seconds", 10),
+        "matrix_rebuilt": ("Rebuilt", 8),
+        "direct_method": ("Method", 10), "refinement_steps": ("Steps", 7),
+        "refinement_residual": ("Row residual", 14), "krylov": ("Krylov", 7),
+        "iterations": ("Steps", 7), "residual": ("Residual", 12), "products": ("Products", 10),
+        "single_products": ("Single", 8), "initial_pressure_ratio": ("First ratio", 12),
+        "pressure_ratio": ("Final ratio" if "initial_pressure_ratio" in first
+                           else "Pressure ratio", 15),
+        "refined_columns": ("Corrected", 10), "correction_residual": ("After", 12),
+        "history_size": ("History", 8), "reused_receivers": ("Reused", 8),
+        "row_residual": ("Row residual", 14), "effective_tol": ("Tolerance", 11),
+        "ilu_gain": ("ILU gain", 11), "ilu_shifted": ("Shifted", 8),
+        "ilu_cutoff": ("ILU cutoff", 11),
+        "equation_residual": ("Original residual", 18),
+    }
+    fmt = " ".join("{:>" + str(columns[key][1]) + "}" for key in first)
+    print(fmt.format(*(columns[key][0] for key in first)))
     for row in (pending + retries + complete)[:_PREVIEW]:
         print(fmt.format(*map(_cell, row.values())))
     if csv_path:
         print(f"Saved {count} rows to {file_label(csv_path)}")
     elif count > _PREVIEW:
         print(f"Showing {_PREVIEW} of {count} frequencies. Use --csv FILE to save all rows.")
+
+
+def _warn_previous(f, hz, pos, sources):
+    warn_unverified_solve(f, slice(None))
+    if notice := previous_precision_notice(f, hz, pos, sources):
+        warnings.warn(notice, RuntimeWarning, stacklevel=3)
 
 
 def _spectrum(args):
@@ -295,6 +357,7 @@ def _spectrum(args):
             raise ValueError(f"incomplete table at {hz[~done][0]:g} Hz. Resume the calculation "
                              "before requesting a spectrum.")
         indices = _ring_indices(grid, sources, args.elevation, args.distance)
+        _warn_previous(f, hz, pos[mic - 1:mic], None if sources is None else sources[indices])
         distance = None if sources is None else np.linalg.norm(sources[indices[0]])
         order = np.argsort(hz, kind="stable")
         if np.any(np.diff(hz[order]) == 0):
@@ -364,15 +427,17 @@ def _rows(table, args):
             yield mic, table.freqs[0], az, el, distance, magnitude, level, phase, p.real, p.imag
 
 
+_RESPONSE_COLUMNS = ("microphone", "frequency_hz", "azimuth_deg", "elevation_deg", "distance_m",
+                     "magnitude", "level_db", "phase_deg", "real", "imag")
+
+
 @contextmanager
 def _csv_output(path, columns=None):
     """Make a closed CSV visible only if the destination is still unused."""
     with new_output(path) as partial:
         with partial.open("x", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
-            writer.writerow(columns if columns is not None else [
-                "microphone", "frequency_hz", "azimuth_deg", "elevation_deg", "distance_m",
-                "magnitude", "level_db", "phase_deg", "real", "imag"])
+            writer.writerow(columns if columns is not None else _RESPONSE_COLUMNS)
             yield writer
 
 
@@ -382,7 +447,8 @@ class _Selection(NamedTuple):
     distance: float | None
 
 
-def write_csv(table, path, *, azimuth=None, elevation=0, distance=None):
+def write_csv(table, path, *, azimuth=None, elevation=0, distance=None,
+              original_microphones=False):
     """Write microphone responses in order of frequency, direction and channel.
 
     Parameters
@@ -395,19 +461,31 @@ def write_csv(table, path, *, azimuth=None, elevation=0, distance=None):
         Source angles in degrees. Omit azimuth to include all directions.
     distance : float, optional
         Range in metres for point sources in the same direction.
+    original_microphones : bool, optional
+        Append the one-based input row as ``original_microphone``. The ``microphone``
+        column always numbers the rows of the supplied table.
 
     Returns
     -------
     int
         Number of data rows, excluding the column names.
+
+    Raises
+    ------
+    ValueError
+        If the selection is invalid or the requested input rows are unknown.
     """
     if azimuth is None and (elevation != 0 or distance is not None):
         raise ValueError("elevation and distance require azimuth")
-    angles = _Selection(azimuth, elevation, distance)
+    return _export_csv(table, path, _Selection(azimuth, elevation, distance),
+                       original_microphones=original_microphones)
+
+
+def _export_csv(table, path, angles, *, original_microphones=False, ring=False):
     source = nullcontext(table) if isinstance(table, Table) else h5py.File(table, "r")
     with source as f:
         if isinstance(f, Table):
-            hz, grid = frequencies(f.freqs), directions(f.doa)
+            hz, grid = frequencies(f.freqs), directions(f.doa, stored=True)
             pos = coordinates(f.positions, "receivers")
             sources, pressure = f.sources, f.p
             if pressure.shape != (len(pos), len(grid), len(hz)):
@@ -419,16 +497,32 @@ def write_csv(table, path, *, azimuth=None, elevation=0, distance=None):
                 raise ValueError(f"incomplete table at {missing:g} Hz. Resume the calculation "
                                  "or use --frequency to export a completed frequency.")
             pressure = f["p"]
+            _warn_previous(f, hz, pos, sources)
+
+        original = None
+        if original_microphones:
+            original = (f.original_microphones if isinstance(f, Table)
+                        else np.arange(1, len(pos) + 1))
+            if original is None or len(original) != len(pos):
+                raise ValueError("original microphone numbers are unavailable for this table")
+        indices = slice(None)
+        if ring:
+            indices = _ring_indices(grid, sources, angles.elevation, angles.distance)
+            grid = grid[indices]
+            if sources is not None:
+                sources = sources[indices]
+
+        attrs = {"normalized_directions": f.attrs.get("normalized_directions", False)}
 
         def columns():
             for i in np.argsort(hz):
-                p = pressure[:, :, i:i + 1]
+                p = pressure[:, indices, i:i + 1]
                 if (hz[i] == 0 and sources is None and "setup_sha256" in f.attrs
                         and not np.all(p == 1)):
                     raise ValueError("inconsistent plane-wave pressure at 0 Hz")
-                yield Table(p, grid, hz[i:i + 1], pos, sources=sources)
+                yield Table(p, grid, hz[i:i + 1], pos, attrs=attrs, sources=sources)
 
-        return _write_tables(path, columns(), angles)
+        return _write_tables(path, columns(), angles, original)
 
 
 def _write_directions(args):
@@ -441,9 +535,12 @@ def _write_directions(args):
         return _write_tables(args.csv, (t for _, t in columns), _Selection(None, 0, None))
 
 
-def _write_tables(path, tables, angles):
+def _write_tables(path, tables, angles, original=None):
     """Write sorted single-frequency tables, checking repeated frequencies once."""
-    with _csv_output(Path(path)) as writer:
+    columns = _RESPONSE_COLUMNS
+    if original is not None:
+        columns += ("original_microphone",)
+    with _csv_output(Path(path), columns) as writer:
         count = 0
         previous = None
         for table in tables:
@@ -454,7 +551,11 @@ def _write_tables(path, tables, angles):
                 if not np.array_equal(previous.p, table.p):
                     raise ValueError("duplicate frequency entries disagree")
                 continue
-            writer.writerows(_rows(table, angles))
+            rows = _rows(table, angles)
+            if original is None:
+                writer.writerows(rows)
+            else:
+                writer.writerows((*row, original[row[0] - 1]) for row in rows)
             count += len(table.positions) * (1 if angles.azimuth is not None else len(table.doa))
             previous = table
     return count
@@ -462,7 +563,8 @@ def _write_tables(path, tables, angles):
 
 def _show(args):
     """Read the requested slice, print a preview and optionally save all rows."""
-    table = load_table(args.table, band=(args.frequency, args.frequency))
+    ring = (args.elevation, args.distance) if args.ring else None
+    table = _load_table(args.table, band=(args.frequency, args.frequency), ring=ring)
     rows = _rows(table, args)
     first = next(rows, None)
     if first is None:
@@ -525,18 +627,24 @@ def main(argv=None):
     view.add_argument("--progress", action="store_true",
                       help="show status, time and solver diagnostics by frequency")
     parser.add_argument("--azimuth", type=float, help="degrees from +x towards +y")
-    parser.add_argument("--elevation", type=float, help="degrees above the xy plane (default 0)")
+    parser.add_argument("--elevation", type=float,
+                        help="select a ring in degrees above the xy plane. "
+                             "Defaults to 0 with --azimuth or --spectrum")
     parser.add_argument("--distance", type=float, help="point-source distance from the origin in m")
     parser.add_argument("--csv", type=Path,
                         help="new CSV file for all frequencies or the selected frequency")
     args = parser.parse_args(argv)
-    if args.progress and args.azimuth is not None:
+    if args.progress and (args.azimuth is not None or args.elevation is not None
+                          or args.distance is not None):
         parser.error("--progress reports all directions together")
     if args.spectrum is not None and args.azimuth is not None:
         parser.error("--spectrum averages over azimuth. Omit --azimuth")
-    if (args.azimuth is None and args.spectrum is None
-            and (args.elevation is not None or args.distance is not None)):
-        parser.error("--elevation and --distance require --azimuth or --spectrum")
+    args.ring = args.elevation is not None and args.azimuth is None and args.spectrum is None
+    if args.ring and args.frequency is None and not args.csv:
+        parser.error("--elevation requires --frequency, --csv or --spectrum")
+    if (args.distance is not None and args.azimuth is None and args.elevation is None
+            and args.spectrum is None):
+        parser.error("--distance requires --azimuth, --elevation or --spectrum")
     if args.elevation is None:
         args.elevation = 0.
     if args.azimuth is not None and args.frequency is None and not args.csv:
@@ -547,8 +655,8 @@ def main(argv=None):
         elif args.progress:
             _progress(args.table, args.csv)
         elif args.frequency is None and args.csv:
-            count = write_csv(args.table, args.csv, azimuth=args.azimuth, elevation=args.elevation,
-                              distance=args.distance)
+            angles = _Selection(args.azimuth, args.elevation, args.distance)
+            count = _export_csv(args.table, args.csv, angles, ring=args.ring)
             print(f"Saved {count} rows to {file_label(args.csv)}")
         elif args.frequency is None:
             _summary(args.table)
