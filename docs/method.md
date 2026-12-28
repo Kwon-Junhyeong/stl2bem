@@ -82,7 +82,7 @@ the total pressure satisfies (rigid body, Kirchhoff-Helmholtz representation):
 | inside the body | 0 = p_inc(x) - (M p)(x) |
 
 The CBIE alone is not uniquely solvable at the interior Dirichlet eigenfrequencies of the body (*irregular
-frequencies*; for a sphere of radius a: zeros of j_n(ka), first ka = π). **CHIEF** (Schenck 1968) appends the
+frequencies*; for a sphere of radius a: zeros of j_n(ka), first ka = π). **CHIEF** appends the
 interior equation at points inside the body; the over-determined system is solved in the least-squares sense.
 Candidate points are sampled uniformly in the bounding box. For separated
 closed shells, the solver uses individual boxes if their combined volume is
@@ -249,10 +249,11 @@ Flat triangles, constant pressure per element, collocation at the element centro
 
     ∂G/∂n_y = ∂G0/∂n_y + ∂(G - G0)/∂n_y ,     G0 = 1 / (4π r).
 
-* Static part, exactly: ∫_T ∂G0/∂n_y dS = -Ω/(4π), where Ω is the signed solid angle of triangle T seen from x
-  (Van Oosterom & Strackee 1983, tan(Ω/2) = a·(b×c) / (abc + (a·b)c + (a·c)b + (b·c)a) with a, b, c the vectors from
-  x to the vertices). This is the singular and near-singular part: neighboring elements at an edge, the two faces of
-  a thin plate and a receiver just above the surface are integrated exactly.
+* The static integral ∫_T ∂G0/∂n_y dS equals -Ω/(4π), where Ω is the signed solid angle
+  of triangle T seen from x. Let a, b and c point from x to the vertices and let A, B and C
+  be their lengths. Then tan(Ω/2) = aᵀ(b×c) / (ABC + (aᵀb)C + (aᵀc)B + (bᵀc)A).
+  This gives the exact static contribution for adjacent elements, opposite faces of a thin
+  plate and receivers just above the surface.
 * Radial derivative of the remainder: d/dr[(e^{-jkr} - 1)/(4π r)] = ((z - 1)e^z + 1)/(4π r²), z = -jkr, which tends to -k²/(8π) as
   r → 0 (a series is used for kr < 0.1). It is integrated with a symmetric 1-, 3- or 7-point triangle rule.
 * The self term (x at the centroid of its own flat element) is zero.
@@ -315,12 +316,12 @@ separation is comparable to the element size. Surface receivers accept `auto`, `
 
       p(x) ≈ ( [p_inc(x) − (M p)(x)] − Σ s_j p_j ) / (1 − S).
 
-  1 − S is the free term of the boundary integral equation at edges and corners (Seybert et al. 1985). Inside an
+  1 − S is the free term of the boundary integral equation at edges and corners. Inside an
   element, and on an edge or a vertex between elements of one flat face, S = ½ and this is the formula above. On an
   edge or a vertex of the body it is not: S = ¼ on a 90-degree convex edge and ⅛ at the vertex of a box, seen from
   1 nm above one face (the other faces are seen edge-on). The fractions are the limits for a vanishing height, from
-  the tangent cone of each triangle at x (the whole plane, a half-plane or a sector, Van Oosterom & Strackee for the
-  sector), so that a point inside an element gets exactly ½. At a shared edge
+  the tangent cone of each triangle at x (the whole plane, a half-plane or a sector),
+  so that a point inside an element gets exactly ½. At a shared edge
   or vertex, the solver splits this limiting S in proportion to the signed solid
   angles at the actual evaluation point. This accounts for rounding of the
   offset at large coordinates. `surface_receivers` returns the weights
@@ -411,8 +412,7 @@ plane-wave direction b costs O(N²) per direction. Instead, the transposed syste
 
 and every direction then costs y = c p_inc + W b, O(R N). With CHIEF rows (m > N) Aᴴ wᴴ = tᴴ has infinitely many
 solutions; W = t A⁺ is the minimum-norm one, the one in the range of A, which the QR and normal-equation formulas
-above return and which LSQR started from zero converges to. Otani and Ise precomputed this receiver operator for HRTFs
-from an explicit inverse, also with CHIEF points (2003), and later by a transposed solve of the square system (2006).
+above return and which LSQR started from zero converges to.
 Unlike reciprocity, no source is modelled at the receiver. This is the adjoint, or transposed, solve: R solves per
 frequency instead of D. It is chosen when there are fewer receivers than directions and the R×N rows fit the memory
 budget (`adjoint="auto"`, `--solve_per auto`); field maps with many points are solved per direction. Both give the
@@ -504,7 +504,7 @@ same discrete system without forming it. A = [½I + M; M_c] has m = N + N_c rows
 
 **Formulation.** Per direction x is the least-squares solution of A x = b. Per receiver the rows of W = t A⁺ are the
 minimum-norm solutions of Aᴴ w_r = t_rᴴ (A has full column rank, so the system is consistent, and (t A⁺)ᴴ =
-A (AᴴA)⁻¹ tᴴ lies in the range of A). Both are solved by LSQR (Paige & Saunders 1982), which needs only products
+A (AᴴA)⁻¹ tᴴ lies in the range of A). Both are solved by LSQR, which needs only products
 with A and Aᴴ. Without CHIEF rows, or by choice (below), the square CBIE C = ½I + M is solved by restarted GMRES
 instead. The equations are C x = b per direction and Cᴴ w_r = t_rᴴ per receiver.
 Within a block, the right-hand sides share each matrix product. GMRES drops
@@ -914,7 +914,7 @@ For positive wavenumbers k, the equation at each centroid is
 
 The usual coefficient −j/k grows without bound at low frequencies.
 It can amplify discretization errors even in double precision, especially
-for a nearby point source. For background see [Kreuzer (2024)](https://arxiv.org/abs/2405.10722).
+for a nearby point source.
 Here each closed surface has its own length L, the diameter of a sphere
 of the same area S. A large body then leaves the coefficient on a nearby
 small body unchanged. The solver uses the following rule on both sides
@@ -1162,21 +1162,3 @@ system includes extra unknowns near poles. If its order is J and
 the exterior wall and aperture together have E panels, the dense
 factorizations cost O(J³ + E³) per frequency. The exterior receiver
 solves and directional evaluation add O(E² R + R E D).
-
-## References
-
-* H. A. Schenck, "Improved integral formulation for acoustic radiation problems", J. Acoust. Soc. Am. 44(1), 1968.
-* C. C. Paige, M. A. Saunders, "LSQR: an algorithm for sparse linear equations and sparse least squares", ACM
-  Trans. Math. Softw. 8(1), 1982.
-* A. Van Oosterom, J. Strackee, "The solid angle of a plane triangle", IEEE Trans. Biomed. Eng. 30(2), 1983.
-* D. A. Dunavant, "High degree efficient symmetrical Gaussian quadrature rules for the triangle",
-  Int. J. Numer. Meth. Eng. 21, 1985.
-* A. F. Seybert, B. Soenarko, F. J. Rizzo, D. J. Shippy, "An advanced computational method for radiation and
-  scattering of acoustic waves in three dimensions", J. Acoust. Soc. Am. 77(2), 1985.
-* M. Otani, S. Ise, "A fast calculation method of the head-related transfer functions for multiple source points based
-  on the boundary element method", Acoust. Sci. Technol. 24(5), 2003.
-* M. Otani, S. Ise, "Fast calculation system specialized for head-related transfer function based on boundary element
-  method", J. Acoust. Soc. Am. 119(5), 2006.
-* C. Ericson, *Real-Time Collision Detection*, 2005 (closest point on a triangle).
-* J. H. DiBiase, "A high-accuracy, low-latency technique for talker localization in reverberant environments using
-  microphone arrays", PhD thesis, Brown University, 2000 (SRP-PHAT).
