@@ -250,6 +250,133 @@ def test_projection_in_a_recess_between_two_faces():
     np.testing.assert_allclose(rows[1].delta, [0., -.004, 0.], atol=1e-15)
 
 
+def test_rotated_concave_edge_far_from_origin(tmp_path):
+    from scipy.spatial.transform import Rotation
+    from stl2bem import surface_receivers
+    from stl2bem.chief import points_inside
+
+    v, t = _l_block(1)
+    rotation = Rotation.from_rotvec([.618, .212, .114]).as_matrix()
+    shift = np.array([1e6, 7e5, 2.5e5])
+    points = np.array([[0., 0., .0123], [0., 0., .06], [-.1, -.1, .06]]) @ rotation
+    grid = np.array([[.6, .48, -.64], [.8, 0., .6]])
+    tables = []
+    for i, offset in enumerate((np.zeros(3), shift)):
+        mesh = mesh_from_arrays(v @ rotation + offset, t)
+        pos, weights, _ = surface_receivers(points + offset, mesh, verbose=False)
+        assert not points_inside(pos, mesh.verts, mesh.tris, use_gpu=False).any()
+        totals = weights[1].sum(axis=1)
+        np.testing.assert_allclose(totals/(1 + totals), [.75, .375, .125], atol=1e-7)
+        path = tmp_path / f"rotated{i}.h5"
+        solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                    [58 * 343 / (2*np.pi)], grid, path, receivers=pos, receiver_elements=weights,
+                    use_chief=False, backend="numpy", adjoint=True, precision="double",
+                    verbose=False)
+        tables.append(load_table(path).p[:, :, 0])
+    reference = tables[0] * np.exp(58j * (grid @ shift))
+    np.testing.assert_allclose(tables[1], reference, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("divisions, limits", [(4, ()), (1, (.3,)), (1, (.12, .06))])
+def test_surface_contacts_after_binary_stl_rounding(tmp_path, divisions, limits):
+    from scipy.spatial import cKDTree
+    from scipy.spatial.transform import Rotation
+    from stl2bem import build_mesh, surface_receivers, write_stl
+    from stl2bem.prep import refine_mesh
+
+    v, t = box(.2, .1, .05, divisions)
+    rotation = Rotation.from_rotvec([.618, .212, .114]).as_matrix()
+    cad = v @ rotation + [.15, .05, 1.5]
+    faces = np.vstack(([0, 0, 0], t)) if limits else t
+    path = write_stl(tmp_path / "body.stl", cad[faces] * 1000)
+    m = build_mesh(path, "mm", recenter="bbox", verbose=False)
+    cad -= m.info["origin_shift"]
+    stored = m.verts[cKDTree(m.verts).query(cad)[1]]
+    edges = np.unique(np.sort(np.vstack([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), 1), axis=0)
+
+    def locations(p):
+        return np.vstack((p, .73 * p[edges[:, 0]] + .27 * p[edges[:, 1]]))
+
+    mic = np.vstack((locations(cad), locations(stored)))
+    for limit in limits:
+        m = refine_mesh(m, limit)
+    rec, weights, _ = surface_receivers(mic, m, verbose=False)
+    out = tmp_path / "contacts.h5"
+    solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [1100., 3100.],
+                np.eye(3), out, receivers=rec, receiver_elements=weights,
+                use_chief=False, backend="numpy", precision="double", verbose=False)
+    actual, expected = np.split(load_table(out).p, 2)
+    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-3)
+
+
+@pytest.mark.parametrize("resolve_seams", [False, True])
+def test_refined_stl_contacts_across_a_gap(tmp_path, resolve_seams):
+    from stl2bem import build_mesh, surface_receivers, write_stl
+    from stl2bem.prep import refine_mesh
+
+    gap = np.spacing(np.float32(10.))
+    v, t = box(.125, .125, .125, 1, center=(10., 10., 10.))
+    faces = np.vstack((v[t], v[t] + [0., 0., .125 + gap]))
+    path = write_stl(tmp_path / "gap.stl", faces)
+    m = build_mesh(path, "m", verbose=False)
+    m = refine_mesh(refine_mesh(m, .1), .048)
+    m = refine_mesh(m, .048)
+    # Points close to a new midpoint and a new edge on the lower box.
+    points = np.array([[1e-7, .0625, .0625], [.021, 1e-7, .0625],
+                       [.03125, .03125, .0625 + .4 * gap], [.03125, .03125, .0625 + .6 * gap]])
+    points += 10. - m.info["origin_shift"]
+    rec, (idx, weights), _ = surface_receivers(points, m, verbose=False,
+                                               resolve_seams=resolve_seams)
+    np.testing.assert_allclose(rec[:, :2], points[:, :2], atol=1e-14, rtol=0)
+    np.testing.assert_allclose(weights.sum(1), [1/3, 1., 1., 1.])
+    lower = m.source_triangle_indices[idx] < len(t)
+    assert lower[:3].all() and not lower[3].any()
+    with pytest.raises(ValueError, match="surface offset reaches"):
+        surface_receivers(points[2:], m, offset=2 * gap, verbose=False)
+
+
+def test_concave_vertex_after_binary_stl_rounding():
+    from scipy.spatial.transform import Rotation
+    from stl2bem import surface_receivers
+
+    v, t = _l_block(2)
+    j = np.argmin(np.linalg.norm(v - [0., 0., .012], axis=1))
+    rotation = Rotation.from_rotvec([.618, .212, .114]).as_matrix()
+    stored = (v @ rotation * 1000).astype(np.float32).astype(float) * .001
+    m = mesh_from_arrays(stored, t)
+    x, (_, weights), _ = surface_receivers(stored[[j]], m, verbose=False)
+    np.testing.assert_allclose(weights.sum(), 3., atol=1e-6)
+    ray = (x[0] - stored[j]) @ rotation.T
+    np.testing.assert_allclose(ray, np.array([1., 1., 0.]) * 1e-9 / np.sqrt(2), atol=1e-15)
+
+
+def test_surface_offset_crossing_a_gap():
+    from stl2bem import surface_receivers
+
+    v, t = box(.2, .1, .05, 2)
+    m = mesh_from_arrays(np.vstack([v, v + [0., 0., .05005]]), np.vstack([t, t + len(v)]))
+    point = [[.0234, .0187, .025]]
+    x, _, _ = surface_receivers(point, m, verbose=False)
+    assert .025 < x[0, 2] < .02505
+    for offset in (50e-6, 60e-6, .06):
+        with pytest.raises(ValueError, match="surface offset reaches"):
+            surface_receivers(point, m, offset=offset, verbose=False)
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_zero_weight_does_not_change_the_receiver_operator(tmp_path, adjoint):
+    m = mesh_from_arrays(*box(.2, .1, .05, 4))
+    p = []
+    for indices, weights in (([[33]], [[1.]]), ([[33, 0]], [[1., 0.]])):
+        path = tmp_path / f"weights{len(p)}.h5"
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [3100.],
+                    np.eye(3), path, receivers=m.centroids[[33]] + 1e-9 * m.normals[[33]],
+                    receiver_elements=(indices, weights), adjoint=adjoint,
+                    use_chief=False, backend="numpy", precision="double", verbose=False)
+        p.append(load_table(path).p)
+    np.testing.assert_array_equal(*p)
+
+
 def test_surface_receivers_on_a_concave_edge_and_vertex():
     """On a concave edge the evaluation point along the normal of one face would lie on the other
     face; it moves along the bisector of the open side instead, and S is the interior solid-angle
@@ -331,6 +458,18 @@ def test_surface_centroid_with_impedance(tmp_path, solver):
     np.testing.assert_allclose(surface, load_table(path).p, atol=1e-6, rtol=0)
 
 
+@pytest.mark.parametrize("gap, expected", [(.00035, "0.35"), (.00030000001, "0.30000001")])
+def test_snap_distance_precision(gap, expected):
+    from stl2bem import map_to_elements
+
+    mesh = mesh_from_arrays(*box(.1, .1, .1, 1))
+    target = mesh.centroids[0] + gap * mesh.normals[0]
+    with pytest.raises(ValueError) as error:
+        map_to_elements(target, mesh, max_dist=.0003, verbose=False)
+    message = str(error.value)
+    assert f"{expected} mm from the closest free element centroid (limit 0.3 mm)" in message
+
+
 def test_surface_receiver_limits(tmp_path):
     from stl2bem import surface_receivers
     from stl2bem.panels import auto_panel_targets, map_to_elements
@@ -346,6 +485,10 @@ def test_surface_receiver_limits(tmp_path):
     assert len(np.unique(auto_panel_targets(m, n=12), axis=0)) == 12
     with pytest.raises(ValueError, match="distinct"):
         map_to_elements(np.vstack([m.centroids, [.05, .049, .049]]), m, max_dist=.001)
+    for project in (map_to_elements, project_to_surface, surface_receivers):
+        with pytest.raises(ValueError, match="receiver 1") as error:
+            project([m.centroids[0], [.7, .2, 0]], m, verbose=False)
+        assert "CAD" not in str(error.value)
     rec, weights, _ = surface_receivers(m.centroids[:1], m, verbose=False)
     with pytest.raises(ValueError, match="analytic"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [200.], np.eye(3),
