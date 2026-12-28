@@ -646,12 +646,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if formulation != "chief":
             raise ValueError("solver='iterative' solves the CHIEF formulation (or the CBIE alone), "
                              "not Burton-Miller")
-        maxiter = 1000 if maxiter is None else int(maxiter)
+        maxiter = 1000 if maxiter is None else positive_count(maxiter, "maxiter")
         if krylov not in ("auto", "lsqr", "gmres"):
             raise ValueError(f"unknown krylov {krylov!r} (auto, lsqr or gmres)")
-        if not (0 < float(tol) < 1) or maxiter < 1:
-            raise ValueError(f"tol must lie in (0, 1) and maxiter be positive, not tol={tol!r}, "
-                             f"maxiter={maxiter!r}")
+        if not 0 < float(tol) < 1:
+            raise ValueError(f"tol must lie in (0, 1), got {tol!r}")
     bm = formulation == "burton-miller"
     if bm:
         use_chief = False  # Burton-Miller needs no interior points
@@ -751,7 +750,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             if r_idx.dtype.kind not in "iu" or (r_idx < 0).any() or (r_idx >= N).any():
                 raise ValueError(f"receiver_elements out of range [0, {N})")
             r_idx = r_idx.astype(np.int64, copy=False)
-            # 1 / (1 - S): 2 on a face, more on an edge or a vertex
+            # The exterior solid angle sets the scale at edges and vertices.
             r_scale = 1.0 + r_w.sum(axis=1)
             if not np.all(np.isfinite(r_scale)) or (r_scale < 1).any():
                 raise ValueError("receiver_elements: the weights of a receiver must be finite with "

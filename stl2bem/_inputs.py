@@ -300,10 +300,10 @@ def workspace_mb(value):
 def positive_count(value, name):
     """Require a positive integer number of points or columns."""
     try:
-        count = operator.index(value)
+        count = 0 if isinstance(value, (bool, np.bool_)) else operator.index(value)
     except TypeError:
         count = 0
-    if count <= 0 or isinstance(value, (bool, np.bool_)):
+    if count <= 0:
         raise ValueError(f"{name} must be a positive integer")
     return count
 
