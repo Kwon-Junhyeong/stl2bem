@@ -169,10 +169,15 @@ def _read_geometry(f, positions):
         positions = positions - origin
         if nc:
             interior = (interior - origin).astype(real)
-    check = np.float64 if wide else np.float32
+    # Older tables can store the axes at lower precision than the saved rows.
+    axis = f["positions"] if "positions" in f else f["centroids"]
+    check = np.float64 if real == np.float64 and axis.dtype.itemsize == 8 else np.float32
+    point_type = check
+    if nc and f["chief_points"].dtype.itemsize == 4:
+        point_type = np.float32
     if (len(pts) != n + nc or scale.shape != (r,) or not np.isfinite(scale).all()
             or not np.array_equal(rec.astype(check), positions.astype(check))
-            or (nc and not np.array_equal(pts[n:].astype(check), interior.astype(check)))
+            or (nc and not np.array_equal(pts[n:].astype(point_type), interior.astype(point_type)))
             or (bm and (nc or len(normals) != n))):
         raise ValueError("invalid adjoint geometry")
     lengths = _saved_lengths(f, g, n)
