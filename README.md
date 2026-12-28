@@ -92,7 +92,7 @@ The level is higher at microphone 1 at 90° and at microphone 4 at 270°.
 
 - [Command line and Python](https://github.com/Kwon-Junhyeong/stl2bem/blob/85558142dceeaff8e6892964415b8459695742e3/docs/usage.md) and [examples for arrays and cavities][models]
 - [Boundary element method](https://github.com/Kwon-Junhyeong/stl2bem/blob/85558142dceeaff8e6892964415b8459695742e3/docs/method.md) and [performance benchmarks](https://github.com/Kwon-Junhyeong/stl2bem/blob/85558142dceeaff8e6892964415b8459695742e3/docs/validation.md#performance)
-- [Tests](https://github.com/Kwon-Junhyeong/stl2bem/tree/85558142dceeaff8e6892964415b8459695742e3/tests) and [changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/85558142dceeaff8e6892964415b8459695742e3/CHANGELOG.md)
+- [Tests](https://github.com/Kwon-Junhyeong/stl2bem/tree/a107144258733bc1d02596b3402bf94c0f006cca/tests) and [changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/85558142dceeaff8e6892964415b8459695742e3/CHANGELOG.md)
 
 ## Citation
 
