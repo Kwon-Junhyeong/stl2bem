@@ -16,8 +16,8 @@ from typing import NamedTuple
 
 import numpy as np
 
-from ._cost import gmres_restart
-from .kernels import (_dynamic_factor, _near_blocks, _near_radii, add_single_layer,
+from ._cost import gmres_columns, gmres_long_cycle, gmres_restart, gmres_tolerance
+from .kernels import (_dynamic_factor, _near_blocks, _near_radii, _static_angle, add_single_layer,
                       double_layer, single_layer_pairs)
 
 # near-field radius of the preconditioner, in mean element edges
@@ -26,6 +26,9 @@ NEARFIELD_RADIUS = 2.0
 ILU_DROP_TOL = 1e-3
 ILU_FILL_FACTOR = 1.0
 ILU_ORDERING = "MMD_AT_PLUS_A"
+# A diagonal CBIE preconditioner multiplies a vector by two on inversion.
+ILU_GAIN_LIMIT = 4.
+GAP_ILU_CUTOFF = 1e-2
 # krylov="auto" uses GMRES when at least this fraction of the elements lies in thin walls,
 THIN_FRACTION = 0.25
 # unless the probe solution of GMRES misses the CHIEF rows by more than this (a resonance),
@@ -171,7 +174,7 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
     adjoint : bool
         Multiply by A^H.
     budget_mb : float
-        Memory for the tiles of rows on the CPU [MB]; a tile takes about half of it.
+        Memory for the tiles of rows on the CPU [MiB]; a tile takes about half of it.
     fused : bool
         Use the compiled kernels: CUDA on the GPU, Numba on the CPU if it is installed (analytic
         integration). False uses tiles of rows assembled by ``kernels.double_layer``.
@@ -205,10 +208,15 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
             if corrections is None:
                 corrections = _near_blocks(x, el, n_self)
             for rows, block in corrections:
+                if not block.host.nnz:
+                    continue
+                delta = block.apply(X[rows] if adjoint else X, adjoint)
+                delta *= k ** 2
                 if adjoint:
-                    out += k ** 2 * block.apply(X[rows], True)
+                    out += delta
                 else:
-                    out[rows] += k ** 2 * block.apply(X, False)
+                    out[rows] += delta
+                del delta
         return out
     if integration not in ("analytic", "centroid"):
         raise ValueError(f"unknown integration {integration!r}")
@@ -237,6 +245,7 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
                     k, x, el, X, n_self=n_self, diag=diag, adjoint=adjoint, budget_mb=budget_mb,
                     layer=arrays)
     out = xp.zeros((N if adjoint else T, m), dtype=cdtype)
+    conjugate_rhs = adjoint and m < N
     rows = int(max(8, min(T, budget_mb * 2 ** 20 / 2 // max(1, N * np.dtype(cdtype).itemsize))))
     for t0 in range(0, T, rows):
         t1 = min(T, t0 + rows)
@@ -246,11 +255,16 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
             blk[idx - t0, idx] = diag
         if coefficient is not None:
             add_single_layer(blk, k, x[t0:t1], el, coefficient, budget_mb / 2)
-        if adjoint:
-            out += blk.conj().T @ X[t0:t1]
+        if conjugate_rhs:
+            out += blk.T @ X[t0:t1].conj()
+        elif adjoint:
+            xp.conjugate(blk, out=blk)
+            out += blk.T @ X[t0:t1]
         else:
             out[t0:t1] = blk @ X
         del blk
+    if conjugate_rhs:
+        xp.conjugate(out, out=out)
     return out
 
 
@@ -323,7 +337,8 @@ def pair_entries(k: float, el, rows, cols, cdtype, integration: str = "analytic"
             la, lb, lc = (xp.sqrt((u * u).sum(-1)) for u in (a, b, c))
             trip = (a * el.n2[j]).sum(-1)
             den = la * lb * lc + (a * b).sum(-1) * lc + (a * c).sum(-1) * lb + (b * c).sum(-1) * la
-            val = (xp.arctan2(trip, den) / two_pi).astype(cdtype)
+            angle = _static_angle(xp, trip, den, la, lb, lc)
+            val = (angle / two_pi).astype(cdtype)
             nrm = el.normals[j]
             for q, w in enumerate(el.qw):
                 R = x - el.qp[q][j]
@@ -379,6 +394,10 @@ class NearFieldILU:
         Settings of ``spilu``.
     coefficient : complex or ndarray, optional
         Single-layer multiplier jk beta for each source, including its self integral.
+    shift : complex, optional
+        Diagonal shift for the sparse preconditioner only.
+    cutoff : float, optional
+        Omit small off-diagonal entries before factoring a rigid near field.
 
     Attributes
     ----------
@@ -391,17 +410,26 @@ class NearFieldILU:
     """
 
     def __init__(self, k, el, pairs, cdtype, integration="analytic", drop_tol=ILU_DROP_TOL,
-                 fill_factor=ILU_FILL_FACTOR, ordering=ILU_ORDERING, coefficient=None):
+                 fill_factor=ILU_FILL_FACTOR, ordering=ILU_ORDERING, coefficient=None, *,
+                 shift=0., cutoff=0.):
         import scipy.sparse as sp
         import scipy.sparse.linalg as spla
         t0 = time.perf_counter()
         N = el.n
         rows, cols = pairs
         vals = pair_entries(k, el, rows, cols, cdtype, integration).astype(np.complex128)
+        if cutoff:
+            if coefficient is not None:
+                raise ValueError("ILU cutoff requires a rigid boundary")
+            keep = np.abs(vals) > cutoff
+            # Spend the freed storage on fill during elimination.
+            fill_factor = min(4., (N + len(vals)) / (N + int(keep.sum())))
+            rows, cols, vals = rows[keep], cols[keep], vals[keep]
+            del keep
         diag = np.arange(N)
         rows = np.concatenate([diag, rows])
         cols = np.concatenate([diag, cols])
-        vals = np.concatenate([np.full(N, 0.5, np.complex128), vals])
+        vals = np.concatenate([np.full(N, 0.5 + shift, np.complex128), vals])
         if coefficient is not None:
             d = np.broadcast_to(coefficient, (N,))
             active = d[cols] != 0
@@ -415,6 +443,14 @@ class NearFieldILU:
         self.fill = (self.ilu.L.nnz + self.ilu.U.nnz) / max(S.nnz, 1)
         self.bk = el.bk
         self.seconds = time.perf_counter() - t0
+
+    def inverse_gain(self):
+        """Largest amplification of two fixed sign vectors by the sparse inverse."""
+        n = self.ilu.shape[0]
+        signs = np.random.default_rng(0).choice([-1., 1.], size=(2, n))
+        with _one_blas_thread():
+            x = self.ilu.solve(signs.T.astype(np.complex128))
+        return float(_column_norms(x, np).max() / math.sqrt(n))
 
     def _solve(self, V, trans):
         # in blocks of 8 columns: the solve of SuperLU slows down by orders of magnitude for many
@@ -467,7 +503,27 @@ class _LSQRState(NamedTuple):
 _adjoint_checkpoint = ContextVar("adjoint_checkpoint", default=None)
 
 
-def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp, *, checkpoint=None):
+def _column_norms(a, xp, *, allow_nonfinite=False):
+    """Return column norms on the host, including zeros for empty right-hand sides."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        lengths = xp.linalg.norm(a, axis=0)
+        norms = lengths if xp is np else xp.asnumpy(lengths)
+        # Squaring a finite entry can underflow or overflow before the square root.
+        retry = (norms < np.sqrt(np.finfo(norms.dtype).tiny)) | np.isinf(norms)
+        if len(a) and retry.any():
+            cols = a[:, xp.asarray(retry)]
+            peak = xp.max(xp.abs(cols), axis=0)
+            scale = xp.where((peak > 0) & xp.isfinite(peak), peak, 1.)
+            lengths = scale * xp.linalg.norm(cols / scale, axis=0)
+            norms[retry] = lengths if xp is np else xp.asnumpy(lengths)
+    if not allow_nonfinite and not np.isfinite(norms).all():
+        raise FloatingPointError("nonfinite column norm in iterative solve")
+    return np.asarray(norms, np.float64)
+
+
+def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp, *,
+         checkpoint=None, pair=None, pair_h=None, preimage=None, initial_norm=None,
+         accept=None):
     """LSQR for the columns of a block of right-hand sides, in lockstep.
 
     Parameters
@@ -492,6 +548,16 @@ def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp, *,
         ``numpy`` or ``cupy``.
     checkpoint : optional
         Restore a recurrence or suspend it between iterations.
+    pair, pair_h : callable, optional
+        A paired step for B followed by B^H, or B^H followed by B. It returns the
+        normalized first vector, its column norms and the product with the second
+        operator. The reverse order uses the next iteration's first product.
+    preimage : array, optional
+        For a consistent system, also return y with x = B^H y in this array.
+    initial_norm : ndarray, optional
+        Norms of the original right-hand sides when solving a correction.
+    accept : callable, optional
+        Check candidate columns against the original equations before stopping.
 
     Returns
     -------
@@ -506,33 +572,63 @@ def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp, *,
     k = b.shape[1]
     b = xp.asarray(b, dtype=np.complex128)
 
-    def colnorm(a):
-        return np.asarray(xp.asnumpy(xp.linalg.norm(a, axis=0)) if xp is not np
-                          else np.linalg.norm(a, axis=0), np.float64)
-
     def scale(a, s):  # a / s per column, s = 0 left alone
         return a / xp.asarray(np.where(s > 0, s, 1.0))[None, :]
 
+    if pair is not None and pair_h is not None:
+        raise ValueError("only one product order can be paired")
+    if preimage is not None or initial_norm is not None:
+        if not consistent or checkpoint is not None:
+            raise ValueError("initial guesses require a consistent solve without checkpoints")
+    if checkpoint is not None:
+        pair = pair_h = None
+    ahead = None
     state = None if checkpoint is None else checkpoint.restore(b, n, xp)
     if state is None:
-        beta = colnorm(b)
+        beta = _column_norms(b, xp)
         u = scale(b, beta)
-        v = op_h(u)
-        products = 1
-        alpha = colnorm(v)
-        v = scale(v, alpha)
+        if pair_h is None:
+            v = op_h(u)
+            products = 1
+            alpha = _column_norms(v, xp)
+            v = scale(v, alpha)
+        else:
+            v, alpha, ahead = pair_h(u, None, None)
+            products = 2
         w = v.copy()
         x = xp.zeros((n, k), dtype=np.complex128)
         phibar, rhobar = beta.copy(), alpha.copy()
-        norm0 = beta.copy() if consistent else alpha * beta
+        with np.errstate(over="raise", invalid="raise"):
+            norm0 = beta.copy() if consistent else alpha * beta
         res = np.where(norm0 > 0, 1.0, 0.0)
         its = np.zeros(k, np.int64)
-        active = norm0 > 0
+        active = (norm0 > 0) & (alpha > 0)
+        if initial_norm is not None:
+            norm0 = initial_norm
+            res = np.divide(beta, norm0, out=np.zeros_like(beta), where=norm0 > 0)
+            if accept is not None:
+                close = np.flatnonzero(active & (res <= tol))
+                if close.size:
+                    active[close] = ~accept(x, close)
+            else:
+                active &= res > tol
+        if preimage is not None:
+            # v = B^H source, w = B^H direction. Both use the same rotations as x.
+            source = scale(u, alpha)
+            direction = source.copy()
+            preimage.fill(0)
     else:
         x, u, v, w, alpha, phibar, rhobar, norm0, res, its, active = state
         products = 1 + 2 * int(its.max())
         del state
-    for _ in range(products // 2, int(maxiter)):
+    def update_active(columns, residual, rho):
+        res[columns] = residual
+        finished = residual <= tol
+        if accept is not None and finished.any():
+            finished[finished] = accept(x, columns[finished])
+        active[columns[finished | (rho == 0)]] = False
+
+    for iteration in range(int(its.max(initial=0)), int(maxiter)):
         act = np.nonzero(active)[0]
         if len(act) == 0:
             break
@@ -540,31 +636,75 @@ def lsqr(op, op_h, b, n: int, tol: float, maxiter: int, consistent: bool, xp, *,
             checkpoint.pause(_LSQRState(x, u, v, w, alpha, phibar, rhobar, norm0, res, its, active))
         sel = slice(None) if len(act) == k else xp.asarray(act)
         al, ph, rb = alpha[act], phibar[act], rhobar[act]
-        ua = op(v[:, sel]) - xp.asarray(al)[None, :] * u[:, sel]
-        be = colnorm(ua)
-        ua = scale(ua, be)
-        va = op_h(ua) - xp.asarray(be)[None, :] * v[:, sel]
-        al = colnorm(va)
-        va = scale(va, al)
-        products += 2
+        if pair is not None:
+            ua, be, reverse = pair(v[:, sel], u[:, sel], al)
+        else:
+            first = op(v[:, sel]) if ahead is None else ahead[:, sel]
+            ua = first - xp.asarray(al)[None, :] * u[:, sel]
+            be = _column_norms(ua, xp)
+            ua = scale(ua, be)
+            del first
         rho = np.hypot(rb, be)
         rho_s = np.where(rho > 0, rho, 1.0)
         c, s = rb / rho_s, be / rho_s
-        theta = s * al
-        phi = c * ph
-        phibar[act], rhobar[act], alpha[act] = s * ph, -c * al, al
+        step = xp.asarray(c * ph / rho_s)[None, :]
         wa = w[:, sel]
-        x[:, sel] += xp.asarray(phi / rho_s)[None, :] * wa
-        w[:, sel] = va - xp.asarray(theta / rho_s)[None, :] * wa
-        u[:, sel], v[:, sel] = ua, va
+        x[:, sel] += step * wa
+        if preimage is not None:
+            old = direction[:, sel]
+            preimage[:, sel] += step * old
         its[act] += 1
-        r = s * ph / norm0[act] if consistent else s * ph * al * np.abs(c) / norm0[act]
-        res[act] = r
-        active[act[r <= tol]] = False
+        if consistent:
+            # The residual and solution are available before the next basis vector.
+            r = np.where(rho > 0, s * ph / norm0[act], np.abs(ph) / norm0[act])
+            update_active(act, r, rho)
+            if not active.any() or iteration + 1 == maxiter:
+                if pair_h is None:
+                    products += 1 if pair is None else 2
+                break
+        if pair_h is not None:
+            va, al, ahead[:, sel] = pair_h(ua, v[:, sel], be)
+        else:
+            if pair is None:
+                reverse = op_h(ua)
+            va = reverse - xp.asarray(be)[None, :] * v[:, sel]
+            del reverse
+            al = _column_norms(va, xp)
+            va = scale(va, al)
+        products += 2
+        phibar[act], rhobar[act], alpha[act] = s * ph, -c * al, al
+        turn = xp.asarray(s * al / rho_s)[None, :]
+        w[:, sel] = va - turn * wa
+        if preimage is not None:
+            src = scale(ua - xp.asarray(be)[None, :] * source[:, sel], al)
+            direction[:, sel] = src - turn * old
+            source[:, sel] = src
+            del src, old
+        u[:, sel], v[:, sel] = ua, va
+        if not consistent:
+            r = s * ph * al * np.abs(c) / norm0[act]
+            update_active(act, r, rho)
     return x, its, res, products
 
 
-def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None):
+def _orthogonalize(basis, w, xp):
+    """Apply two Gram-Schmidt passes to each column and its Arnoldi basis."""
+    if xp is not np:
+        from .cuda_kernels import gmres_orthogonalize
+        return gmres_orthogonalize(basis, w)
+    # The norm check after both passes can reject a nonfinite inner product
+    # and repeat the cycle in full precision.
+    with _one_blas_thread(), np.errstate(over="ignore", invalid="ignore"):
+        for step in range(2):
+            h = (basis @ w.T[:, :, None].conj()).conj()
+            w -= (h.transpose(0, 2, 1) @ basis)[:, 0].T
+            total = h if step == 0 else total + h
+    return w, total[:, :, 0].T
+
+
+def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None, basis_mb=None,
+          x0=None, right=None, check_roundoff=False, spent=None, accepted=None,
+          initial_limit=1.):
     """Restarted GMRES for the columns of a block of right-hand sides, in lockstep.
 
     The Arnoldi process uses classical Gram-Schmidt with one reorthogonalization, and the complex
@@ -589,6 +729,23 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None):
         ``numpy`` or ``cupy``.
     inner : callable, optional
         Approximate product for Arnoldi steps. The residual always uses `op`.
+    basis_mb : float, optional
+        If a restart reduces the residual too slowly, use fewer columns and
+        a longer cycle within this budget. The iteration limit stays per column.
+    x0 : array, optional
+        Initial solution. A column starts from zero if its residual does not improve.
+    right : callable, optional
+        Apply the inverse right preconditioner to basis vectors and corrections.
+        In this case `op` applies the original matrix and `inner` includes the inverse.
+    check_roundoff : bool, optional
+        Return a column for refinement after two consecutive cycles with
+        estimated convergence and a larger measured residual.
+    spent : ndarray of int, optional
+        Iterations already spent on each column, counted toward `maxiter`.
+    accepted : ndarray of bool, optional
+        Output mask for initial columns used in the solve.
+    initial_limit : float, optional
+        Reject initial relative residuals at or above this value.
 
     Returns
     -------
@@ -603,58 +760,81 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None):
     n, k = b.shape
     b = xp.asarray(b, dtype=np.complex128)
 
-    def colnorm(a):
-        return np.asarray(xp.asnumpy(xp.linalg.norm(a, axis=0)) if xp is not np
-                          else np.linalg.norm(a, axis=0), np.float64)
-
-    def host(a):
-        return xp.asnumpy(a) if xp is not np else a
-
-    bnorm = colnorm(b)
-    x = xp.zeros((n, k), dtype=np.complex128)
-    r = b.copy()
-    beta = bnorm.copy()
-    res = np.where(bnorm > 0, 1.0, 0.0)
-    its = np.zeros(k, np.int64)
+    bnorm = _column_norms(b, xp)
     products = 0
-    active = bnorm > 0
-    m = max(1, int(restart))
+    if accepted is not None:
+        accepted.fill(False)
+    if x0 is None:
+        x = xp.zeros((n, k), dtype=np.complex128)
+        r = b.copy()
+        beta = bnorm.copy()
+    else:
+        x = xp.array(x0, dtype=np.complex128, copy=True, order="C")
+        if x.shape != b.shape:
+            raise ValueError("initial solution must have the same shape as the right-hand sides")
+        with np.errstate(over="ignore", invalid="ignore"):
+            r = b - op(x)
+        products = 1
+        beta = _column_norms(r, xp, allow_nonfinite=True)
+        reject = ~np.isfinite(beta) | (beta >= initial_limit * bnorm)
+        if accepted is not None:
+            accepted[:] = ~reject
+        if reject.any():
+            columns = xp.asarray(reject)
+            x[:, columns] = 0.
+            r[:, columns] = b[:, columns]
+            beta[reject] = bnorm[reject]
+    res = beta / np.where(bnorm > 0, bnorm, 1.)
+    its = np.zeros(k, np.int64) if spent is None else spent.copy()
+    active = (res > tol) & (its < maxiter)
+    if check_roundoff:
+        missed = np.zeros(k, bool)
+    restart = max(1, int(restart))
+    width = k
     while active.any():
-        act = np.nonzero(active)[0]
+        act = np.nonzero(active)[0][:width]
         a = len(act)
+        m = min(restart, maxiter - int(its[act].min()))
         sel = slice(None) if a == k else xp.asarray(act)
-        V = xp.empty((m + 1, n, a), dtype=np.complex128)
-        V[0] = r[:, sel] / xp.asarray(beta[act])[None, :]
+        V = xp.empty((a, m + 1, n), dtype=np.complex128)
+        V[:, 0] = (r[:, sel] / xp.asarray(beta[act])[None, :]).T
         H = np.zeros((m + 1, m, a), np.complex128)
         cs, sn = np.zeros((m, a)), np.zeros((m, a), np.complex128)
         g = np.zeros((m + 1, a), np.complex128)
         g[0] = beta[act]
         steps = np.zeros(a, np.int64)  # Arnoldi steps each column uses
         alive = np.ones(a, bool)
+        if check_roundoff:
+            estimated = np.zeros(a, bool)
         budget = np.minimum(m, maxiter - its[act])
-        target = tol if inner is None else np.maximum(tol, 1e-4 * res[act])
+        exact = inner is None
+        target = tol if exact else np.maximum(tol, 1e-4 * res[act])
         for j in range(m):
             if not alive.any():
                 break
-            w = op(V[j]) if inner is None else inner(V[j])
+            v = V[:, j].T.copy(order="C")
+            if inner is None:
+                w = op(v if right is None else right(v))
+            else:
+                w = inner(v)
+            del v
             products += 1
-            for _ in range(2):  # classical Gram-Schmidt, twice
-                h = xp.einsum("inc,nc->ic", V[:j + 1].conj(), w)
-                w -= xp.einsum("inc,ic->nc", V[:j + 1], h)
-                H[:j + 1, j] += host(h)
-            hn = colnorm(w)
+            w, H[:j + 1, j] = _orthogonalize(V[:, :j + 1], w, xp)
+            hn = _column_norms(w, xp, allow_nonfinite=inner is not None)
             if inner is not None and not np.isfinite(hn).all():
                 its[act[alive]] += 1
                 steps.fill(0)
+                del w
                 break
             H[j + 1, j] = hn
-            V[j + 1] = w / xp.asarray(np.where(hn > 0, hn, 1.0))[None, :]
+            V[:, j + 1] = (w / xp.asarray(np.where(hn > 0, hn, 1.0))[None, :]).T
+            del w
             for i in range(j):  # previous rotations
                 t1 = cs[i] * H[i, j] + sn[i] * H[i + 1, j]
                 H[i + 1, j] = -np.conj(sn[i]) * H[i, j] + cs[i] * H[i + 1, j]
                 H[i, j] = t1
             aa, bb = H[j, j].copy(), H[j + 1, j].copy()
-            rho = np.sqrt(np.abs(aa) ** 2 + np.abs(bb) ** 2)
+            rho = np.hypot(np.abs(aa), np.abs(bb))
             rho_s = np.where(rho > 0, rho, 1.0)
             zero = np.abs(aa) == 0
             c_ = np.where(zero, 0.0, np.abs(aa) / rho_s)
@@ -668,6 +848,8 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None):
             steps[alive] = j + 1
             its[act[alive]] += 1
             est = np.abs(g[j + 1]) / bnorm[act]
+            if check_roundoff:
+                estimated |= alive & (est <= tol)
             alive &= ~((est <= target) | (steps >= budget) | (hn == 0))
         upd = xp.zeros((n, a), dtype=np.complex128)
         for c in range(a):  # x += V y with R y = g, per column
@@ -681,13 +863,14 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None):
                     continue
                 if inner is not None and not np.isfinite(y).all():
                     continue
-                upd[:, c] = xp.einsum("in,i->n", V[:jc, :, c], xp.asarray(y))
+                upd[:, c] = xp.asarray(y) @ V[c, :jc]
         del V
-        candidate = upd
+        candidate = upd if right is None else right(upd)
+        del upd
         candidate += x[:, sel]
         residual = b[:, sel] - op(candidate)
         products += 1
-        norms = colnorm(residual)
+        norms = _column_norms(residual, xp, allow_nonfinite=inner is not None)
         if inner is not None:
             # Keep only improvements and switch to full precision on stagnation.
             reject = ~np.isfinite(norms) | (norms >= beta[act])
@@ -699,10 +882,90 @@ def gmres(op, b, tol: float, maxiter: int, restart: int, xp, *, inner=None):
                 residual[:, reject] = r[:, ids]
                 norms[reject] = beta[ids]
         x[:, sel], r[:, sel], beta[act] = candidate, residual, norms
-        del candidate, residual, upd
+        del candidate, residual
+        before = res[act]
         res[act] = beta[act] / bnorm[act]
         active[act] = (res[act] > tol) & (its[act] < maxiter)
+        if check_roundoff:
+            # Allow a restart to correct the first optimistic estimate.
+            # A second miss sends the column to the double precision check.
+            active[act] &= ~(estimated & missed[act])
+            missed[act] = estimated
+        if basis_mb is not None and exact and width > 1 and active[act].any():
+            # Compare the observed reduction with the rate needed to reach
+            # the tolerance in the remaining iterations.
+            left = maxiter - its[act]
+            goal = before * (tol / before) ** (steps / (left + steps))
+            if np.any(active[act] & (res[act] > goal)):
+                smaller, longer = gmres_long_cycle(n, a, basis_mb, int(left.max()))
+                if longer > restart:
+                    width, restart = smaller, longer
     return x, its, res, products
+
+
+class _AdjointHistory:
+    """Receiver rows or LSQR preimages on an equally spaced frequency grid."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.rows = []
+        self.last = self.spacing = self.baseline = None
+        self.keep = False
+        self.disabled = False
+
+    def begin(self, index, hz, weight, changed, method, capacity, next_hz):
+        if self.last is not None:
+            old, previous, last_weight, last_method = self.last
+            step = hz - previous
+            if (method != last_method or index != old + 1 or changed or weight != last_weight
+                    or not step
+                    or (self.spacing is not None
+                        and not math.isclose(step, self.spacing, rel_tol=1.e-10))):
+                self.reset()
+            else:
+                self.spacing = step
+        self.last = index, hz, weight, method
+        self.capacity = capacity
+        self.keep = (capacity > 0 and next_hz is not None and next_hz != hz
+                     and (self.spacing is None or math.isclose(
+                         next_hz - hz, self.spacing, rel_tol=1.e-10)))
+
+    def guess(self, block, n):
+        rows = self.rows
+        last = rows[-1][block, :n]
+        if len(rows) == 1:
+            return last.conj().T
+        estimate = last - rows[-2][block, :n]
+        if len(rows) == 2:
+            estimate += last
+        else:
+            estimate *= 3
+            estimate += rows[-3][block, :n]
+        return estimate.conj().T
+
+    def retain(self, w, products, checks, stats, maxiter):
+        if not self.keep or self.disabled:
+            return
+        # An improved initial residual can still take more iterations.
+        if not stats["converged"] or 2 * stats["iterations"] > maxiter:
+            self.reset()
+            return
+        if not self.rows:
+            # Checking a guess costs products even if it is rejected.
+            if products <= 3 * checks:
+                self.disabled = True
+                return
+            self.baseline = products
+        # Stop early if even the iterations alone cost more than the initial solve.
+        elif (stats["reused_receivers"] < len(w) or products - checks > self.baseline
+              or (len(self.rows) == self.capacity and products > self.baseline)):
+            self.disabled = True
+            self.rows.clear()
+            return
+        self.rows.append(w)
+        del self.rows[:-self.capacity]
 
 
 class IterativeSystem:
@@ -727,7 +990,7 @@ class IterativeSystem:
     maxiter : int
         Largest number of iterations.
     budget_mb : float
-        Memory for the products and the Krylov basis [MB].
+        Memory for the products and the Krylov basis [MiB].
     krylov : {"lsqr", "gmres"}
         ``"lsqr"`` solves the least-squares system with the CHIEF rows. ``"gmres"`` solves the
         square CBIE rows only; the CHIEF rows are then used by `chief_residual` alone.
@@ -749,6 +1012,7 @@ class IterativeSystem:
         if krylov not in ("lsqr", "gmres"):
             raise ValueError(f"unknown krylov {krylov!r} (lsqr or gmres)")
         self.krylov = krylov
+        self.check_roundoff = False
         self.inner_elements = None
         bk, xp = el.bk, el.bk.xp
         self.k, self.el, self.cdt, self.integration, self.budget_mb = (
@@ -761,6 +1025,7 @@ class IterativeSystem:
         self.chief_weight = chief_weight if self.M > self.N else 1.
         self.tol, self.maxiter = float(tol), int(maxiter)
         self.coefficient = coefficient if coefficient is not None and np.any(coefficient) else None
+        self.original_coefficient = self.coefficient
         start = time.perf_counter()
         self.corrections = None
         if integration == "near" and k:
@@ -773,6 +1038,8 @@ class IterativeSystem:
         if bk.gpu and self.coefficient is not None:
             from .cuda_kernels import _device_coefficients
             self.coefficient = _device_coefficients(el, self.coefficient)
+        self.row_tol = None
+        self.normal_tol = None
         self.stats = {"iterations": 0, "residual": 0.0, "converged": True, "products": 0,
                       "setup_seconds": time.perf_counter() - start}
 
@@ -820,8 +1087,10 @@ class IterativeSystem:
             y = double_layer_apply(self.k, el.centroids, el, x, np.complex64, method,
                                    n_self=self.N, diag=0.5, adjoint=adjoint,
                                    budget_mb=self.budget_mb).astype(np.complex128)
-            if self.corrections:
-                y += self.k ** 2 * self.corrections[0][1].apply(x, adjoint)
+            if self.corrections and self.corrections[0][1].host.nnz:
+                delta = self.corrections[0][1].apply(x, adjoint)
+                delta *= self.k ** 2
+                y += delta
             self.stats["single_products"] = self.stats.get("single_products", 0) + 1
             return y
 
@@ -856,6 +1125,143 @@ class IterativeSystem:
         s["converged"] = bool(s["converged"] and (res <= self.tol).all())
         s["products"] += int(products)
 
+    def adjoint_residual(self, w, t):
+        """Maximum relative row residual of W A = t before preconditioning."""
+        error = self.AH(w.conj().T)
+        self.stats["products"] += 1
+        error -= t.conj().T
+        rhs = _column_norms(t.T, self.xp)
+        return float((_column_norms(error, self.xp) / np.where(rhs > 0, rhs, 1.)).max())
+
+    def normal_residual(self, x, b):
+        """Relative residual of the original square system or the normal equations."""
+        r = self.A(x)
+        r -= b
+        if self.M == self.N:
+            rhs = _column_norms(b, self.xp)
+            error = _column_norms(r, self.xp)
+            self.stats["products"] += 1
+        else:
+            rhs = _column_norms(self.AH(b), self.xp)
+            error = _column_norms(self.AH(r), self.xp)
+            self.stats["products"] += 3
+        return float((error / np.where(rhs > 0, rhs, 1.)).max())
+
+    def replace_ilu(self, pairs, *, shifted):
+        """Refactor the rigid near field without holding two sets of factors."""
+        options = dict(drop_tol=1e-4, fill_factor=2., shift=1e-3j) if shifted else {}
+        self.P = None
+        self.P = NearFieldILU(self.k, self.el, pairs, self.cdt, self.integration, **options)
+
+    def prepare_gmres(self, adjoint, gap_pairs=None, *, tight=False):
+        """Tighten the stopping test when the near-field inverse amplifies errors."""
+        start = time.perf_counter()
+        gain = self.P.inverse_gain()
+        sensitive = tight or gain > ILU_GAIN_LIMIT
+        if sensitive and self.cdt == np.complex128:
+            self.tol = min(self.tol, gmres_tolerance(adjoint))
+            if gap_pairs is not None and gain > ILU_GAIN_LIMIT and self.coefficient is None:
+                self.P = None
+                try:
+                    self.P = NearFieldILU(self.k, self.el, gap_pairs, self.cdt, self.integration,
+                                          drop_tol=1.e-4, cutoff=GAP_ILU_CUTOFF)
+                except (RuntimeError, FloatingPointError):
+                    self.replace_ilu(gap_pairs, shifted=False)
+                else:
+                    self.stats["ilu_cutoff"] = GAP_ILU_CUTOFF
+        self.stats.update(ilu_gain=gain, effective_tol=self.tol)
+        self.stats["setup_seconds"] += time.perf_counter() - start
+        return sensitive
+
+    def prepare_lsqr(self, pairs, adjoint):
+        """Select a preconditioner and stopping tolerance for a single solve direction."""
+        start = time.perf_counter()
+        gain = self.P.inverse_gain()
+        shifted = False
+        # Allow one decade for error in the recurrence estimate at the default
+        # tolerance. Respect tighter requests and the single precision noise floor.
+        target = max(1e-6, self.tol * .1)
+        if gain > ILU_GAIN_LIMIT and self.cdt == np.complex128 and self.M == self.N:
+            self.P = None
+            try:
+                self.P = NearFieldILU(self.k, self.el, pairs, self.cdt, self.integration,
+                                      drop_tol=1.e-4, fill_factor=2.)
+            except (RuntimeError, FloatingPointError):
+                self.replace_ilu(pairs, shifted=False)
+            target = 1.e-10
+        elif gain > ILU_GAIN_LIMIT and self.cdt == np.complex128:
+            try:
+                self.replace_ilu(pairs, shifted=True)
+                shifted = self.P.inverse_gain() < gain
+            except (RuntimeError, FloatingPointError):
+                # SuperLU can reject the shifted matrix even if the original factors exist.
+                shifted = False
+            if not shifted:
+                self.replace_ilu(pairs, shifted=False)
+            target = 1e-10 if adjoint else 1e-13
+        self.tol = min(self.tol, target)
+        self.stats.update(ilu_gain=gain, ilu_shifted=shifted, effective_tol=self.tol)
+        self.stats["setup_seconds"] += time.perf_counter() - start
+        return gain > ILU_GAIN_LIMIT
+
+    def _lsqr_pair(self, columns):
+        """Use paired row products for rigid double precision systems."""
+        if (self.N < 1024 or self.cdt != np.complex128
+                or self.el.real_dtype != np.float64
+                or self.coefficient is not None or self.integration not in ("analytic", "near")):
+            return None
+        if self.el.bk.gpu:
+            from .cuda_kernels import lsqr_layout, lsqr_products
+            tile, _ = lsqr_layout(self.N, columns, self.budget_mb)
+            if not tile:
+                return None
+
+            def apply(x, previous, scale):
+                return lsqr_products(self.k, self.targets, self.el, x, previous, scale,
+                                     self.chief_weight, self.corrections, tile)
+        else:
+            apply = self._cpu_pair(columns)
+            if apply is None:
+                return None
+
+        def step(v, previous, scale, *, raw=False):
+            if raw:
+                return apply(v, previous, scale)
+            u, h = apply(self.P.solve(v), previous, scale)
+            norms = _column_norms(u, self.xp)
+            divisor = self.xp.asarray(np.where(norms > 0, norms, 1.))
+            u /= divisor
+            h /= divisor
+            return u, norms, self.P.solve_h(h)
+
+        return step
+
+    def _cpu_pair(self, columns):
+        """Keep a fixed partition of reusable rows for the current solve."""
+        from . import cpu_kernels
+        if not cpu_kernels.available() or not cpu_kernels.phase_in_range(
+                self.k, self.targets, self.el):
+            return None
+        # Selecting active columns can make both recurrence inputs column-major.
+        copies_mb = 16 * (self.N + self.M) * columns / 2**20
+        workspace = self.budget_mb - copies_mb
+        _, tile = cpu_kernels.paired_layout(self.N, columns, workspace)
+        if tile < 8:
+            return None
+        saved = cpu_kernels._saved_rows(self.N, columns, workspace)
+        reuse = False
+
+        def apply(x, previous, scale):
+            nonlocal reuse
+            with _one_blas_thread():
+                u, h = cpu_kernels.lsqr_products(
+                    self.k, self.targets, self.el, x, previous, scale, self.chief_weight,
+                    self.corrections, workspace, saved, reuse)
+            reuse = True
+            return u, h
+
+        return apply
+
     def solve(self, b):
         """Solution x (N, m) for the right-hand sides b (M, m).
 
@@ -867,35 +1273,206 @@ class IterativeSystem:
         if self.krylov == "gmres":
             b = self.xp.asarray(b, dtype=np.complex128)[:self.N]
             y, its, res, prods = gmres(lambda V: self.A_sq(P.solve(V)), b, self.tol, self.maxiter,
-                                       self.restart(b.shape[1]), self.xp, inner=self._inner(False))
+                                       self.restart(b.shape[1]), self.xp, inner=self._inner(False),
+                                       basis_mb=self.budget_mb, check_roundoff=self.check_roundoff)
+            if self.check_roundoff:
+                previous = self.stats["residual"], self.stats["converged"]
+                self.forward_block = its, res, previous
             self._record(its, res, prods)
             return P.solve(y)
+        accept = None
+        if self.normal_tol is not None:
+            # The preconditioner changes the norm of the normal equations.
+            square = self.M == self.N
+            norms = _column_norms(b if square else self.AH(b), self.xp)
+            self.stats["products"] += int(not square)
+            errors = np.full(b.shape[1], np.nan)
+
+            def accept(y, columns):
+                index = self.xp.asarray(columns)
+                defect = self.A(P.solve(y[:, index]))
+                defect -= b[:, index]
+                if not square:
+                    defect = self.AH(defect)
+                self.stats["products"] += 1 if square else 2
+                scale = np.where(norms[columns] > 0, norms[columns], 1.)
+                errors[columns] = _column_norms(defect, self.xp) / scale
+                return errors[columns] <= self.normal_tol
+
         y, its, res, prods = lsqr(lambda V: self.A(P.solve(V)), lambda U: P.solve_h(self.AH(U)), b,
                                   self.N, self.tol, self.maxiter, consistent=self.M == self.N,
-                                  xp=self.xp)
+                                  xp=self.xp, pair=self._lsqr_pair(b.shape[1]), accept=accept)
+        if accept is not None:
+            missing = np.flatnonzero(np.isnan(errors) & (res <= self.tol))
+            if missing.size:
+                accept(y, missing)
+            self.stats["equation_residual"] = max(
+                float(errors.max()), self.stats.get("equation_residual", 0.))
+            self.stats["converged"] &= bool(np.all(errors <= self.normal_tol))
         self._record(its, res, prods)
         return P.solve(y)
 
-    def adjoint(self, t):
+    def correction_mask(self, b, x, pressure_tol):
+        """Select columns where roundoff or residual error may mask a weak response."""
+        steps, residuals, _ = self.forward_block
+        scale = self.xp.maximum(self.xp.linalg.norm(b[:self.N], axis=0),
+                                self.xp.linalg.norm(x, axis=0))
+        noise = np.maximum(residuals, np.finfo(np.float32).eps)
+        # The factor of four is empirical. It does not bound the inverse norm.
+        weak = 4 * self.el.bk.asnumpy(scale) * noise >= pressure_tol
+        return weak | ((residuals > self.tol) & (steps < self.maxiter))
+
+    def _correct(self, el, x, rhs, columns, target, its, res, *, adjoint):
+        """Restart selected solutions on the original double precision geometry."""
+        inverse = self.P.solve_h if adjoint else self.P.solve
+        approximate = self.AH_sq if adjoint else self.A_sq
+        selected = self.xp.asarray(columns)
+
+        def product(v):
+            return double_layer_apply(self.k, el.centroids, el, v, np.complex128,
+                                      self.integration, n_self=self.N, diag=.5, adjoint=adjoint,
+                                      budget_mb=self.budget_mb,
+                                      coefficient=self.original_coefficient)
+
+        corrected, steps, errors, products = gmres(
+            product, rhs, target, self.maxiter, self.restart(len(columns)), self.xp,
+            inner=lambda v: approximate(inverse(v)), basis_mb=self.budget_mb,
+            x0=x[:, selected], right=inverse, spent=its[columns])
+        its[columns], res[columns] = steps, errors
+        x[:, selected] = corrected
+        self.stats["converged"] &= bool(np.all(errors <= target))
+        self.stats["products"] += products
+        self.stats["refined_columns"] = self.stats.get("refined_columns", 0) + len(columns)
+        self.stats["correction_residual"] = max(self.stats.get("correction_residual", 0.),
+                                                float(errors.max()))
+        return corrected
+
+    def refine_forward(self, el, x, rhs, columns, target):
+        its, res, previous = self.forward_block
+        self.stats["residual"], self.stats["converged"] = previous
+        corrected = self._correct(el, x, rhs, columns, target, its, res, adjoint=False)
+        self._record(its, res, 0)
+        return corrected
+
+    def adjoint(self, t, *, dtype=np.complex128, refine=None, near_source=False, history=None):
         """Rows W (R, M) for the receiver rows t (R, N), so that t x = W b.
 
         With ``krylov="lsqr"``, W = t A^+: the minimum-norm solutions of A^H w = t^H, by LSQR on
         P^-H A^H. With ``krylov="gmres"``, W = t (1/2 I + M)^-1, by GMRES on (1/2 I + M)^H P^-H
-        with w = P^-H z, and zero columns for the CHIEF rows.
+        with w = P^-H z, and zero columns for the CHIEF rows. The output dtype
+        applies after solving for each block of receiver rows. For single precision
+        GMRES, `refine` supplies double precision data for selected receiver rows.
         """
         P = self.P
         if self.krylov == "gmres":
-            th = self.xp.asarray(t, dtype=np.complex128).conj().T
-            z, its, res, prods = gmres(lambda V: self.AH_sq(P.solve_h(V)), th, self.tol,
-                                       self.maxiter, self.restart(th.shape[1]), self.xp,
-                                       inner=self._inner(True))
-            self._record(its, res, prods)
-            W = self.xp.zeros((th.shape[1], self.M), dtype=np.complex128)
-            W[:, :self.N] = P.solve_h(z).conj().T
+            width = gmres_columns(self.N, len(t), self.budget_mb, self.maxiter, gpu=self.el.bk.gpu,
+                                  itemsize=np.dtype(self.cdt).itemsize,
+                                  integration=self.integration, dyn_quad=len(self.el.qw))
+            W = self.xp.zeros((len(t), self.M), dtype=dtype)
+            before = self.stats["products"]
+            for start in range(0, len(t), width):
+                block = slice(start, start + width)
+                th = self.xp.asarray(t[block], dtype=np.complex128).conj().T
+                if history is not None and history.rows:
+                    accepted = np.empty(th.shape[1], dtype=bool)
+                    x, its, res, prods = gmres(
+                        self.AH_sq, th, self.tol, self.maxiter, self.restart(th.shape[1]),
+                        self.xp, inner=self._inner(True), basis_mb=self.budget_mb,
+                        x0=history.guess(block, self.N), right=P.solve_h, accepted=accepted,
+                        initial_limit=.5)
+                    self.stats["history_size"] = len(history.rows)
+                    self.stats["reused_receivers"] = (
+                        self.stats.get("reused_receivers", 0) + int(accepted.sum()))
+                else:
+                    z, its, res, prods = gmres(
+                        lambda v: self.AH_sq(P.solve_h(v)), th, self.tol, self.maxiter,
+                        self.restart(th.shape[1]), self.xp, inner=self._inner(True),
+                        basis_mb=self.budget_mb, check_roundoff=refine is not None)
+                    x = P.solve_h(z)
+                    del z
+                if refine is not None:
+                    # The row may later be reused for directions outside this table.
+                    scale = self.xp.maximum(1., self.xp.linalg.norm(th, axis=0))
+                    gain = self.el.bk.asnumpy(self.xp.linalg.norm(x, axis=0) / scale)
+                    selected = (gain > ILU_GAIN_LIMIT) | ((res > self.tol) & (its < self.maxiter))
+                    if near_source:
+                        selected.fill(True)
+                    columns = np.flatnonzero(selected)
+                    if len(columns):
+                        el, rhs, target = refine(start, len(gain), columns)
+                        self._correct(el, x, rhs, columns, target, its, res, adjoint=True)
+                        del rhs
+                self._record(its, res, prods)
+                W[block, :self.N] = x.conj().T
+                del th, x
+            if history is not None:
+                checks = math.ceil(len(t) / width)
+                history.retain(W, self.stats["products"] - before, checks, self.stats,
+                               self.maxiter)
             return W
-        rhs = P.solve_h(self.xp.asarray(t, dtype=np.complex128).conj().T)
+        xp = self.xp
+        target = xp.asarray(t, dtype=np.complex128).conj().T
+        rhs = P.solve_h(target)
+        checkpoint = _adjoint_checkpoint.get()
+        pair_h = self._lsqr_pair(rhs.shape[1]) if checkpoint is None else None
+        reuse = history is not None and not history.disabled and checkpoint is None
+        track = reuse and history.keep
+        initial_norm = y0 = None
+        if reuse and history.rows:
+            # Reusing w directly leaves an arbitrary component in the null space of A^H.
+            y0 = history.guess(slice(None), self.N)
+            if pair_h is None:
+                w0 = self.A(y0)
+                product = self.AH(w0)
+            else:
+                w0, product = pair_h(y0, None, None, raw=True)
+            defect = P.solve_h(target - product)
+            del product
+            initial_norm = _column_norms(rhs, xp)
+            err = _column_norms(defect, xp, allow_nonfinite=True)
+            accepted = np.isfinite(err) & (err < .5 * initial_norm)
+            if not accepted.all():
+                bad = xp.asarray(np.flatnonzero(~accepted))
+                w0[:, bad] = 0
+                y0[:, bad] = 0
+                defect[:, bad] = rhs[:, bad]
+            rhs = defect
+            self.stats.update(history_size=len(history.rows), reused_receivers=int(accepted.sum()))
+        del target
+        accept = None
+        if self.row_tol is not None:
+            row_errors = np.full(len(t), np.nan)
+            norms = _column_norms(t.T, xp)
+
+            def accept(x, columns):
+                index = xp.asarray(columns)
+                rows = x[:, index]
+                if y0 is not None:
+                    rows += w0[:, index]
+                defect = self.AH(rows) - xp.asarray(t)[index].conj().T
+                self.stats["products"] += 1
+                scale = np.where(norms[columns] > 0, norms[columns], 1.)
+                row_errors[columns] = _column_norms(defect, xp) / scale
+                return row_errors[columns] <= self.row_tol
+
+        preimage = xp.empty_like(rhs) if track else None
         w, its, res, prods = lsqr(lambda V: P.solve_h(self.AH(V)), lambda U: self.A(P.solve(U)),
-                                  rhs, self.M, self.tol, self.maxiter, consistent=True, xp=self.xp,
-                                  checkpoint=_adjoint_checkpoint.get())
+                                  rhs, self.M, self.tol, self.maxiter, consistent=True, xp=xp,
+                                  checkpoint=checkpoint, pair_h=pair_h, preimage=preimage,
+                                  initial_norm=initial_norm, accept=accept)
+        if accept is not None:
+            missing = np.flatnonzero(np.isnan(row_errors) & (res <= self.tol))
+            if missing.size:
+                accept(w, missing)
+            self.stats["equation_residual"] = float(row_errors.max())
+            self.stats["converged"] &= bool(np.all(row_errors <= self.row_tol))
+        if y0 is not None:
+            w += w0
+            prods += 2
         self._record(its, res, prods)
-        return w.conj().T
+        if track:
+            y = P.solve(preimage)
+            if y0 is not None:
+                y += y0
+            history.retain(y.conj().T, prods, 2, self.stats, self.maxiter)
+        return w.conj().T.astype(dtype, copy=False)

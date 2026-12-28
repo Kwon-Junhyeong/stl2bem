@@ -87,6 +87,339 @@ def test_compiled_cpu_products_match_the_tiles(dyn_quad):
                 assert np.linalg.norm(got - ref) <= tol * np.linalg.norm(ref)
 
 
+@pytest.mark.parametrize("solver", ["lsqr", "gmres"])
+@pytest.mark.parametrize("where", ["rhs", "product"])
+def test_nonfinite_krylov_column(solver, where):
+    b = np.eye(3)
+    b[:, 1] = 0.
+    if where == "rhs":
+        b[0, 2] = np.nan
+
+    def op(x):
+        y = x.copy()
+        if where == "product":
+            y[0, -1] = np.nan
+        return y
+
+    with pytest.raises(FloatingPointError, match="nonfinite"):
+        if solver == "lsqr":
+            lsqr(op, op, b, 3, 1e-6, 5, False, np)
+        else:
+            gmres(op, b, 1e-6, 5, 3, np)
+
+
+@pytest.mark.parametrize("consistent", [True, False])
+def test_lsqr_checks_only_unfinished_columns(consistent):
+    matrix = np.diag([1., 1.01])
+    rhs = np.array([[1., 1.], [0., 1.]])
+    calls = []
+
+    def check(x, columns):
+        calls.append(columns.tolist())
+        error = matrix @ x[:, columns] - rhs[:, columns]
+        return np.linalg.norm(error, axis=0) < 1.e-10
+
+    x, its, _, _ = lsqr(matrix.dot, matrix.dot, rhs, 2, .1, 2, consistent, np, accept=check)
+    assert calls == [[0, 1], [1]]
+    np.testing.assert_array_equal(its, [1, 2])
+    np.testing.assert_allclose(matrix @ x, rhs, atol=1.e-12)
+
+
+def test_lsqr_original_rows_and_resume(tmp_path):
+    mesh = mesh_from_arrays(*box(.2, .16, .12, 2))
+    geometry = mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas
+    points = np.array([[.01, .02, .03], [-.03, .02, -.015]])
+    panels = np.array([2, 43])
+    hz = np.array([0., 1715.])
+    path = tmp_path / "rows.h5"
+
+    def solve(resume):
+        return solve_table(*geometry, hz, np.array([[1., 0., 0.]]), path,
+                           panel_indices=panels, chief_points=points, backend="numpy",
+                           precision="double", solver="iterative", adjoint=True,
+                           krylov="lsqr", integration="near", dyn_quad=3, tol=1.e-7,
+                           save_adjoint=True, c=343., resume=resume, verbose=False)
+
+    solve(False)
+    el = Elements(BK, *geometry, dyn_quad=3, real_dtype=np.float64)
+    matrix = _system_matrix(mesh, el, points, 2 * np.pi * hz[1] / 343, np.complex128, "near")
+    with h5py.File(path, "r+") as table:
+        rows = table["adjoint/rows"][1]
+        residual = np.linalg.norm(rows @ matrix - np.eye(len(mesh.tris))[panels], axis=1)
+        assert residual.max() <= table.attrs["lsqr_row_tol"] == 1.e-7
+        assert table["solver_equation_residual"][1] == pytest.approx(residual.max(), abs=1.e-14)
+        table["solver_equation_residual"][1] = 2.e-7
+    assert solve("check")[1] != "complete"
+    with h5py.File(path, "r+") as table:
+        table["solver_krylov"][1] = b"gmres"
+    assert solve("check")[1] != "complete"
+    with h5py.File(path, "r+") as table:
+        table["solver_krylov"][1] = b"lsqr"
+        table.attrs["lsqr_probe"] = False
+    with pytest.raises(ValueError, match="incomplete LSQR"):
+        load_table(path)
+    with h5py.File(path, "r+") as table:
+        table.attrs["lsqr_probe"] = True
+        del table.attrs["lsqr_row_tol"]
+        table["solver_equation_residual"][1] = np.nan
+    with pytest.warns(RuntimeWarning, match="original receiver rows"):
+        load_table(path)
+    np.testing.assert_array_equal(solve("check"), ["complete", "recheck"])
+    solve(True)
+    np.testing.assert_array_equal(solve("check"), ["complete", "complete"])
+
+
+def test_lsqr_forward_equations_and_resume(tmp_path, monkeypatch):
+    mesh = mesh_from_arrays(*box(.2, .16, .12, 2))
+    geometry = mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas
+    points = np.array([[.01, .02, .03], [-.03, .02, -.015]])
+    path = tmp_path / "forward.h5"
+    check = []
+    original = IterativeSystem.solve
+    el = Elements(BK, *geometry, dyn_quad=3, real_dtype=np.float64)
+    matrix = _system_matrix(mesh, el, points, 10 * np.pi, np.complex128, "near")
+
+    def capture(system, b):
+        x = original(system, b)
+        rhs = np.linalg.norm(matrix.conj().T @ b, axis=0)
+        residual = np.linalg.norm(matrix.conj().T @ (matrix @ x - b), axis=0)
+        check.extend(residual / rhs)
+        return x
+
+    monkeypatch.setattr(IterativeSystem, "solve", capture)
+
+    def solve(resume):
+        return solve_table(*geometry, [0., 1715.], np.eye(3), path,
+                           panel_indices=[2, 43], chief_points=points, backend="numpy",
+                           precision="double", solver="iterative", adjoint=False, doa_chunk=2,
+                           krylov="lsqr", integration="near", dyn_quad=3, tol=1.e-7,
+                           c=343., resume=resume, verbose=False)
+
+    solve(False)
+    assert len(check) == 3
+    with h5py.File(path, "r+") as table:
+        assert max(check) <= table.attrs["lsqr_normal_tol"] == 1.e-7
+        assert table["solver_equation_residual"][1] == pytest.approx(max(check), abs=1.e-14)
+        table["solver_equation_residual"][1] = 2.e-7
+    assert solve("check")[1] != "complete"
+    with h5py.File(path, "r+") as table:
+        del table.attrs["lsqr_normal_tol"]
+        table["solver_equation_residual"][1] = np.nan
+    with pytest.warns(RuntimeWarning, match="original forward equations"):
+        load_table(path)
+    np.testing.assert_array_equal(solve("check"), ["complete", "recheck"])
+    solve(True)
+    np.testing.assert_array_equal(solve("check"), ["complete", "complete"])
+
+
+@pytest.mark.parametrize("magnitude", [1e-200, 1e160])
+def test_lsqr_nonzero_rhs_outside_square_range(magnitude):
+    b = np.array([[0., magnitude], [0., 0.]], dtype=complex)
+    x, its, res, _ = lsqr(np.copy, np.copy, b, 2, 1e-8, 2, True, np)
+    np.testing.assert_allclose(x, b, atol=0)
+    np.testing.assert_array_equal(its, [0, 1])
+    np.testing.assert_array_equal(res, 0.)
+
+
+def test_lsqr_rhs_in_left_nullspace():
+    a = np.full((2, 2), .5)
+    b = np.array([[1, 0], [-1, 0]], complex)
+    x, its, res, _ = lsqr(lambda v: a @ v, lambda u: a.T @ u, b, 2, 1e-8, 5, True, np)
+    np.testing.assert_array_equal(x, np.zeros_like(b))
+    np.testing.assert_array_equal(its, [0, 0])
+    np.testing.assert_array_equal(res, [1., 0.])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("steps", [1, 5])
+def test_lsqr_paired_active_columns(reverse, steps):
+    a = np.diag([1., 2., 3.])
+    b = np.array([[1, 0, 0, 0], [0, 0, 1, 1], [0, 0, 1, 0]], complex)
+
+    calls = []
+
+    def pair(v, previous, scale):
+        calls.append(v.shape[1])
+        y = a @ v
+        if previous is not None:
+            y -= previous * scale
+        norms = np.linalg.norm(y, axis=0)
+        y /= np.where(norms > 0, norms, 1.)
+        return y, norms, a.T @ y
+
+    args = a.dot, a.T.dot, b, 3, 1e-12, steps, True, np
+    x, its, res, products = lsqr(*args)
+    options = {"pair_h": pair} if reverse else {"pair": pair}
+    paired, counts, residuals, cost = lsqr(*args, **options)
+    np.testing.assert_allclose(paired, x, atol=1e-14)
+    np.testing.assert_allclose(residuals, res, atol=1e-14)
+    np.testing.assert_array_equal(counts, its)
+    assert products == 2 * its.max()
+    assert cost == products + int(not reverse)
+    assert len(calls) == its.max()
+
+
+@pytest.mark.parametrize("integration, quad, budget", [("analytic", 1, .01), ("near", 3, .04)])
+def test_lsqr_row_products(integration, quad, budget):
+    pytest.importorskip("numba")
+    m = mesh_from_arrays(*icosphere(.1, 1))
+    el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas,
+                  real_dtype=np.float64, dyn_quad=quad)
+    pts = np.array([[0., 0., 0.], [.088, 0., 0.], [0., -.087, 0.]])
+    system = IterativeSystem(18., el, pts, np.complex128, integration, chief_weight=.37)
+    rng = np.random.default_rng(22)
+    x = rng.normal(size=(system.N, 3)) + 1j * rng.normal(size=(system.N, 3))
+    prev = rng.normal(size=(system.M, 3)) + 1j * rng.normal(size=(system.M, 3))
+    scale = np.array([.3, .7, 1.4])
+    expected = system.A(x) - prev * scale
+    u, h = cpu_kernels.lsqr_products(system.k, system.targets, el, x, prev, scale,
+                                    system.chief_weight, system.corrections, budget)
+    np.testing.assert_allclose(u, expected, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(h, system.AH(expected), rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.parametrize("k", [3., 18.])
+def test_lsqr_saved_rows_with_fewer_columns(monkeypatch, k):
+    pytest.importorskip("numba")
+    monkeypatch.setattr(cpu_kernels.nb, "get_num_threads", lambda: 2)
+    mesh = mesh_from_arrays(*icosphere(.1, 2))
+    el = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                  dyn_quad=3, real_dtype=np.float64)
+    points = np.array([[0., 0., 0.], [.088, 0., 0.], [0., -.087, 0.]])
+    system = IterativeSystem(k, el, points, np.complex128, "near", chief_weight=.37)
+    assert cpu_kernels._use_phase_shift(k, system.targets, el) == (k == 3.)
+    saved = cpu_kernels._saved_rows(el.n, 8, 4.)
+    assert saved is not None and 0 < saved.size <= el.n**2 // 2
+    saved.fill(np.nan)
+    rng = np.random.default_rng(18)
+    for width in (8, 3, 1):
+        x = rng.normal(size=(el.n, 2 * width)).view(complex)
+        p = rng.normal(size=(system.M, 2 * width)).view(complex)
+        scale = rng.random(width)
+        args = (system.k, system.targets, el, x, p, scale, .37, system.corrections, 4.)
+        u, h = cpu_kernels.lsqr_products(*args, saved=saved, reuse=width != 8)
+        assert np.isfinite(saved).all()
+        actual = system.A(x) - p * scale
+        np.testing.assert_allclose(u, actual, rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(h, system.AH(actual), rtol=1e-12, atol=1e-13)
+        if width == 8:
+            original = saved.copy()
+        else:
+            np.testing.assert_array_equal(saved, original)
+
+
+def test_lsqr_row_storage_limit(monkeypatch):
+    pytest.importorskip("numba")
+    monkeypatch.setattr(cpu_kernels.nb, "get_num_threads", lambda: 8)
+    assert cpu_kernels._saved_rows(5120, 24, 16.) is None
+    assert cpu_kernels._saved_rows(5120, 1, 16.) is None
+    assert cpu_kernels._saved_rows(20480, 8, 256.) is None
+    groups, tile = cpu_kernels.paired_layout(1280, 8, 32.)
+    saved = cpu_kernels._saved_rows(1280, 8, 32.)
+    workspace = 16 * groups * (17 * 1280 + tile * (1280 + 8))
+    assert saved is not None and saved.nbytes + workspace <= 32 * 2**20
+
+
+def test_lsqr_storage_with_two_workers(monkeypatch):
+    pytest.importorskip("numba")
+    monkeypatch.setattr(cpu_kernels.nb, "get_num_threads", lambda: 2)
+    assert cpu_kernels._saved_shape(5120, 8, 256.) == (2, 1280, 5120)
+    groups, rows, n = cpu_kernels._saved_shape(5120, 8, 64.)
+    workspace = 17 * n + 64 * (n + 8)
+    assert 16 * groups * (workspace + rows * n) <= 64 * 2**20
+    assert 16 * groups * (workspace + (rows + 64) * n) > 64 * 2**20
+
+
+def test_resume_with_more_lsqr_storage(tmp_path, monkeypatch):
+    pytest.importorskip("numba")
+    from stl2bem import FrequencyLimitReached
+
+    monkeypatch.setattr(cpu_kernels.nb, "get_num_threads", lambda: 2)
+    mesh = mesh_from_arrays(*icosphere(.1, 3))
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [450., 690.], np.eye(3))
+    options = dict(solver="iterative", krylov="lsqr", adjoint=True, panel_indices=[2, 19],
+                   chief_points=np.zeros((1, 3)), precision="double", backend="numpy",
+                   verbose=False)
+    path, reference = tmp_path / "resume.h5", tmp_path / "full.h5"
+    allocations = []
+    allocate = cpu_kernels._saved_rows
+
+    def track(*params):
+        rows = allocate(*params)
+        allocations.append(0 if rows is None else rows.shape[0] * rows.shape[1])
+        return rows
+
+    monkeypatch.setattr(cpu_kernels, "_saved_rows", track)
+    with pytest.raises(FrequencyLimitReached):
+        solve_table(*args, path, **options, budget_mb=1., max_frequencies=1)
+    assert allocations == [0]
+    with h5py.File(path) as f:
+        first = f["p"][:, :, 0]
+        seconds = f["frequency_seconds"][0]
+    solve_table(*args, path, **options, budget_mb=64., resume=True)
+    assert allocations == [0, 640]
+    solve_table(*args, reference, **options, budget_mb=64.)
+    with h5py.File(path) as f, h5py.File(reference) as g:
+        assert f["frequency_seconds"][0] == seconds
+        np.testing.assert_array_equal(f["p"][:, :, 0], first)
+        np.testing.assert_array_equal(f["p"][:, :, 1], g["p"][:, :, 1])
+        np.testing.assert_array_equal(f["solver_converged"][:], [1, 1])
+        np.testing.assert_allclose(f["p"][:], g["p"][:], rtol=1e-6, atol=1e-7)
+
+
+def test_lsqr_phase_shift_across_frequencies(tmp_path, monkeypatch):
+    pytest.importorskip("numba")
+    if not cpu_kernels.available():
+        pytest.skip("Numba is disabled")
+    mesh = mesh_from_arrays(*icosphere(.1, 3))
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [450., 1715.], np.eye(3))
+    options = dict(solver="iterative", krylov="lsqr", adjoint=True, panel_indices=[2, 19],
+                   chief_points=np.eye(3) * .02, precision="double", backend="numpy",
+                   dyn_quad=3, integration="near", tol=1.e-7, save_adjoint=True, verbose=False)
+    selected = {}
+    choose = cpu_kernels._use_phase_shift
+
+    def track(k, targets, el):
+        value = choose(k, targets, el)
+        selected.setdefault(k, set()).add(value)
+        return value
+
+    path, ref = tmp_path / "sweep.h5", tmp_path / "reference.h5"
+    monkeypatch.setattr(cpu_kernels, "_use_phase_shift", track)
+    solve_table(*args, path, **options)
+    assert [selected[k] for k in sorted(selected)] == [{True}, {False}]
+    monkeypatch.setattr(cpu_kernels, "_use_phase_shift", lambda *args: False)
+    solve_table(*args, ref, **options)
+    with h5py.File(path) as a, h5py.File(ref) as b:
+        np.testing.assert_array_equal(a["freq_done"][:], [1, 1])
+        np.testing.assert_array_equal(a["solver_iterations"][:], b["solver_iterations"][:])
+        assert np.all(a["solver_equation_residual"][:] <= 1.e-7)
+        np.testing.assert_allclose(a["adjoint/rows"][:], b["adjoint/rows"][:], atol=1.e-12,
+                                   rtol=1.e-10)
+        np.testing.assert_allclose(a["p"][:], b["p"][:], atol=1.e-7, rtol=1.e-6)
+
+
+def test_lsqr_pair_workspace_and_dimensions():
+    pytest.importorskip("numba")
+    mesh = mesh_from_arrays(*icosphere(.1, 3))
+    el = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                  real_dtype=np.float64)
+    n = el.n
+    system = IterativeSystem(16., el, None, np.complex128, budget_mb=16 * n * 8 / 2**20)
+    assert system._lsqr_pair(8) is None
+    system.budget_mb = 1.
+    groups, tile = cpu_kernels.paired_layout(n, 8, system.budget_mb)
+    assert system._lsqr_pair(8) is not None
+    assert 16 * groups * (17 * n + tile * (n + 8)) <= 2**20
+    with pytest.raises(ValueError, match="dimensions"):
+        system.adjoint(np.ones((1, n - 1)))
+    single = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas)
+    mixed = IterativeSystem(16., single, None, np.complex128)
+    assert mixed._lsqr_pair(8) is None
+
+
 def test_lsqr_least_squares_and_minimum_norm():
     """Forward: the least-squares solution of an inconsistent tall system (stopping on the
     normal-equation residual); adjoint: the minimum-norm solution of the consistent wide system
@@ -101,8 +434,9 @@ def test_lsqr_least_squares_and_minimum_norm():
     assert np.allclose(x, np.linalg.lstsq(A, b, rcond=None)[0], rtol=1e-9, atol=1e-12)
     assert (res <= 1e-12).all() and its[2] == 0 and prods == 1 + 2 * its.max()
     t = rng.standard_normal((2, 40)) + 1j * rng.standard_normal((2, 40))
-    w, its, res, _ = lsqr(lambda v: A.conj().T @ v, lambda u: A @ u,
-                          t.conj().T, 60, 1e-12, 500, True, np)
+    w, its, res, cost = lsqr(lambda v: A.conj().T @ v, lambda u: A @ u,
+                             t.conj().T, 60, 1e-12, 500, True, np)
+    assert cost == 2 * its.max()
     assert np.allclose(w.conj().T, t @ np.linalg.pinv(A), rtol=1e-9, atol=1e-12)
 
 
@@ -179,6 +513,126 @@ def test_gmres_solves_square_systems():
         x, its, res, prods = gmres(lambda V: A @ V, b, 1e-12, 500, restart, np)
         assert np.allclose(x, np.linalg.solve(A, b), rtol=1e-10, atol=1e-12)
         assert its[1] == 0 and (res <= 1e-12).all()
+
+
+@pytest.mark.parametrize("scale", [1.e-166, 1.e155])
+def test_gmres_rotation_scale(scale):
+    b = np.eye(3, dtype=complex)
+    x, _, res, _ = gmres(lambda v: scale * v, b, 1e-8, 4, 3, np)
+    np.testing.assert_allclose(x * scale, b, atol=1e-12)
+    assert res.max() <= 1e-8
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_gmres_initial_solution(mixed):
+    rng = np.random.default_rng(31)
+    a = rng.normal(size=(28, 28)) + 1j * rng.normal(size=(28, 28))
+    a += (21. + 17.j) * np.eye(28)
+    p = np.diag(a)[:, None]
+    x = rng.normal(size=(28, 5)) + 1j * rng.normal(size=(28, 5))
+    x[:, 2] = 0.
+    b = a @ x
+    initial = x.copy()
+    initial[:, 1] *= 1.00001
+    initial[:, 2] = 1.
+    initial[:, 3] *= -2.
+    initial[:, 4] = np.nan
+    saved = initial.copy()
+    calls = []
+
+    def product(v):
+        calls.append(v.shape[1])
+        return a @ v
+
+    def inner(v):
+        return product(v / p).astype(np.complex64).astype(np.complex128)
+
+    y, steps, res, products = gmres(product, b, 1e-10, 90, 6, np, x0=initial,
+                                    right=lambda v: v / p, inner=inner if mixed else None)
+    np.testing.assert_array_equal(saved, initial)
+    assert products == len(calls) and calls[:2] == [5, 3]
+    assert steps[0] == steps[2] == 0 and steps[1] < steps[3]
+    original = np.linalg.norm(a @ y - b, axis=0) / np.maximum(1., np.linalg.norm(b, axis=0))
+    np.testing.assert_allclose(res, original, atol=2e-15)
+    assert np.max(res) <= 1e-10
+    np.testing.assert_allclose(x, y, atol=2e-9)
+
+
+def test_gmres_nonfinite_inner_product():
+    def inner(v):
+        value = v.copy()
+        value[0, 0] = np.inf
+        return value
+
+    b = np.eye(4)
+    with np.errstate(invalid="raise", over="raise"):
+        x, _, res, _ = gmres(lambda v: v.copy(), b, 1e-8, 4, 3, np, inner=inner)
+    np.testing.assert_allclose(x, b)
+    assert res.max() <= 1e-8
+
+
+def test_gmres_slow_restarts(monkeypatch):
+    from stl2bem import iterative
+
+    n = 20
+    b = np.eye(n, 4, dtype=complex)
+    b[:, 1] = 0
+
+    def shift(v):
+        return np.roll(v, 1, axis=0)
+
+    def solve(limit, budget):
+        return gmres(shift, b, 1.e-10, limit, 10, np, basis_mb=budget)
+
+    _, _, residual, _ = solve(40, None)
+    assert residual.max() == 1.
+    shapes = []
+    orthogonalize = iterative._orthogonalize
+
+    def record(basis, w, xp):
+        shapes.append(basis.base.shape)
+        return orthogonalize(basis, w, xp)
+
+    monkeypatch.setattr(iterative, "_orthogonalize", record)
+    budget = 44 * n * 16 / 2**20
+    x, its, residual, _ = solve(40, budget)
+    assert max(np.prod(shape) for shape in shapes) <= 44 * n
+    assert (3, 11, n) in shapes and any(shape[1] > n for shape in shapes)
+    np.testing.assert_allclose(shift(x), b, atol=1.e-12)
+    np.testing.assert_array_equal(its, [30, 0, 30, 30])
+    assert residual.max() <= 1.e-10
+    _, its, residual, _ = solve(24, budget)
+    assert its.max() == 24 and residual.max() > 1.e-10
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_gmres_adjoint_blocks(dtype, monkeypatch):
+    mesh = mesh_from_arrays(*icosphere(.1, 1))
+    n = len(mesh.tris)
+    el = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                  real_dtype=np.float64)
+    budget = 16 * n * 11 * 3 / 2**20
+    system = IterativeSystem(14., el, np.zeros((1, 3)), np.complex128,
+                             krylov="gmres", tol=1.e-10, budget_mb=budget)
+    rng = np.random.default_rng(71)
+    receiver = rng.normal(size=(8, n)) + 1j * rng.normal(size=(8, n))
+    receiver[1] = 0
+    matrix = system.A_sq(np.eye(n, dtype=complex))
+    expected = np.linalg.solve(matrix.T, receiver.T).T
+    widths = []
+    restart = system.restart
+
+    def record(columns):
+        widths.append(columns)
+        return restart(columns)
+
+    monkeypatch.setattr(system, "restart", record)
+    w = system.adjoint(receiver, dtype=dtype)
+    assert widths == [3, 3, 2] and w.dtype == dtype
+    assert system.stats["converged"]
+    np.testing.assert_array_equal(w[:, n:], 0.)
+    tol = 2.e-6 if dtype == np.complex64 else 1.e-9
+    np.testing.assert_allclose(w[:, :n], expected, rtol=tol, atol=tol)
 
 
 def test_automatic_krylov_choice(tmp_path, monkeypatch):
@@ -520,6 +974,23 @@ def test_mixed_gmres_translated_mesh(tmp_path):
     kw = dict(solver="iterative", panel_indices=[0], backend="numpy", use_chief=False,
               verbose=False, tol=1e-8)
     a, b = tmp_path / "mixed.h5", tmp_path / "double.h5"
+    solve_table(*args, a, precision="mixed", **kw)
+    solve_table(*args, b, precision="double", **kw)
+    with h5py.File(a) as f, h5py.File(b) as g:
+        assert (f["solver_single_products"][:] > 0).all()
+        assert f["solver_converged"][:].all()
+        np.testing.assert_allclose(f["p"][:], g["p"][:], rtol=1e-6, atol=1e-7)
+
+
+def test_mixed_gmres_collapsed_triangles(tmp_path):
+    v, t = box(.1, .1, 1e-5, 1)
+    shift = np.array([0., 0., 256.])
+    mesh = mesh_from_arrays(np.vstack([v - shift, v + shift]), np.vstack([t, t + len(v)]))
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [500, 800], np.eye(3))
+    kw = dict(solver="iterative", panel_indices=[0], backend="numpy", use_chief=False,
+              verbose=False, tol=1e-8)
+    a, b = tmp_path / "mixed.h5", tmp_path / "double.h5"
     with pytest.warns(RuntimeWarning, match="triangle collapses") as caught:
         solve_table(*args, a, precision="mixed", **kw)
     assert len(caught) == 1
@@ -557,6 +1028,23 @@ def test_estimate_cost_follows_the_products_that_run(monkeypatch):
     numpy = estimate_cost(5120, **kw)["seconds"]
     assert centroid == numpy
     assert (analytic < 0.2 * numpy) == compiled
+
+
+def test_gpu_product_passes():
+    from stl2bem.cuda_kernels import _product_blocks, product_passes
+
+    for columns in range(1, 257):
+        for args, cap in [((8, "analytic", 1), 17), ((16, "analytic", 1), 16),
+                          ((8, "analytic", 7), 16), ((8, "centroid", 1), 16)]:
+            parts = list(_product_blocks(columns, *args))
+            assert len(parts) == product_passes(columns, *args) == (columns + cap - 1) // cap
+            assert sum(width for width, _ in parts) == columns
+            for width, fixed in parts:
+                assert 1 <= width <= cap
+                assert fixed == (cap == 17 and width in (8, 9, 16, 17))
+    for columns, widths in [(26, [17, 9]), (32, [16, 16]), (33, [17, 16]), (34, [17, 17]),
+                            (43, [17, 17, 9]), (49, [17, 16, 16])]:
+        assert list(_product_blocks(columns, 8, "analytic", 1)) == [(w, True) for w in widths]
 
 
 def test_gpu_product_width_and_estimate():
