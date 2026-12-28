@@ -280,8 +280,6 @@ class Backend:
         self.xp = _cp if self.gpu else np
         self._la = _cpx_la if self.gpu else _sp_la
 
-    # Transfers
-
     def asarray(self, a, dtype=None):
         """Array of the backend."""
         return self.xp.asarray(a, dtype=dtype)
@@ -300,8 +298,6 @@ class Backend:
         if not self.gpu:
             return None
         return _cp.cuda.Device().mem_info[0] / 1e9
-
-    # Dense linear algebra
 
     def qr(self, a):
         """Reduced QR factorization."""
@@ -408,6 +404,8 @@ class Backend:
             return self._la.solve_triangular(r, q.conj().T @ b, lower=False)
         _, a64, c = fac
         out = np.result_type(b.dtype, np.complex64) if a64.dtype.kind == "c" else b.dtype
+        if out.kind in "biu":
+            out = a64.dtype
         b64 = np.asfortranarray(b, dtype=a64.dtype)
         rhs = (_sp_blas.zgemm(1.0, a64, b64, trans_a=2) if a64.dtype.kind == "c"
                else _sp_blas.dgemm(1.0, a64, b64, trans_a=1))  # A^H b, no copy of A
