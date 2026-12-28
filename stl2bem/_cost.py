@@ -285,7 +285,10 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if integration not in ("analytic", "near", "centroid"):
         raise ValueError("estimate_cost needs integration='analytic', 'near' or 'centroid'. "
                          "Use --dry_run to select integration from the mesh.")
-    N, R, D = n_elem, n_panel, n_doa
+    # Promote small NumPy integers before computing storage in bytes.
+    counts = n_elem, n_panel, n_doa, n_chief, n_freq, doa_chunk, dyn_quad, itemsize
+    N, R, D, n_chief, n_freq, doa_chunk, dyn_quad, itemsize = (
+        int(v) if isinstance(v, np.integer) else v for v in counts)
     wide = double_coordinates and itemsize == 8
     extra = 0
     if wide:
@@ -493,6 +496,10 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
             peak = max(setup, mat + rhs + scale * rec + 32 * fields)
         mem = 0.5e9 + peak + 8 * R * D
         per_freq = 4.9e-11 * N ** 2.89 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
+    if not gpu and n_freq - n_free > 1 and integration == "analytic":
+        from .kernels import _boundary_bytes
+
+        extra += _boundary_bytes(N, dyn_quad, 8 if wide else itemsize // 2, budget_mb)
     double_memory = (mem + extra) / 1e9
     if mixed and adjoint and (gpu or not lsq):
         # Keep the complex128 matrix for residuals and the complex64 factors.

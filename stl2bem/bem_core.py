@@ -1346,6 +1346,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             done = np.zeros(n_freq, dtype=bool)
         previous_seconds = float(f.attrs.get("solve_seconds", 0.))
         work = np.flatnonzero(~done)
+        if not bk.gpu and not iterative and max_frequencies != 1:
+            count = len(work) if incidence == "point" else np.count_nonzero(freqs[work])
+            el._cache_boundary = count > 1
         if work.size and "frequency_seconds" not in f:
             timing = f.create_dataset("frequency_seconds", (n_freq,), dtype="f8", fillvalue=np.nan)
         else:
