@@ -572,6 +572,13 @@ separation from the first point by the wavenumber. If the result exceeds
 each phase separately. The small phase differences use Taylor polynomials
 of degree nine for the sine and ten for the cosine.
 
+For a target on a flat face, the double layer vanishes on distant panels
+in the same plane. The paired CPU kernel can skip these entries in runs
+of at least 128 consecutive panels on an axis-aligned plane. It keeps
+a neighbourhood of the target, the diagonal term and the near corrections.
+This saves no work on a sphere. The dense block products still traverse
+the zero entries.
+
 On the GPU, LSQR reuses a block immediately and releases it before the next
 iteration. The minimum is 512 rows for 1,280 to 4,095 elements and 256 rows
 for larger systems. The maximum is 1,024 rows. For k columns and r rows the
@@ -803,7 +810,7 @@ and s be 1 in single precision or 2 in double precision.
 
 | | |
 |---|---|
-| LSQR products | two per iteration, each with m N entry evaluations, m N k multiply-adds and a preconditioner solve |
+| LSQR products | two per iteration, each with m N k multiply-adds and a preconditioner solve. A paired step shares the entry evaluations between the two products |
 | GMRES products | one per iteration and one residual check per restart cycle, plus a probe when CHIEF points are present |
 | GPU memory | 16 (3m + 5N) k + 16 s (m + N + R) k bytes (Krylov vectors in double precision, product buffers) + 8 s R (N + m) (receiver rows and W) + the directions evaluated at once (their W b inputs limited by `budget_mb`; with the temporaries of the incident fields about three times that for plane waves); no N² term |
 | RAM | near-field matrix and factors, about 2 kB per 38 entries before factorization |
@@ -1121,9 +1128,11 @@ Without CHIEF points the CPU factors A in place. Burton-Miller assembly
 adds the hypersingular term directly to A. On the GPU one thread evaluates
 all seven quadrature points of an off-diagonal entry. The diagonal is
 computed separately.
-The factorization takes O(N³) work per frequency.
-Evaluating D directions at R receivers adds O(R N D) work with the adjoint
-or O(N² D) for a solve per direction. See [resource estimates](validation.md#performance).
+For M proportional to N, dense factorization takes O(N³) work per
+frequency. Solving for R receiver rows then takes O(N² R) work.
+Applying the rows to D incident fields takes O(R N D). Solving directly
+for the D fields instead costs O(N² D) after factorization, followed by
+receiver evaluation. See [resource estimates](validation.md#performance).
 
 On the GPU the solve per receiver has two phases. The first holds the
 system matrix, QR workspace and receiver rows. Then `solve_table` releases
@@ -1148,9 +1157,22 @@ solver checks source positions once per table. It skips the interior
 test for sources outside the bounding box. See the
 [resource estimates](validation.md#accuracy-of-the-resource-estimate).
 
-The iterative solver (above) needs no N² memory but still O(N²) time per product. Large
-bodies at high frequencies need fast multipole methods (e.g. NumCalc in Mesh2HRTF), which this package does not
-implement; with the solves per receiver, such a method would also need only R solves per frequency.
+The iterative solver avoids storing the full dense matrix. Each product
+with k active columns still takes O(M N k) work. For an adjoint sweep,
+sum this cost over all products and receiver blocks at each frequency,
+then add preconditioning, orthogonalization, residual checks and the
+O(R M D) application to the incident fields. Iteration counts can vary
+with frequency even on a fixed mesh. The near matrix and its factors
+can grow faster than N when many panels are close together.
+
+For `simulate_vented`, let C and P be the numbers of degrees of freedom
+in the cavity and port cross sections. The two dense eigenproblems
+cost O(C³ + P³) once per sweep. With L aperture panels, projecting
+the modes costs O(L² (C + P)) per nonzero frequency. The interface
+system includes extra unknowns near poles. If its order is J and
+the exterior wall and aperture together have E panels, the dense
+factorizations cost O(J³ + E³) per frequency. The exterior receiver
+solves and directional evaluation add O(E² R + R E D).
 
 ## References
 
