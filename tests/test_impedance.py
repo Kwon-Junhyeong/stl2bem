@@ -488,6 +488,35 @@ def test_flat_material_seam(tmp_path):
     assert abs(np.diff(p)).max() < 1e-6
 
 
+def test_rotated_flat_seam():
+    from scipy.spatial.transform import Rotation
+
+    rotation = Rotation.from_rotvec([.618, .212, .114]).as_matrix()
+    shift = np.array([1e6, 7e5, 2.5e5])
+    verts, tris = box(.2, .1, .05, 4)
+    m = mesh_from_arrays(verts @ rotation + shift, tris)
+    points = np.array([[x, .0117, .025] for x in (-1e-6, 0., 1e-6)]) @ rotation + shift
+    _, (_, weights), _ = surface_receivers(points, m, verbose=False)
+    assert np.all(np.count_nonzero(weights, axis=1) == 2)
+    np.testing.assert_allclose(weights.sum(axis=1), 1., atol=1e-12)
+    _, (_, touching), _ = surface_receivers(points, m, resolve_seams=False, verbose=False)
+    assert np.all(np.count_nonzero(touching[[0, 2]], axis=1) == 1)
+
+
+@pytest.mark.parametrize("y", [.0117, .05 - 3e-6])
+def test_rounded_seam_near_a_side_wall(y):
+    from scipy.spatial.transform import Rotation
+
+    rotation = Rotation.from_rotvec([.618, .212, .114]).as_matrix()
+    v, t = box(.2, .1, .05, 4)
+    m = mesh_from_arrays((v @ rotation * 1000).astype(np.float32).astype(float) / 1000, t)
+    points = np.array([[x, y, .025] for x in (-4e-9, 4e-9)]) @ rotation
+    _, (idx, w), _ = surface_receivers(points, m, verbose=False)
+    assert np.all(np.count_nonzero(w, axis=1) >= 2)
+    np.testing.assert_allclose(w.sum(axis=1), 1.)
+    assert np.all(m.normals[idx] @ rotation[2] > .9999)
+
+
 def test_seam_option_preserves_corner_weights():
     m = mesh_from_arrays(*box(.2, .1, .05, 4))
     pts = [[.0213, -.05, .025], [.1, -.05, .025]]

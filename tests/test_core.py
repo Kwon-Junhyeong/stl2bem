@@ -17,6 +17,68 @@ def _elements(mesh, dyn_quad=1):
                     dyn_quad=dyn_quad, real_dtype=np.float64)
 
 
+@pytest.mark.parametrize("name", ["centroids", "normals", "areas"])
+@pytest.mark.parametrize("length", [1, -1])
+def test_element_count_mismatch(tmp_path, name, length):
+    m = mesh_from_arrays(*icosphere(.1, 1))
+    arrays = {key: getattr(m, key) for key in ("verts", "tris", "centroids", "normals", "areas")}
+    arrays[name] = arrays[name][:length]
+    path = tmp_path / "table.h5"
+    with pytest.raises(ValueError, match=name):
+        Elements(BK, **arrays)
+    with pytest.raises(ValueError, match=name):
+        solve_table(**arrays, freqs=[100], doa_grid=[[1, 0, 0]], panel_indices=[79],
+                    out_h5_path=path, backend="numpy")
+    assert not path.exists()
+
+
+def test_centroid_table_without_triangles(tmp_path):
+    from stl2bem import compute_p_total_panel_major
+
+    m = mesh_from_arrays(*icosphere(.1, 1))
+    args = ([500], [[1, 0, 0]], m.centroids, m.normals, m.areas, [0, 14])
+    opts = dict(verbose=False, backend="numpy")
+    a, b = tmp_path / "centroids.h5", tmp_path / "mesh.h5"
+    with pytest.raises(ValueError, match="CHIEF requires"):
+        compute_p_total_panel_major(*args, a, **opts, chief_points=[[0., 0., 0.]])
+    compute_p_total_panel_major(*args, a, **opts)
+    compute_p_total_panel_major(*args, b, **opts, verts=m.verts, tris=m.tris,
+                                integration="centroid", use_chief=False)
+    np.testing.assert_array_equal(load_table(a).p, load_table(b).p)
+
+
+def test_coplanar_slivers():
+    from stl2bem import cpu_kernels
+    from stl2bem.iterative import pair_entries
+
+    verts, tris = box(.015625, .125, .015625, (1, 1, 2), center=(-.0234375, 0., 0.))
+    verts[verts[:, 2] == 0, 2] = verts[:, 2].min() + 5e-11
+    el = _elements(mesh_from_arrays(verts, tris))
+    rows, cols = np.array([4, 5]), np.array([5, 4])
+    for k in (0., 10.):
+        matrix = double_layer(k, el.centroids, el, np.complex128, exclude_self=True, fused=False)
+        np.testing.assert_array_equal(matrix[rows, cols], 0.)
+        np.testing.assert_array_equal(pair_entries(k, el, rows, cols, np.complex128), 0.)
+        if not k:
+            aspect_ratio = .125 / 5e-11
+            np.testing.assert_allclose(matrix.sum(axis=1), .5,
+                                       atol=aspect_ratio * np.finfo(float).eps, rtol=0.)
+        if cpu_kernels.available():
+            out = np.empty_like(matrix, order="F")
+            cpu_kernels.boundary_columns(k, el, out)
+            np.testing.assert_array_equal(out[rows, cols], 0.)
+
+
+def test_interior_point_close_to_oblique_triangle():
+    v = np.array([[1., 1, -2], [-2, 1, 1], [1, -2, 1], [-1, -1, -1]]) / 32
+    t = np.array([[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]])
+    m = mesh_from_arrays(v, t)
+    el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas)
+    point = np.full((1, 3), -1e-9)
+    matrix = double_layer(0., point, el, np.complex64)
+    np.testing.assert_allclose(matrix.sum(), 1., atol=2e-7)
+
+
 @pytest.mark.parametrize("dtype, tiny", [(np.float32, 1e-21), (np.float64, 1e-160)])
 @pytest.mark.parametrize("k", [0., 10.])
 def test_dynamic_factor_at_small_radii(dtype, tiny, k):
@@ -47,6 +109,31 @@ def test_nearly_coincident_quadrature_point():
     assert np.isfinite(matrix).all()
 
 
+def test_unused_vertex_near_panel_edge():
+    from stl2bem import surface_receivers
+
+    verts, tris = box(.1, .1, .1, 1)
+    point = [[.05, .04995, .02]]
+    a = mesh_from_arrays(verts, tris)
+    b = mesh_from_arrays(np.vstack([verts, [1000., 700., 250.]]), tris)
+    _, (ia, wa), _ = surface_receivers(point, a, verbose=False)
+    _, (ib, wb), _ = surface_receivers(point, b, verbose=False)
+    assert ia.size == 1
+    np.testing.assert_array_equal(ib, ia)
+    np.testing.assert_array_equal(wb, wa)
+
+
+def test_distant_component_near_panel_edge():
+    from stl2bem import surface_receivers
+
+    v, t = box(.1, .1, .1, 1)
+    dx = np.array([10., 0., 0.])
+    m = mesh_from_arrays(np.vstack([v - dx, v + dx]), np.vstack([t, t + len(v)]))
+    points = np.array([[.05, .05 - 1e-6, .02], [.05, .05, .02]]) - dx
+    _, (_, weights), _ = surface_receivers(points, m, verbose=False)
+    np.testing.assert_allclose(weights.sum(axis=1), [1., 1/3])
+
+
 def test_single_precision_collapsed_wall():
     mesh = mesh_from_arrays(*box(.1, .1, 1e-5, 1, center=(0., 0., 256.)))
     with pytest.raises(ValueError, match="single precision"):
@@ -54,6 +141,40 @@ def test_single_precision_collapsed_wall():
     el = _elements(mesh)
     m = double_layer(5., mesh.centroids, el, np.complex128, "near", exclude_self=True)
     assert np.isfinite(m).all()
+
+
+def test_near_correction_in_large_field():
+    from stl2bem.kernels import _near_matrix, count_correction_pairs
+
+    mesh = mesh_from_arrays(*icosphere(.1, 1))
+    el = _elements(mesh)
+    near = 1.1 * mesh.centroids[[1, 3, 5, 61]]
+    ids = np.array([2, 993, 3031, 4999])
+    field = np.full((5000, 3), 1.)
+    field[ids] = near
+    ref, _ = _near_matrix(near, el, 0)
+    actual, _ = _near_matrix(field, el, 0)
+    assert actual.nnz == ref.nnz > 0
+    np.testing.assert_allclose(actual.tocsr()[ids].toarray(), ref.toarray())
+    assert count_correction_pairs(mesh, field) == count_correction_pairs(mesh, near)
+
+
+def test_empty_near_correction(monkeypatch):
+    from stl2bem.iterative import double_layer_apply
+    from stl2bem.kernels import _NearCorrection
+
+    def empty(*args):
+        pytest.fail("unexpected product with an empty correction")
+
+    el = _elements(mesh_from_arrays(*icosphere(.1, 0)))
+    monkeypatch.setattr(_NearCorrection, "apply", empty)
+    points = np.full((4200, 3), 2.)
+    for adjoint in (False, True):
+        x = np.ones((len(points) if adjoint else el.n, 3), dtype=np.complex128)
+        args = (17., points, el, x, np.complex128)
+        actual = double_layer_apply(*args, "near", adjoint=adjoint)
+        expected = double_layer_apply(*args, "analytic", adjoint=adjoint)
+        np.testing.assert_array_equal(actual, expected)
 
 
 def test_near_blocks_across_frequencies(monkeypatch):
@@ -65,9 +186,9 @@ def test_near_blocks_across_frequencies(monkeypatch):
     build = kernels._near_matrix
     calls = []
 
-    def record(x, el, n_self):
+    def record(x, el, n_self, derivative=False):
         calls.append(len(x))
-        return build(x, el, n_self)
+        return build(x, el, n_self, derivative)
 
     monkeypatch.setattr(kernels, "_near_matrix", record)
     for k in (3., 6., 9.):
@@ -78,6 +199,33 @@ def test_near_blocks_across_frequencies(monkeypatch):
     exterior[0, 1] = 0.
     double_layer(9., exterior, el, np.complex128, "near")
     assert calls == [el.n, 1, 2, 2]
+
+
+def test_near_normal_derivative():
+    from stl2bem.kernels import _correct_burton_miller, hypersingular
+
+    mesh = mesh_from_arrays(*box(.16, .12, .014, (3, 2, 1)))
+    el = _elements(mesh, 7)
+    x, n = el.centroids, el.normals
+    # A central difference of the corrected double layer independently
+    # tests the sign on adjacent, opposite and coplanar triangles.
+    r = np.linalg.norm(mesh.verts[mesh.tris] - x[:, None], axis=2).max(axis=1)
+    pairs = np.linalg.norm(x[:, None] - x, axis=2) < 2.9 * r
+    np.fill_diagonal(pairs, False)
+    step = 1e-7
+    for k in (2., 24.):
+        def layer(shift):
+            return double_layer(k, x + shift * n, el, np.complex128, "near")
+
+        reference = (layer(step) - layer(-step)) / (2 * step)
+        h = hypersingular(k, el, np.complex128)
+        matrix = h.copy()
+        extra = np.zeros_like(matrix)
+        _correct_burton_miller(extra, k, el, -1j / k)
+        matrix += -k * extra.imag
+        assert np.all(extra.diagonal() == 0.)
+        np.testing.assert_allclose(matrix[pairs], reference[pairs], rtol=1e-6, atol=1e-8)
+        assert abs(matrix[pairs] - h[pairs]).max() > 1e-5
 
 
 @pytest.mark.parametrize("height", [-0.1, 0.1])
@@ -193,7 +341,7 @@ def test_point_sources_rigid_sphere(tmp_path):
     mics = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
     dirs = np.array([[1.0, 0, 0], [0, 0, 1.0], [0.6, 0.8, 0]])
     sources = np.concatenate([2 * a * dirs, 3 * a * dirs])
-    freqs = np.array([200.0, 1500.0])
+    freqs = np.array([0., 200.0, 1500.0])
     rec, elem, _ = surface_receivers(mics, m, verbose=False)
     fn = tmp_path / "ps.h5"
     solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, freqs, None, str(fn),
@@ -211,6 +359,70 @@ def test_point_sources_rigid_sphere(tmp_path):
     r0 = np.linalg.norm(sources, axis=1)[None]
     k = 2 * np.pi * freqs[1] / 343
     assert np.allclose(ff.p[:, :, 1], r0 / r * np.exp(-1j * k * (r - r0)), atol=1e-6)
+
+
+def test_rigid_sphere_static_pressure():
+    from stl2bem import rigid_sphere_point
+
+    a = .1
+    points = np.vstack((a * np.eye(3), [.24, -.05, .01], [-.15, 0, 0]))
+    sources = .2 * np.eye(3)
+    np.testing.assert_array_equal(rigid_sphere(0., a, points, np.eye(3)), np.ones((5, 3)))
+    p = rigid_sphere_point(0., a, points, sources)
+    np.testing.assert_allclose(p[0, 0], 4 - 2 * np.log(2), atol=1e-14, rtol=0)
+    # Each static incident mode r**n needs an exterior mode proportional
+    # to r**(-n-1) to cancel its normal derivative on the sphere.
+    n = np.arange(64)
+    for i, x in enumerate(points):
+        r = np.linalg.norm(x)
+        incident = .2 / np.linalg.norm(x - sources, axis=1)
+        weights = a / r * n / (n + 1) * (a**2 / (r * .2))**n
+        expected = incident + np.polynomial.legendre.legval(x / r, weights)
+        np.testing.assert_allclose(p[i], expected, atol=1e-14, rtol=0)
+    np.testing.assert_allclose(rigid_sphere_point(1e-9, a, points, sources), p, atol=5e-10,
+                               rtol=0)
+
+
+@pytest.mark.parametrize("k", [0., 2.1, 120.])
+def test_sphere_source_receiver_reciprocity(k):
+    from stl2bem import rigid_sphere_point
+
+    x = np.array([[.102, 0, 0], [0, .22, 0], [-.7, .2, .12]])
+    y = np.array([[0, 0, .11], [-.22, 0, 0]])
+
+    def pressure(points, sources):
+        r = np.linalg.norm(sources, axis=1)
+        return rigid_sphere_point(k, .1, points, sources) * np.exp(-1j * k * r) / r
+
+    np.testing.assert_allclose(pressure(x, y), pressure(y, x).T, rtol=1e-12, atol=1e-12)
+
+
+def test_point_source_inside_receiver_radius():
+    from stl2bem import rigid_sphere_point
+
+    # Direct Hankel and Bessel evaluation at 46 decimal digits, ka = 1.2,
+    # receiver radius 5a, source radius 1.1a and angular separation 60 degrees.
+    expected = -.20970805974907034 + .21232016465782047j
+    with np.errstate(all="raise"):
+        p = rigid_sphere_point(1.2, 1., [2.5, 2.5 * np.sqrt(3), 0], [1.1, 0, 0])
+        np.testing.assert_allclose(p, expected, atol=1e-13, rtol=0)
+        p = rigid_sphere_point(2., 1., [1, 0, 0], [[1.3, 0, 0], [1.8, 0, 0]])
+        assert np.isfinite(p).all()
+
+
+@pytest.mark.parametrize("k", [0., 15.])
+def test_rigid_sphere_invalid_geometry(k):
+    from stl2bem import rigid_sphere_point
+
+    x = [.1, 0, 0]
+    with pytest.raises(ValueError, match="outside"):
+        rigid_sphere_point(k, .1, x, [-.1, 0, 0])
+    with pytest.raises(ValueError, match="coincide"):
+        rigid_sphere_point(k, .1, [.2, 0, 0], [.2, 0, 0])
+    with pytest.raises(ValueError, match="inside"):
+        rigid_sphere(k, .1, [.05, 0, 0], [1, 0, 0])
+    with pytest.raises(ValueError, match="unit"):
+        rigid_sphere(k, .1, x, [0, 0, 0])
 
 
 def test_rigid_sphere_series_at_low_ka():
@@ -274,12 +486,142 @@ def test_far_point_source_is_a_plane_wave(tmp_path):
     assert np.abs(far - pw).max() < 2e-3
 
 
+def test_nearby_source_count():
+    from stl2bem._inputs import check_source_distance
+
+    points = np.array([[1., 0., 0.], [1., .001, 0.], [0., 1., 0.]])
+    sources = np.array([[1., 0., .001], [0., 1., .1], [0., 1., .002], [2., 0., 0.]])
+    distances = np.linalg.norm(sources[:, None] - points, axis=2)
+    for radius in (.001, .01, 1., 2.):
+        count = check_source_distance(sources, points, within=radius)
+        assert count == np.count_nonzero(distances.min(axis=1) < radius)
+
+
+@pytest.mark.parametrize("solver", ["direct", "iterative"])
+def test_source_distinct_from_rounded_centroid(tmp_path, solver):
+    m = mesh_from_arrays(*box(.1, .1, .1, 1))
+    i = np.argmax(m.centroids[:, 0])
+    source = m.centroids[i].astype(np.float32).astype(np.float64)
+    assert source[0] > m.verts[:, 0].max()
+    args = m.verts, m.tris, m.centroids, m.normals, m.areas, [0., 300.], None
+    opts = dict(panel_indices=[(i + 1) % len(m.tris)], sources=[source], backend="numpy",
+                solver=solver, krylov="lsqr", adjoint=False, chief_points=[[0., 0., 0.]],
+                verbose=False)
+    a, b = tmp_path / "single.h5", tmp_path / "double.h5"
+    solve_table(*args, a, precision="single", **opts)
+    solve_table(*args, b, precision="double", **opts)
+    np.testing.assert_allclose(load_table(a).p, load_table(b).p, atol=1e-5, rtol=1e-3)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cupy"])
+def test_point_source_close_to_surface_receiver(tmp_path, backend):
+    from stl2bem import surface_receivers
+    from stl2bem.backend import gpu_available
+
+    if backend == "cupy" and not gpu_available()[0]:
+        pytest.skip("no usable GPU")
+    v, t = box(1.1, 1.1, 1.1, 2)
+    m = mesh_from_arrays(v + [.91, 0., 0.], t)
+    mic = np.array([1.46, .002, .003])
+    rec, elem, _ = surface_receivers([mic], m, verbose=False)
+    args = m.verts, m.tris, m.centroids, m.normals, m.areas, [0., 200.], None
+    opts = dict(receivers=rec, receiver_elements=elem, sources=[mic + [1e-6, 0., 0.]],
+                use_chief=False, adjoint=True, verbose=False)
+    a, b = tmp_path / "single.h5", tmp_path / "double.h5"
+    solve_table(*args, a, precision="single", backend=backend, **opts)
+    solve_table(*args, b, precision="double", backend="numpy", **opts)
+    np.testing.assert_allclose(load_table(a).p, load_table(b).p, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("formulation", ["chief", "burton-miller"])
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_source_at_local_origin(tmp_path, formulation, adjoint):
+    from stl2bem.analysis import load_table
+
+    origin = np.array([10., 7., 2.5])
+    v, t = box(.1, .1, .1, 1)
+    dx = np.array([1., 0., 0.])
+    m = mesh_from_arrays(np.vstack((v - dx, v + dx)) + origin, np.vstack((t, t + len(v))))
+    args = (m.verts, m.tris, m.centroids, m.normals, m.areas, [0., 1300.], None)
+    kw = dict(panel_indices=[0, 1, 14], sources=[origin, origin + [0., 0., .23]],
+              use_chief=False, formulation=formulation, adjoint=adjoint,
+              verbose=False, backend="numpy")
+    a, b = tmp_path / "single.h5", tmp_path / "double.h5"
+    solve_table(*args, a, precision="single", **kw)
+    solve_table(*args, b, precision="double", **kw)
+    np.testing.assert_allclose(load_table(a).p, load_table(b).p, atol=1e-5, rtol=1e-3)
+
+
 def test_point_source_inside_the_body_is_rejected(tmp_path):
     m = mesh_from_arrays(*box(0.2, 0.1, 0.06, 4))
     with pytest.raises(ValueError, match="inside the body"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.0], None,
                     str(tmp_path / "x.h5"), sources=[[0.01, 0.0, 0.0]], receivers=[[0.3, 0, 0]],
                     use_chief=False, backend="numpy", verbose=False)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cupy"])
+@pytest.mark.parametrize("real, dtype", [(np.float32, np.complex64),
+                                         (np.float64, np.complex64),
+                                         (np.float64, np.complex128)])
+def test_burton_miller_incident_fields(backend, real, dtype):
+    from stl2bem.backend import gpu_available
+    from stl2bem.kernels import plane_waves, plane_waves_dn, point_sources, point_sources_dn
+
+    if backend == "cupy" and not gpu_available()[0]:
+        pytest.skip("no usable GPU")
+    bk = Backend(backend)
+    mesh = mesh_from_arrays(*icosphere(.1, 1))
+    x, n = mesh.centroids, mesh.normals
+    points, normals = (bk.asarray(a, dtype=real) for a in (x, n))
+    doa = np.vstack([np.eye(3), -np.eye(3), -n[0]])
+    for field, dn, src, coord in [(plane_waves, plane_waves_dn, doa, real),
+                                  (point_sources, point_sources_dn, .24 * doa, np.float64)]:
+        for k in (0., 2 * np.pi * np.float64(1300.) / 343.):
+            expected = field(k, src, x, np.complex128, np)
+            if k:
+                expected += (-1j / k) * dn(k, src, x, n, np.complex128, np)
+            result = field(k, bk.asarray(src, dtype=coord), points, dtype, bk.xp,
+                           bm_normals=normals)
+            assert result.dtype == dtype
+            tol = 3e-6 if dtype == np.complex64 else 1e-12
+            np.testing.assert_allclose(bk.asnumpy(result), expected, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "cupy"])
+def test_burton_miller_low_frequency(tmp_path, backend):
+    from stl2bem.backend import gpu_available
+
+    if backend == "cupy" and not gpu_available()[0]:
+        pytest.skip("no usable GPU")
+    a = .001
+    m = mesh_from_arrays(*icosphere(a, 2))
+    args = m.verts, m.tris, m.centroids, m.normals, m.areas, [0., 1.]
+    ids = np.arange(0, len(m.tris), 16)
+    opts = dict(panel_indices=ids, backend=backend, formulation="burton-miller",
+                adjoint=True, verbose=False)
+    plane, point = tmp_path / "plane.h5", tmp_path / "point.h5"
+    solve_table(*args, np.eye(3), plane, precision="single", **opts)
+    x = m.centroids[ids]
+    surface = a * x / np.linalg.norm(x, axis=1)[:, None]
+    expected = rigid_sphere(2 * np.pi / 343., a, surface, np.eye(3))
+    np.testing.assert_allclose(load_table(plane).p[..., 1], expected, atol=1e-5, rtol=1e-5)
+    solve_table(*args, None, point, sources=2 * a * np.eye(3), precision="double", **opts)
+    p = load_table(point).p
+    np.testing.assert_allclose(p[..., 1], p[..., 0], atol=1e-4, rtol=0)
+
+
+def test_burton_miller_unshared_vertices(tmp_path):
+    m = mesh_from_arrays(*icosphere(.1, 1))
+    v = m.verts[m.tris].reshape(-1, 3)
+    t = np.arange(len(v)).reshape(-1, 3)
+    args = m.centroids, m.normals, m.areas, [100., 1000.], np.eye(3)
+    opts = dict(panel_indices=[1, 7], backend="numpy", formulation="burton-miller",
+                precision="double", verbose=False)
+    a, b = tmp_path / "shared.h5", tmp_path / "separate.h5"
+    solve_table(m.verts, m.tris, *args, a, **opts)
+    solve_table(v, t, *args, b, **opts)
+    np.testing.assert_array_equal(load_table(a).p, load_table(b).p)
 
 
 def test_irregular_frequency_chief_and_burton_miller(tmp_path):
@@ -314,6 +656,113 @@ def test_irregular_frequency_chief_and_burton_miller(tmp_path):
                 verbose=False, formulation="burton-miller")
     ref = rigid_sphere_point(k, a, mics, src)
     assert np.abs(load_table(fn).p[:, :, 0] - ref).mean() / np.abs(ref).mean() < 0.01
+
+
+@pytest.mark.parametrize("real, complex_type", [(np.float32, np.complex64),
+                                                (np.float64, np.complex128)])
+def test_burton_miller_row_tiles(real, complex_type):
+    """Accumulating H preserves the diagonal jump and the rows on each flat face."""
+    from stl2bem.kernels import _assemble_hypersingular, hypersingular
+
+    m = mesh_from_arrays(*box(.2, .1, .02, (1, 2, 3)))
+    el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas, real_dtype=real)
+    k = 2 * np.pi * 1500 / 343
+    alpha = -1j / k
+    a = np.asfortranarray(double_layer(k, el.centroids, el, complex_type, exclude_self=True))
+    np.fill_diagonal(a, .5)
+    h = hypersingular(k, el, complex_type, tile=el.n, threads=1)
+    h *= alpha
+    expected = a + h
+    _assemble_hypersingular(a, k, el, alpha, tile=7, threads=2)
+    assert np.isfinite(a).all()
+    np.testing.assert_array_equal(a, expected)
+
+
+@pytest.mark.parametrize("k, quad", [(0., 1), (12.5, 3), (110., 7)])
+def test_cpu_boundary_columns(k, quad, monkeypatch):
+    pytest.importorskip("numba")
+    from stl2bem import kernels
+
+    m = mesh_from_arrays(*box(.2, .1, .002, (2, 3, 2)))
+    el = _elements(m, quad)
+    n = el.n
+    args = (k, el.centroids, el, np.complex128, "near")
+    expected = double_layer(*args, exclude_self=True, fused=False)
+    out = np.full((n + 4, n), 2j, dtype=complex, order="F")
+    monkeypatch.setattr(kernels, "_compiled_columns", lambda *args: True)
+    double_layer(*args, exclude_self=True, out=out[:n])
+    np.testing.assert_allclose(out[:n], expected, rtol=2e-12, atol=1e-13)
+    np.testing.assert_array_equal(out[n:], 2j)
+    alpha = -.1j
+    expected += alpha * kernels.hypersingular(k, el, np.complex128, threads=1)
+    kernels._assemble_hypersingular(out[:n], k, el, alpha)
+    np.testing.assert_allclose(out[:n], expected, rtol=2e-12, atol=2e-12)
+    np.testing.assert_array_equal(out[n:], 2j)
+
+
+def test_cpu_column_assembly_limits(monkeypatch):
+    pytest.importorskip("numba")
+    from stl2bem import cpu_kernels, kernels
+
+    el = _elements(mesh_from_arrays(*icosphere(.1, 3)))
+    out = BK.matrix(el.n, el.n, np.complex128)
+    assert kernels._compiled_columns(el, out, 256.)
+    assert not kernels._compiled_columns(el, out.T, 256.)
+    assert not kernels._compiled_columns(el, out, .001)
+    assert not kernels._compiled_columns(el, out, .05)
+    monkeypatch.setattr(cpu_kernels, "available", lambda: False)
+    assert not kernels._compiled_columns(el, out, 256.)
+
+
+@pytest.mark.parametrize("k, quad", [(0., 1), (12.5, 3), (110., 7)])
+def test_single_precision_columns(k, quad, monkeypatch):
+    pytest.importorskip("numba")
+    from stl2bem import kernels
+
+    m = mesh_from_arrays(*box(.2, .1, .002, (2, 3, 2)))
+    el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas,
+                  dyn_quad=quad, real_dtype=np.float32)
+    args = (k, el.centroids, el, np.complex64, "near")
+    expected = double_layer(*args, exclude_self=True, fused=False)
+    out = np.full((el.n + 3, el.n), 2j, dtype=np.complex64, order="F")
+    monkeypatch.setattr(kernels, "_compiled_columns", lambda *args: True)
+    double_layer(*args, exclude_self=True, out=out[:el.n])
+    np.testing.assert_allclose(out[:el.n], expected, rtol=2e-5, atol=2e-7)
+    np.testing.assert_array_equal(out[el.n:], 2j)
+
+
+def test_single_precision_column_limits():
+    pytest.importorskip("numba")
+    from stl2bem import kernels
+
+    m = mesh_from_arrays(*icosphere(.1, 3))
+    el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas, real_dtype=np.float32)
+    out = BK.matrix(el.n, el.n, np.complex64)
+    assert kernels._compiled_columns(el, out, 256.)
+    assert not kernels._compiled_columns(el, out, 256., hyper=True)
+    assert not kernels._compiled_columns(_elements(m), out, 256.)
+    assert not kernels._compiled_columns(el, out, .05)
+
+
+def test_single_precision_assembly_workload():
+    from stl2bem.bem_core import _single_columns
+
+    assert not _single_columns(1280, 1, np.arange(1, 33), "plane")
+    assert _single_columns(1280, 1, np.arange(1, 97), "plane")
+    assert _single_columns(1280, 7, np.arange(1, 41), "plane")
+    assert not _single_columns(5120, 1, np.arange(5), "plane")
+    assert _single_columns(5120, 1, np.arange(5), "point")
+
+
+def test_quadrature_weights_rounded_after_multiplication():
+    pytest.importorskip("numba")
+    from stl2bem import cpu_kernels
+
+    m = mesh_from_arrays(*icosphere(.1, 2))
+    el = Elements(BK, m.verts, m.tris, m.centroids, m.normals, m.areas,
+                  dyn_quad=7, real_dtype=np.float32)
+    expected = (np.asarray(el.qw)[:, None] * el.areas).astype(np.float32)
+    np.testing.assert_array_equal(cpu_kernels._geometry(el)[-1], expected)
 
 
 def test_hypersingular_with_sliver_triangles_single_precision():
@@ -436,10 +885,158 @@ def test_real_system_with_complex_right_hand_sides():
     assert np.iscomplexobj(BK.lstsq_solve(cfac, b.real))
 
 
+@pytest.mark.parametrize("dtype", [float, complex])
+def test_lstsq_column_pivoting(dtype):
+    u = np.array([[1, 1], [2, -4], [-2, 7], [9, 2], [0, 1]], dtype=dtype)
+    a = np.column_stack([u, 100 * u.sum(axis=1)])
+    with pytest.raises(np.linalg.LinAlgError, match="rank deficient"):
+        BK.lstsq_factor(a)
+    a[-1, -1] += .01
+    b = np.arange(5.) + 2j
+    t = np.array([1., 3j, 4.])
+    factors = BK.lstsq_factor(a)
+    inverse = np.linalg.pinv(a)
+    np.testing.assert_allclose(BK.lstsq_solve(factors, b), inverse @ b, rtol=1e-6)
+    np.testing.assert_allclose(BK.lstsq_adjoint(factors, t), t @ inverse, rtol=1e-6)
+
+
+@pytest.mark.parametrize("scale", [1., 1e-6])
+def test_lstsq_vector_and_row(scale):
+    a = np.array([[1, 0], [0, 1j*scale], [0, 0]], complex, order="F")
+    b, t = np.arange(1., 4.), np.array([3., 4.])
+    original = a.copy()
+    factors = BK.lstsq_factor(a)
+    np.testing.assert_array_equal(a, original)
+    np.testing.assert_allclose(BK.lstsq_solve(factors, b), np.linalg.pinv(a) @ b)
+    np.testing.assert_allclose(BK.lstsq_adjoint(factors, t), t @ np.linalg.pinv(a))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_lstsq_adjoint_keeps_receiver_rows(dtype):
+    a = np.array([[2, 1], [0, 3], [1, 1]], float, order="F")
+    t = np.eye(2, dtype=dtype)
+    if dtype == np.complex128:
+        t += .2j
+    original = t.copy()
+    w = BK.lstsq_adjoint(BK.lstsq_factor(a), t)
+    np.testing.assert_array_equal(t, original)
+    np.testing.assert_allclose(w, original @ np.linalg.pinv(a))
+
+
 def test_double_layer_rejects_targets_that_are_not_points():
     m = mesh_from_arrays(*icosphere(0.05, 1))
     with pytest.raises(ValueError, match="targets"):
         double_layer(1.0, np.zeros((4, 2)), _elements(m), np.complex128, "analytic")
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_cpu_lu_uses_system_storage(dtype):
+    a = BK.matrix(7, 7, dtype)
+    a[:] = np.eye(7) + 0.1j
+    original = a.copy()
+    lu = BK.lu_factor(a)
+    assert np.shares_memory(lu[0], a)
+    t = np.eye(2, 7, dtype=dtype)
+    np.testing.assert_allclose(BK.lu_adjoint(lu, t) @ original, t, atol=1e-6)
+
+
+def test_field_rows_released_between_frequencies(tmp_path, monkeypatch):
+    import weakref
+    from stl2bem import bem_core
+
+    mesh = mesh_from_arrays(*icosphere(.05, 0))
+    receivers = np.array([[.12, 0., 0.], [0., 0., .2]])
+    rows = []
+    assemble = bem_core.double_layer
+
+    def track(k, targets, *args, **kwargs):
+        if kwargs.get("exclude_self") and rows:
+            assert rows[-1]() is None
+        matrix = assemble(k, targets, *args, **kwargs)
+        if len(targets) == len(receivers):
+            rows.append(weakref.ref(matrix))
+        return matrix
+
+    monkeypatch.setattr(bem_core, "double_layer", track)
+    solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                [300., 600.], np.eye(3), tmp_path / "field.h5", receivers=receivers,
+                adjoint=False, doa_chunk=1, backend="numpy", precision="double",
+                use_chief=False, verbose=False)
+    assert len(rows) == 2
+
+
+def test_chief_as_extra_rows():
+    rng = np.random.default_rng(20)
+    n = 512
+    a = rng.normal(size=(n + 5, n, 2)).view(complex)[..., 0]
+    a[:n] += 2 * np.sqrt(n) * np.eye(n)
+    a[n:] *= .37
+    b = rng.normal(size=(n + 5, 3, 2)).view(complex)[..., 0]
+    t = rng.normal(size=(2, n, 2)).view(complex)[..., 0]
+    original = a.copy()
+    factors = BK.lstsq_factor(a)
+    assert factors[0] == "chief"
+    x = BK.lstsq_solve(factors, b)
+    w = BK.lstsq_adjoint(factors, t)
+    np.testing.assert_array_equal(a, original)
+    np.testing.assert_allclose(x, np.linalg.lstsq(a, b, rcond=None)[0], atol=1e-12)
+    np.testing.assert_allclose(w @ a, t, atol=1e-12)
+    np.testing.assert_allclose(w @ b, t @ x, atol=1e-12)
+    np.testing.assert_allclose(BK.lstsq_solve(factors, b[:, 1]), x[:, 1], atol=1e-12)
+
+
+@pytest.mark.parametrize("diagonal", [0., 2e-8, .0001])
+def test_chief_restores_a_weak_boundary_equation(diagonal):
+    # The last row determines the first unknown even if the first row vanishes.
+    a = np.eye(513, 512, dtype=complex, order="F")
+    a[0, 0], a[-1, 0] = diagonal, .82 + .14j
+    factors = BK.lstsq_factor(a)
+    assert factors[0] != "chief"
+    expected = a[:, 0].conj() / np.vdot(a[:, 0], a[:, 0])
+    np.testing.assert_allclose(BK.lstsq_adjoint(factors, np.eye(1, 512))[0], expected)
+    np.testing.assert_allclose(BK.lstsq_solve(factors, np.ones(513))[0], expected.sum())
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("singular", [False, True])
+def test_chief_in_place_factorization(dtype, singular):
+    # An odd number of columns leaves a partial block during promotion.
+    n = 513
+    diagonal = np.linspace(1, 2, n, dtype=dtype) + dtype(.3j)
+    if singular:
+        diagonal[-1] = 0
+    matrices = []
+
+    def assemble(b, extra):
+        assert b.dtype == extra.dtype == dtype
+        matrices.append(b)
+        b.fill(0)
+        np.fill_diagonal(b, diagonal)
+        extra.fill(0)
+        extra[0, -1] = .6 - .2j
+
+    fac = BK._factor_chief(n, 1, dtype, assemble)
+    assert fac[0] == ("qr_pivoted" if singular else "chief")
+    assert len(matrices) == (2 if singular else 1)
+    assert np.shares_memory(fac[1], matrices[-1])
+    b = np.arange(1, n + 2, dtype=dtype) * dtype(.01 - .5j)
+    x = BK.lstsq_solve(fac, b)
+    assert x.dtype == dtype
+    last = np.array([diagonal[-1], dtype(.6 - .2j)], complex)
+    expected = np.vdot(last, b[-2:]) / np.vdot(last, last)
+    np.testing.assert_allclose(x[:-1], b[:-2] / diagonal[:-1], rtol=3e-7)
+    np.testing.assert_allclose(x[-1], expected, rtol=1e-7)
+
+
+def test_cpu_chief_reuses_double_precision_matrix():
+    a = BK.matrix(9, 7, np.complex128)
+    a[:] = np.eye(9, 7) + 0.2j
+    original = a.copy()
+    fac = BK.lstsq_factor(a)
+    assert np.shares_memory(fac[1], a)
+    np.testing.assert_array_equal(a, original)
+    t = np.eye(2, 7)
+    np.testing.assert_allclose(BK.lstsq_adjoint(fac, t), t @ np.linalg.pinv(a), atol=1e-14)
 
 
 def test_refinement_singular_single_precision():
