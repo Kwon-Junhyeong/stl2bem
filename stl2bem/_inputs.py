@@ -14,8 +14,9 @@ class TriangleLimitError(ValueError):
 class ReceiverError(ValueError):
     """Keep the receiver index when reporting a placement error in the CAD frame."""
 
-    def __init__(self, index, reason, position=None):
+    def __init__(self, index, reason, position=None, *, distance_mode=None):
         self.index = int(index)
+        self.distance_mode = distance_mode
         self.reason = reason
         where = "" if position is None else f" at {np.round(position, 6)}"
         super().__init__(f"receiver {self.index}{where} {reason}")

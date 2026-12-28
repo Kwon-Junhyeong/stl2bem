@@ -584,7 +584,7 @@ def _run(args):
         inputs = None
         targets = auto_panel_targets(mesh, n=args.n_receivers)
         print(f"  mics     : {len(targets)} spread over the surface")
-    with microphone_errors(inputs):
+    with microphone_errors(inputs, cli=True):
         positions, receiver_args, distance = receiver_setup(
             mesh, targets, args.receivers, args.max_receiver_dist, offset=args.surface_offset,
             resolve_seams=args.resolve_seams is not False, verbose=True)
@@ -827,7 +827,7 @@ def _run(args):
     if args.dry_run and not (args.resume and out_path.exists()):
         if args.receivers == "field":
             try:
-                with microphone_errors(inputs):
+                with microphone_errors(inputs, cli=True):
                     check_field_points(positions, mesh.verts, mesh.tris, use_gpu=bk.gpu)
             except ValueError as exc:
                 raise SystemExit(f"--receivers field: {exc}") from exc
@@ -860,7 +860,7 @@ def _run(args):
     if args.chief_rule != "depth":
         meta.update(chief_rule=args.chief_rule)
 
-    with microphone_errors(inputs):
+    with microphone_errors(inputs, cli=True):
         result = solve_table(
             mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
             doa_grid if sources is None else None, str(out_path), sources=sources,

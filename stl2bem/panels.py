@@ -170,8 +170,8 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
                 continue
             if d[t, idx] > max_dist:
                 reason = _distance_error(d[t, idx], max_dist, "closest free element centroid")
-                raise ReceiverError(t, f"{reason} Check the coordinates and units, "
-                                    "or --max_receiver_dist", targets[t])
+                raise ReceiverError(t, f"{reason} Check the coordinates and units.",
+                                    targets[t], distance_mode="snap")
             out[t] = idx
             used.add(int(idx))
             break
@@ -701,8 +701,8 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
         j = int(np.argmin(d))
         if d[j] > max_dist:
             reason = _distance_error(d[j], max_dist, "surface")
-            raise ReceiverError(r, f"{reason} Check the coordinates and units, "
-                                "or use --receivers field", p)
+            raise ReceiverError(r, f"{reason} Check the coordinates and units.",
+                                p, distance_mode="surface")
         if projections is not None:
             projections.append(_projection(p, q, d, j, j, tol))
         x = q[j] + offset * mesh.normals[j]

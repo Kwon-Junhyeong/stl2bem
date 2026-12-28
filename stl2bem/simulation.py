@@ -52,14 +52,21 @@ def _microphone_label(inputs, index):
 
 
 @contextmanager
-def microphone_errors(inputs):
+def microphone_errors(inputs, *, cli=False):
     """Identify the original microphone row when input coordinates are available."""
     try:
         yield
     except ReceiverError as exc:
         if inputs is None:
             raise
-        raise ValueError(f"{_microphone_label(inputs, exc.index)} {exc.reason}") from None
+        reason = exc.reason
+        if exc.distance_mode == "snap":
+            option = "--max_receiver_dist" if cli else "max_receiver_dist"
+            reason += f" Set {option} in metres to change the limit."
+        elif exc.distance_mode == "surface":
+            option = "--receivers field" if cli else 'receivers="field"'
+            reason += f" For microphones in air, use {option}."
+        raise ValueError(f"{_microphone_label(inputs, exc.index)} {reason}") from None
 
 
 def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=True,
