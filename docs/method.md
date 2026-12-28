@@ -955,25 +955,10 @@ same distance weights and the same pairs of triangles. The coefficients
 are computed once per mesh and multiplied by k² at each frequency.
 The diagonal still uses the self integral above.
 
-The original gallery comparison used α = −j/k throughout. Both solvers
-were compared with bempp-cl
-(examples/crosscheck_bempp/formulations.py, results_formulations.json):
-
-| | default (CBIE + CHIEF; CBIE alone for the bottle and the pipe, which have no room for CHIEF points) | Burton-Miller |
-|---|---|---|
-| field on the slices, median difference | 0.010-0.42 % | 0.011-0.46 % |
-| thick bodies (star, boat) | reference | comparable |
-| thin walls (mug, pipe), 95th percentile | 2.8 %, 0.30 % | 3.6 %, 1.1 % |
-| wine bottle resonance (bempp-cl: 145.35 Hz, half width 0.063 Hz, 61.4 dB) | 144.66 Hz, 0.061 Hz, 61.6 dB | 144.90 Hz, 0.166 Hz, 52.9 dB |
-| elbow pipe resonance (bempp-cl: 1448.0 Hz) | 1447.0 Hz | 1442.3 Hz |
-| relative solve time (GPU) | 1 | 2.5-7 |
-
-Away from resonances both agree with bempp-cl to the same level. At the sharp Helmholtz resonance of the bottle the
-Burton-Miller option (constant elements, collocation) introduces artificial damping (2.7 times the width, 8.6 dB less
-at the peak); bempp-cl uses Burton-Miller with piecewise-linear elements and Galerkin discretization and does not
-show it. Which ingredient causes the damping was not isolated. CBIE + CHIEF therefore remains the default.
-Burton-Miller is kept for thick bodies at high ka, where CHIEF points may fall on nodal surfaces of an interior
-mode: if CHIEF results look suspicious at some frequencies, solving with both formulations is a quick check.
+CBIE with CHIEF remains the default. If the CHIEF points lie near a nodal
+surface of an interior mode, compare the two formulations near that
+frequency. On a coarse mesh, Burton-Miller can broaden a narrow resonance
+and reduce its peak. Check the peak again after refining the mesh.
 
 ## Vented housings
 

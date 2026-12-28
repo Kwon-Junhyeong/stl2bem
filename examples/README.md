@@ -12,7 +12,7 @@ in `examples/array`. Run scripts with paths starting in `examples/` from the rep
 | Model a narrow opening | [Slotted enclosure and coupled cavities](#arrays-and-cavities) |
 | Assign surface impedance | [Absorptive pad](../docs/usage.md#absorptive-pad-example) with a [Python example](pad/run.py) |
 | Inspect surface pressure | [Six CAD models](#gallery-models) |
-| Check numerical accuracy | [Rigid sphere](#reproducing-the-validation-results) and [bempp-cl comparison](#comparison-with-bempp-cl) |
+| Check numerical accuracy | [Rigid sphere](#reproducing-the-validation-results) |
 | Measure time and memory | [CPU and GPU benchmarks](#benchmarks) |
 
 ## Microphone array
@@ -202,25 +202,6 @@ The sphere example writes the field slice, equatorial ring and mesh convergence 
 `results.md` there. The method key `original` denotes centroid quadrature with the
 nearest element pressure. The `stl2bem` key denotes analytic integration with
 surface receivers.
-
-### Comparison with bempp-cl
-
-Install `bempp-cl` in a separate environment for the reference calculations.
-Compute the gallery first. For the bottle and elbow pipe, run
-`python examples/crosscheck_bempp/ours.py --backend cupy` to obtain the
-off-resonance field and probe sweeps. In an environment with bempp-cl, run
-
-```bash
-python examples/crosscheck_bempp/run.py
-python examples/crosscheck_bempp/resonance.py
-python examples/crosscheck_bempp/verify_peak.py
-```
-
-Back in the stl2bem environment, run
-`python examples/crosscheck_bempp/formulations.py --backend cupy` to compare
-the two formulations with the reference fields and resonance fits.
-Both environments use `examples/crosscheck_bempp/data/` for the pressure arrays,
-`results.json` and `results_formulations.json`.
 
 ### Benchmarks
 

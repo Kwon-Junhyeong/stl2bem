@@ -27,8 +27,6 @@ The [examples](../examples) reproduce the following checks and benchmarks.
 
 - On a [5,120-element sphere](#rigid-sphere-against-the-exact-solution) at ka = 3.7, the median field
   difference from the exact solution was 8.6 × 10⁻⁴ of the incident amplitude.
-- On the [six gallery meshes](#gallery-against-bempp-cl), median normalized field differences from
-  bempp-cl ranged from 0.01% to 0.4% across objects.
 - The [matrix-free solver](#iterative-solver) solved a 202,800-element sphere with 8 microphones and 6,840
   directions. Peak active CuPy memory was 0.74 GB, excluding the CUDA context. The dense complex64
   matrix alone would require about 330 GB.
@@ -195,33 +193,6 @@ second order: the field is singular at the edges (pressure gradient ~ r^(−1/3)
 spread that error over the whole surface (order 4/3 also at face points 46 mm or more from every edge). Microphones
 inside an element, as on the sphere above, give identical tables.
 
-### Independent reference for edges and vertices
-
-The reference above is built from stl2bem's own values. An independent one: bempp-cl 0.4.2, continuous
-piecewise-linear Galerkin on meshes refined by newest-vertex bisection towards every edge and vertex and every
-microphone (shape-regular, up to 26,000 triangles), three levels per body; its uncertainty U is estimated from the
-base, edge and quadrature refinements. Bodies: the box above, a regular tetrahedron (edges of 70.5 degrees, vertices
-of 0.551 sr) and an L-shaped block (a 90-degree concave edge). 8 plane waves, ka = 0.5, 2, 4 (a = 0.15 m). The box
-reference above lies within U of this one in 26 of 27 cases (and at U in the last). Relative error at ka = 2 on the
-finest uniform mesh with all three variants (box 11,264, tetrahedron 16,384, L-block 31,744 elements):
-
-| microphones | U | element value | plain representation | corrected |
-|---|---|---|---|---|
-| box: face / 90-degree edge / vertex | 1.8 × 10⁻⁴ / 2.6 × 10⁻³ / 5.9 × 10⁻⁴ | 1.7 × 10⁻² / 8.3 × 10⁻² / 6.8 × 10⁻² | 8.8 × 10⁻³ / 2.1 × 10⁻² / 8.6 × 10⁻³ | 2.8 × 10⁻³ / 1.5 × 10⁻³ / 9.4 × 10⁻⁴ |
-| tetrahedron: face / edge / vertex | 3.4 × 10⁻⁴ / 1.1 × 10⁻³ / 8.4 × 10⁻⁴ | 6.5 × 10⁻³ / 9.2 × 10⁻² / 3.3 × 10⁻² | 3.8 × 10⁻³ / 2.8 × 10⁻² / 3.2 × 10⁻³ | 2.3 × 10⁻³ / 1.5 × 10⁻³ / 5.4 × 10⁻⁴ |
-| L-block: concave edge | 1.0 × 10⁻³ | 6.4 × 10⁻³ | 5.2 × 10⁻³ | 2.1 × 10⁻³ (1.33 up to 0.2.2) |
-| tetrahedron: 5 mm from an edge | 7.3 × 10⁻⁴ | 4.7 × 10⁻³ | 2.3 × 10⁻³ | 7.0 × 10⁻³ |
-
-On edges and vertices the corrected value is 6-35 times more accurate than the plain representation and 57-140 times
-more accurate than the element value, and it converges at observed orders 1.1-1.4 (while its error is above U) where
-those two converge at 0.5-0.7. Near an edge (1-10 mm) it converges monotonically, but the other two fluctuate with the
-mesh and are by chance more accurate on some meshes (last row); within about one element of an edge none of the three
-is accurate. The height of the evaluation point changes the value in proportion to the height from 10 nm to 0.1 mm,
-also on edges, vertices and the concave edge; on the tested meshes the 1 nm value agrees with the zero-height limit to
-1.1 × 10⁻⁶. Microphones exactly on a concave edge were wrong up to version 0.2.2 (the 1 nm point lay on the other face
-and S was taken as on a convex edge, [method.md](method.md#discretization)); where a concave edge meets a flat face
-(S = ⅜) the error went from 0.28-1.43 to 5 × 10⁻³ to 1.4 × 10⁻², the level of the reference uncertainty there.
-
 ## CHIEF points
 
 The placement tests below used full-weight interior equations. They assess the
@@ -247,11 +218,10 @@ the mesh. The tests used 128 to 256 surface receivers and four plane waves.
 Points on a nodal set of the modes fail whatever their number (the centre, the symmetry plane z = 0, the z axis:
 18-30 %), and points closer to the surface than about one element give inaccurate rows (20 points 0.25 / 0.5 / 1
 element deep: 6.2 / 2.0 / 1.2 % against 0.91 %). Away from the irregular frequencies all placements agree (median
-0.29 %). On a box (2,816 elements, seven irregular frequencies up to 2.83 kHz) and the FABIAN head and torso (15,000
-elements, 14 irregular frequencies between 1.05 and 2.2 kHz), 5 or more points remove every irregular frequency
-(field against bempp-cl and NumCalc on the level of the regular frequencies; the CBIE alone is off by up to 367 % and
-57 %); 20 and 100 points differ by 0.13-0.28 %. On FABIAN 20 uniformly random points failed (2.9 % and 7.1 % at
-1,715 Hz) when none fell into the head; the farthest-point sampling of the default always put 2-3 there. The
+0.29 %). The placement tests also covered a box (2,816 elements) and the FABIAN head and torso
+(15,000 elements). On FABIAN, 20 uniformly random points sometimes missed the head,
+giving errors of 2.9 % and 7.1 % at 1,715 Hz. The default farthest-point sampling
+placed two or three points in the head in every test. The
 automatic count therefore grows with the size of the body against the wavelength (at least 20, 0.25 (kR)², pool
 down to half a wavelength from the surface; [method.md](method.md#boundary-integral-equations)); it leaves the
 box and FABIAN cases above unchanged.
@@ -284,42 +254,13 @@ window):
 
 The smallest singular value at the dips of the two cubes rose from 6-10 × 10⁻⁴ (default) to 4.4-4.8 × 10⁻³ (4 ×
 default: 4.3 × 10⁻³). On the sphere of radius 0.15 m up to ka = 10 it placed 28-31 points (largest surface error
-0.77-0.86 %, default 20 points 0.91-0.96 %, Burton-Miller 0.74 %), on the box the minimum of 20 points (field
-against bempp-cl as with the default), on FABIAN (15,000 elements) at its test frequencies up to 2.2 kHz 37 points,
-6 of them in the head (field against NumCalc at the irregular frequencies 0.93 %, default 0.95 %); for the table of
-that mesh up to 2.3 kHz it places 40 points, 6 in the head. On the FABIAN mesh with its band to
+0.77-0.86 %, default 20 points 0.91-0.96 %, Burton-Miller 0.74 %), and on the box it placed the minimum of 20.
+For FABIAN up to 2.2 kHz, the rule placed 37 points, six in the head. The field error against NumCalc
+at the irregular frequencies was 0.93 %, compared with 0.95 % for the default rule.
+Up to 2.3 kHz the rule placed 40 points, six in the head. On the FABIAN mesh with its band to
 3.7 kHz it places 102 points, 19 in the head, where the default places 3 of 20: with the default the smallest
 singular value of the CHIEF system on the 15,000-element mesh fell to 7.0 × 10⁻³ at a head eigenvalue near 3.29 kHz
 (median over 1.5-3.7 kHz 3.0 × 10⁻²), with "parts" it stayed at or above 2.2 × 10⁻² at every frequency.
-
-## Gallery against bempp-cl
-
-The gallery meshes are solved again with [bempp-cl](https://github.com/bempp/bempp-cl), an independent BEM library,
-with a different formulation: Burton-Miller with continuous piecewise-linear elements instead of CBIE + CHIEF with
-constant elements. Same triangles, frequency and direction
-([examples/crosscheck_bempp](../examples/crosscheck_bempp)).
-
-![cross-check](img/fig_crosscheck.png)
-
-Top: difference of the field on the gallery slices, |p - p_bempp| / max(|p_bempp|, 1), where 1 is the incident
-amplitude. The median is 0.01-0.4 %; the largest differences are at sharp corners and edges, where the field changes
-fastest and the two kinds of elements differ most. Surface levels agree to 0.003-0.08 dB (median per object).
-
-Bottom right: the two resonators. Near a sharp resonance a small frequency shift changes the amplitude many times,
-so they are compared by the fitted resonance frequency, half width and peak level, and their field maps are taken
-off resonance (bottle 300 Hz, pipe 1.1 kHz).
-
-| resonance | stl2bem | bempp-cl |
-|---|---|---|
-| wine bottle (Helmholtz) | 144.66 Hz, half width 0.061 Hz, 61.6 dB | 145.35 Hz, half width 0.063 Hz, 61.4 dB |
-| elbow pipe (2nd mode) | 1447.0 Hz, half width 10.8 Hz, 29.8 dB | 1448.0 Hz, half width 10.8 Hz, 29.9 dB |
-
-These sweeps are finer than the gallery's (0.5 Hz and 5 Hz steps), hence 144.66 Hz and 1447.0 Hz instead of
-144.5 Hz and 1445 Hz. The bottle resonance is set by its neck, only a few elements across on this mesh; the two
-discretizations place it 0.5 % apart, with the same width and height.
-
-The experimental Burton-Miller option of stl2bem is compared on the same data in
-[method.md](method.md#burton-miller-experimental-option).
 
 ## Performance
 
