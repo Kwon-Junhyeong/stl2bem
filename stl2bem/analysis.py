@@ -1075,6 +1075,8 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     ValueError
         If the axes are invalid, the band is empty, the selected frequencies include
         unfinished or unconverged results, or the selected pressures contain non-finite values.
+    IndexError
+        If a receiver index is out of bounds or a nonempty mask has the wrong length.
     """
     return _load_table(path, receivers, elevations, band)
 
@@ -1365,8 +1367,11 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     Raises
     ------
     ValueError
-        If receiver counts or frequencies differ, the band is empty, the method,
-        search or source selection is invalid, or scores are constant or non-finite.
+        If receiver counts or frequencies differ, the band is empty, the method or
+        search is invalid, or scores are constant or non-finite. Also raised if
+        ``sources`` has the wrong shape or contains non-integer indices.
+    IndexError
+        If a source index is out of bounds for ``truth.doa``.
     """
     if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
             or not np.allclose(truth.freqs, model.freqs)):
