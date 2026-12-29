@@ -178,6 +178,23 @@ def test_chief_band_preview_and_table(tmp_path, capsys):
         main([*args, "--no_chief", "--dry_run"])
 
 
+def test_factor_memory_across_chief_cutoff(tmp_path, capsys):
+    from stl2bem import run, write_stl
+
+    v, t = icosphere(.089, 4)
+    body = write_stl(tmp_path / "ball.stl", v[t])
+    args = ["--stl", str(body), "--units", "m", "--n_receivers", "4",
+            "--n_chief", "4", "--chief_oversample", "8", "--integration", "analytic",
+            "--frequencies", "191", "1197", "1591", "--azimuths", "23", "74",
+            "--out", str(tmp_path), "--frequency_workers", "2", "--dry_run"]
+    run.main(args)
+    full = capsys.readouterr().out
+    run.main([*args, "--chief_band"])
+    split = capsys.readouterr().out
+    assert "CHIEF weight: zero" in split
+    assert split.split("RAM ~ ")[1].split(" GB")[0] == full.split("RAM ~ ")[1].split(" GB")[0]
+
+
 def test_interior_bound_uses_the_first_exposed_sample(tmp_path, capsys):
     import h5py
     from stl2bem import write_stl

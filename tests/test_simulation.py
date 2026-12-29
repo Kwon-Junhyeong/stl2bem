@@ -631,3 +631,75 @@ def test_overwrite_requires_distinct_files(device, tmp_path, target):
         main(args)
     for path, original in before.items():
         assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("band", [False, True])
+def test_frequency_workers_resume(device, tmp_path, band):
+    path = tmp_path / "parallel.h5"
+    opts = dict(units="mm", freqs=[0, 210, 700, 830, 2000, 5200, 6200, 7900],
+                azimuths=np.arange(0, 360, 15), backend="numpy", dyn_quad=3,
+                chief_band=band, integration="near", save_adjoint=True)
+    serial = tmp_path / "serial.h5"
+    reference = bem.simulate(*device, out=serial, **opts)
+    with pytest.raises(bem.FrequencyLimitReached):
+        bem.simulate(*device, out=path, max_frequencies=3, frequency_workers=2, **opts)
+    with h5py.File(path, "r+") as data:
+        np.testing.assert_array_equal(data["freq_done"][:], [1, 1, 1, 1, 0, 0, 0, 0])
+        data["freq_done"][2] = 0
+    result = bem.simulate(*device, out=path, frequency_workers=3, resume=True, **opts)
+    np.testing.assert_array_equal(result.freqs, reference.freqs)
+    np.testing.assert_allclose(result.p, reference.p, atol=1e-7, rtol=1e-6)
+    with h5py.File(path) as h, h5py.File(serial) as r:
+        np.testing.assert_allclose(h["adjoint/rows"][1:], r["adjoint/rows"][1:], atol=1e-12)
+        assert np.all(h["frequency_seconds"][1:] > 0)
+    again = bem.simulate(*device, out=path, resume=True, frequency_workers=5, **opts)
+    np.testing.assert_array_equal(again.p, reference.p)
+
+
+@pytest.mark.parametrize("options", [
+    {"frequency_workers": True}, {"frequency_workers": 0}, {"frequency_workers": 2.5},
+    {"precision": "single"}, {"time_limit": 20.}, {"source_distance": .15},
+    {"solver": "iterative"}, {"impedance": 415 + 5j, "rho": 1.2},
+])
+def test_frequency_worker_options(device, tmp_path, options):
+    path = tmp_path / "incompatible.h5"
+    settings = dict(units="mm", freqs=[100, 500, 800], azimuths=[0., 90., 180.],
+                    backend="numpy", frequency_workers=2)
+    settings.update(options)
+    with pytest.raises(ValueError, match="frequency_workers"):
+        bem.simulate(*device, out=path, **settings)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("start, finish", [(1, 3), (2, 1)])
+def test_forward_sweep_worker_count(device, tmp_path, start, finish):
+    path = tmp_path / "forward.h5"
+    opts = dict(units="mm", freqs=[0, 170, 500, 800, 1300, 2000], azimuths=10.,
+                backend="numpy", integration="near", dyn_quad=7)
+    reference = bem.simulate(*device, **opts)
+    with pytest.raises(bem.FrequencyLimitReached):
+        bem.simulate(*device, out=path, max_frequencies=2, frequency_workers=start, **opts)
+    result = bem.simulate(*device, out=path, resume=True, frequency_workers=finish, **opts)
+    assert not result.attrs["adjoint"]
+    np.testing.assert_allclose(result.p, reference.p, atol=1e-7, rtol=1e-6)
+
+
+def test_cli_frequency_workers(device, tmp_path, capsys):
+    model, mics = device
+    path = tmp_path / "band.h5"
+    args = ["--stl", str(model), "--units", "mm", "--mics", str(mics), "--out", str(path),
+            "--frequencies", "0", "200", "500", "1000", "1800", "--azimuths", "0", "45", "90",
+            "--frequency_workers", "2"]
+    for extra in (["--precision", "single"], ["--solver", "iterative"],
+                  ["--time_limit", "1"], ["--backend", "cupy"]):
+        with pytest.raises(SystemExit, match="frequency_workers"):
+            main(args + extra)
+    main(args + ["--dry_run"])
+    assert "2 simultaneous factorizations" in capsys.readouterr().out
+    assert not path.exists()
+    main(args)
+    result = bem.load_table(path)
+    reference = bem.simulate(model, mics, units="mm", freqs=result.freqs, azimuths=[0, 45, 90],
+                             backend="numpy")
+    assert result.attrs["precision"] == "double"
+    np.testing.assert_allclose(result.p, reference.p, atol=1e-7, rtol=1e-6)
