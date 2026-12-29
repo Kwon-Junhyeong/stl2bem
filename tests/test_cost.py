@@ -514,3 +514,18 @@ def test_small_integer_cost_inputs(solver, dtype, pairs):
 def test_cost_rejects_invalid_iteration_limit(limit):
     with pytest.raises(ValueError, match="maxiter"):
         estimate_cost(80, 2, 8, 2, 3, 8, solver="iterative", maxiter=limit)
+
+
+@pytest.mark.parametrize("chief", [0, 20, 100])
+def test_cpu_factor_memory(chief):
+    def estimate(n, workers):
+        return estimate_cost(1200, chief, 72, n, 4, 32, itemsize=16, gpu=False,
+                             frequency_workers=workers, n_free=1)
+
+    single = estimate(12, 1)
+    triple = estimate(12, 3)
+    assert triple["memory_gb"] >= single["memory_gb"] + 2 * 16 * 1200**2 / 1e9
+    assert triple["seconds"] == single["seconds"]
+    assert estimate(3, 3)["memory_gb"] == estimate(3, 1)["memory_gb"]
+    with pytest.raises(ValueError, match="frequency_workers"):
+        estimate_cost(1200, chief, 72, 12, 4, 32, gpu=True, frequency_workers=2)
