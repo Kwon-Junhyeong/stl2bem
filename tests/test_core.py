@@ -965,6 +965,32 @@ def test_field_rows_released_between_frequencies(tmp_path, monkeypatch):
     assert len(rows) == 2
 
 
+def test_chief_receiver_rows():
+    rng = np.random.default_rng(38)
+    n = 40
+    a = rng.normal(size=(n + 5, n)) + 1j * rng.normal(size=(n + 5, n))
+    a[:n] += 2 * np.sqrt(n) * np.eye(n)
+    t = a[[0, 7, 13]].copy()
+
+    def assemble(b, d):
+        b[:] = a[:n]
+        d[:] = a[n:]
+
+    w = BK._chief_adjoint(n, 5, assemble, t)
+    expected = np.linalg.lstsq(a.conj().T, t.conj().T, rcond=None)[0].conj().T
+    np.testing.assert_allclose(w, expected, rtol=0, atol=1e-13)
+
+
+@pytest.mark.parametrize("strength", [0., 1e-12, .001])
+def test_chief_receiver_rows_retry(strength):
+    def assemble(b, d):
+        b[:] = np.eye(8)
+        b[-1, -1] = strength
+        d[:] = np.eye(8)[-1]
+
+    assert BK._chief_adjoint(8, 1, assemble, np.eye(8)[:2]) is None
+
+
 def test_chief_as_extra_rows():
     rng = np.random.default_rng(20)
     n = 512
