@@ -916,12 +916,17 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                                 IterativeSystem, double_layer_apply, mean_edge, nearfield_pairs,
                                 probe_field, product_kernels, thin_fraction)
         nf_radius = NEARFIELD_RADIUS * mean_edge(verts, tris)
-        if nearfield is None:
-            nf_pairs = nearfield_pairs(centroids, nf_radius)
-            thin = thin_fraction(normals, centroids, nf_pairs)
+        nf_pairs = None
+        if nearfield is not None:
+            nearfield._check_mesh(centroids, normals, nf_radius)
+            nnz, thin = nearfield.nnz, nearfield.thin_fraction
+        elif checking:
+            from .iterative import _nearfield_stats
+            nnz, thin = _nearfield_stats(centroids, normals, nf_radius)
         else:
-            nf_pairs = nearfield._for_mesh(centroids, normals, nf_radius)
-            thin = nearfield.thin_fraction
+            nf_pairs = nearfield_pairs(centroids, nf_radius)
+            nnz = N + len(nf_pairs[0])
+            thin = thin_fraction(normals, centroids, nf_pairs)
         cap = krylov_limit("double", source_peak)
         correction_tol = min(tol, gmres_tolerance(adjoint), cap)
         forward_tol = min(tol, gmres_tolerance(False), cap) if check_pressure else tol
@@ -1006,7 +1011,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         attrs.update(solver="iterative", solver_method="AUTO" if mixed else krylov_used.upper(),
                      solver_tol=float(tol), solver_maxiter=maxiter, preconditioner="near-field ILU",
                      nearfield_radius_m=nf_radius, krylov=krylov, thin_fraction=thin,
-                     nearfield_nnz=N + len(nf_pairs[0]))
+                     nearfield_nnz=nnz)
         if check_pressure:
             attrs.update(check_pressure=True, forward_tol=forward_tol, adjoint_tol=adjoint_tol)
         else:
@@ -1530,6 +1535,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             weight = float(row_weights[i]) if chief_band else 1.
             chief_g = interior if weight else None
             if iterative:
+                if nf_pairs is None:
+                    nf_pairs = nearfield._indices()
                 stats = solve_iterative(k, coefficient, chief_g, weight)
                 record(i, buf, stats)
                 if history is not None and not f["freq_done"][i]:

@@ -62,11 +62,7 @@ def thin_fraction(normals, centroids, pairs) -> float:
     for start in range(0, len(rows), 65536):
         r = rows[start:start + 65536]
         c = cols[start:start + 65536]
-        opposite = (nrm[r] * nrm[c]).sum(1) < -0.5
-        if opposite.any():
-            i, j = r[opposite], c[opposite]
-            behind = ((cen[j] - cen[i]) * nrm[i]).sum(1) < 0
-            thin[i[behind]] = True
+        _mark_thin(thin, nrm, cen, r, c)
     return float(thin.mean())
 
 
@@ -280,6 +276,35 @@ def nearfield_pairs(centroids, radius: float):
     return rows, cols
 
 
+def _mark_thin(thin, nrm, cen, r, c):
+    opposite = (nrm[r] * nrm[c]).sum(1) < -0.5
+    if opposite.any():
+        i, j = r[opposite], c[opposite]
+        behind = ((cen[j] - cen[i]) * nrm[i]).sum(1) < 0
+        thin[i[behind]] = True
+
+
+def _nearfield_stats(centroids, normals, radius):
+    """Count the diagonal and both orders of each pair, in bounded row blocks."""
+    from scipy.spatial import cKDTree
+    cen = np.asarray(centroids, np.float64)
+    nrm = np.asarray(normals, np.float64)
+    tree = cKDTree(cen)
+    counts = tree.query_ball_point(cen, radius, return_length=True)
+    ends = np.cumsum(counts, dtype=np.int64)
+    thin = np.zeros(len(cen), bool)
+    first = 0
+    while first < len(cen):
+        limit = 65536 + (ends[first - 1] if first else 0)
+        stop = max(first + 1, np.searchsorted(ends, limit, side="right"))
+        rows = np.repeat(np.arange(first, stop), counts[first:stop])
+        neighbors = tree.query_ball_point(cen[first:stop], radius, return_sorted=False)
+        cols = np.concatenate(neighbors)
+        _mark_thin(thin, nrm, cen, rows, cols)
+        first = stop
+    return int(counts.sum(dtype=np.int64)), float(thin.mean())
+
+
 class NearField:
     """Near-field pairs and sparse matrix size for a mesh.
 
@@ -287,6 +312,9 @@ class NearField:
     ----------
     mesh : Mesh
         Surface mesh used by the iterative solver.
+    store_pairs : bool, optional
+        Keep the pair indices for reuse. With False, count the entries in
+        blocks and construct the indices only when a solve needs them.
 
     Attributes
     ----------
@@ -296,18 +324,27 @@ class NearField:
         Fraction of elements in thin walls.
     """
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, *, store_pairs=True):
         self._centroids = np.array(mesh.centroids, dtype=np.float64, copy=True)
         self._normals = np.array(mesh.normals, dtype=np.float64, copy=True)
         self._radius = NEARFIELD_RADIUS * mean_edge(mesh.verts, mesh.tris)
+        if not store_pairs:
+            self._pairs = None
+            self.nnz, self.thin_fraction = _nearfield_stats(
+                self._centroids, self._normals, self._radius)
+            return
         self._pairs = nearfield_pairs(self._centroids, self._radius)
         self.nnz = len(self._centroids) + len(self._pairs[0])
         self.thin_fraction = thin_fraction(self._normals, self._centroids, self._pairs)
 
-    def _for_mesh(self, centroids, normals, radius):
+    def _check_mesh(self, centroids, normals, radius):
         if (radius != self._radius or not np.array_equal(centroids, self._centroids)
                 or not np.array_equal(normals, self._normals)):
             raise ValueError("nearfield does not match the mesh")
+
+    def _indices(self):
+        if self._pairs is None:
+            return nearfield_pairs(self._centroids, self._radius)
         return self._pairs
 
 

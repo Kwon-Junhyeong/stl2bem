@@ -642,7 +642,7 @@ def _run(args):
     nearfield = None
     if args.solver == "iterative":
         from .iterative import NearField, THIN_FRACTION
-        nearfield = NearField(mesh)
+        nearfield = NearField(mesh, store_pairs=False)
     if nearfield is not None and krylov == "auto":
         thin = nearfield.thin_fraction
         krylov = "gmres" if (n_chief == 0 or thin >= THIN_FRACTION) else "lsqr"
