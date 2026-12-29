@@ -233,6 +233,51 @@ def test_mirror_directions(table, method):
     np.testing.assert_allclose(result["angle_bounds"], 0, atol=1e-9)
 
 
+@pytest.mark.parametrize("method", ["srp-phat", "music"])
+def test_stored_mirror_directions(tmp_path, method):
+    grid = bem.direction_grid(np.arange(0., 360., 10.), [-43., 43.])
+    freqs = np.arange(1, 17) * 500.
+    pos = np.array([[23, 11, 10], [-21, 11, 10], [24, -13, 10], [-20, -13, 10]]) * .001
+    for dz in (0., 1.e-8, 1.e-6):
+        path = tmp_path / f"array-{dz}.h5"
+        pos[2, 2] = .01 + dz
+        bem.write_free_field(pos, grid, freqs, path, verbose=False)
+        t = load_table(path)
+        out = doa_error(t, t, method=method, search="full")
+        if dz == 0.:
+            assert out["ambiguous"].all()
+            np.testing.assert_allclose(out["angle_bounds"][:, 0], 0., atol=1.e-9)
+            np.testing.assert_allclose(out["angle_bounds"][:, 1], 86., atol=1.e-9)
+        else:
+            from stl2bem.analysis import _stored_aliases
+            aliases = _stored_aliases(t.p, method)
+            assert all(not aliases(i).size for i in range(len(grid)))
+            # A small phase change can still leave the summed SRP score tied.
+            if dz == 1.e-6 or method == "music":
+                assert not out["ambiguous"].any()
+
+
+def test_mirror_directions_after_frequency_join(tmp_path):
+    grid = bem.direction_grid(np.arange(0., 360., 45.), [-43., 43.])
+    freqs = np.arange(1, 17) * 500.
+    pos = np.array([[23, 11, 10], [-21, 11, 10], [24, -13, 10], [-20, -13, 10]]) * .001
+    path = tmp_path / "steering.h5"
+    bem.write_free_field(pos, grid, freqs, path, verbose=False)
+    t = load_table(path)
+    promoted = t.interpolate_frequencies(freqs)
+    combined = bem.join_frequencies(t.select(freqs=slice(8)), promoted.select(freqs=slice(8, None)))
+    for model in (free_field(t), promoted, combined):
+        assert doa_error(t, model, method="music")["ambiguous"].all()
+
+
+def test_doa_frequency_mismatch(table):
+    t = load_table(table)
+    model = free_field(t)
+    model.freqs = model.freqs + .001
+    with pytest.raises(ValueError, match="same receivers and frequencies"):
+        doa_error(t, model)
+
+
 def test_tied_pole_and_repeated_sources(table):
     t = load_table(table, band=(500, 1500))
     out = doa_error(t, t, sources=[0, 3, 3, -1])

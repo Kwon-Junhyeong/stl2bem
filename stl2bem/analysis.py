@@ -1440,6 +1440,13 @@ def azimuth_ring(n: int = 360, elevation_deg: float = 0.0) -> np.ndarray:
     return np.column_stack([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.full(n, np.sin(e))])
 
 
+def _phase_product(a, b):
+    """Normalize each microphone pair before combining frequencies."""
+    cross = np.multiply(a, np.conj(b), dtype=np.complex128)
+    cross /= np.abs(cross) + 1e-30
+    return cross
+
+
 def _srp_phat(X, S):
     """SRP-PHAT scores for observations (R, F) or (R, B, F) and steering vectors (R, G, F).
 
@@ -1450,10 +1457,8 @@ def _srp_phat(X, S):
     out = np.zeros((*X.shape[1:-1], S.shape[1]))
     for i in range(R):
         for j in range(i + 1, R):
-            g = X[i] * np.conj(X[j])
-            g = g / (np.abs(g) + 1e-30)
-            s = S[i] * np.conj(S[j])
-            s = s / (np.abs(s) + 1e-30)
+            g = _phase_product(X[i], X[j])
+            s = _phase_product(S[i], S[j])
             out += (np.conj(s) @ g.T).real.T
     return out
 
@@ -1493,8 +1498,7 @@ def _phase_pairs(p):
     k = 0
     for i in range(r):
         for j in range(i + 1, r):
-            cross = p[i] * np.conj(p[j])
-            cross = cross / (np.abs(cross) + 1e-30)
+            cross = _phase_product(p[i], p[j])
             pairs[:, k, :, 0] = cross.real
             pairs[:, k, :, 1] = cross.imag
             k += 1
@@ -1588,6 +1592,60 @@ def _permuted_microphones(truth, model):
             and np.unique(order).size == len(truth) and np.any(order != np.arange(len(truth))))
 
 
+def _stored_aliases(steering, method):
+    """Find directions with matching relative microphone responses."""
+    if min(steering.shape[:2]) < 2:
+        return None
+
+    def phases(z):
+        magnitude = np.abs(z)
+        return z / np.where(magnitude > 0, magnitude, 1.)
+
+    # A single pair screens the grid. Confirm each match with every receiver
+    # and frequency, using the strongest channel as the phase reference.
+    count, _, bins = steering.shape
+    pair = steering[[0, -1], :, -1].astype(np.complex128)
+    signature = phases(pair[0] * pair[1].conj())
+    # Two cross products contain four rounded factors, each with unit
+    # roundoff eps/2. Allow for their products and phase normalization.
+    single = 3 * np.finfo(np.float32).eps
+    double = 64 * np.finfo(float).eps
+
+    def stored(z):
+        # Selecting stored nodes during interpolation can promote them to complex128.
+        with np.errstate(over="ignore", under="ignore"):
+            return np.all(z == z.astype(np.complex64), axis=0)
+
+    columns = max(1, _SRP_BLOCK_BYTES // (128 * count * bins))
+
+    def matches(best):
+        other = np.flatnonzero(abs(signature - signature[best]) <= single)
+        other = other[other != best]
+        if not other.size:
+            return other
+        a = steering[:, best, :].astype(np.complex128)
+        ref = np.argmax(abs(a), axis=0)
+        a_stored = stored(a)
+        f = np.arange(bins)
+        if method == "srp-phat":
+            a = phases(a)
+        keep = np.empty(len(other), bool)
+        for start in range(0, len(other), columns):
+            rows = slice(start, start + columns)
+            b = steering[:, other[rows], :].astype(np.complex128)
+            tol = np.where(a_stored & stored(b), single, double)
+            if method == "srp-phat":
+                b = phases(b)
+            left = a[:, None, :] * b[ref, :, f].T
+            right = b * a[ref, f]
+            same = abs(left - right) <= tol * np.maximum(abs(left), abs(right))
+            same &= (a[:, None, :] == 0) == (b == 0)
+            keep[rows] = same.all(axis=(0, 2))
+        return other[keep]
+
+    return matches
+
+
 def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
               search: str = "azimuth", sources=None, *, min_separation=None) -> dict:
     """Estimate the angular error for each source direction using a steering table.
@@ -1619,7 +1677,9 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``"true"`` and ``"estimate"`` (unit vectors, shape (S, 3)), ``"angle"`` (great-circle
         error [deg], shape (S,)) and, with ``search="azimuth"``, ``"azimuth_error"`` [deg].
         ``"elevation_error"`` is the estimated elevation minus the true elevation [deg].
-        ``"ambiguous"`` marks sources with distinct directions tied for the highest score.
+        ``"ambiguous"`` marks ties between distinct directions. This includes directions
+        with indistinguishable relative microphone responses at the stored precision,
+        even if roundoff changes the score. SRP-PHAT compares phases only.
         ``"angle_bounds"`` gives the minimum and maximum great-circle errors [deg] among
         the tied directions, shape (S, 2). ``"elevation_bounds"`` gives the corresponding
         range of signed elevation errors. The estimate uses the first maximum.
@@ -1646,7 +1706,7 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         different order. The calculation uses the supplied channel order.
     """
     if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
-            or not np.allclose(truth.freqs, model.freqs)):
+            or not np.array_equal(truth.freqs, model.freqs)):
         raise ValueError("truth and model need the same receivers and frequencies")
     f_sel = _band_mask(truth.freqs, band)
     if not f_sel.any():
@@ -1670,6 +1730,7 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         warnings.warn("Microphone positions match in a different order. "
                       "Check the channel order in truth and model.", stacklevel=2)
     S = model.p[:, :, f_sel]
+    aliases = _stored_aliases(S, method)
     est = np.empty((len(src), 3))
     bounds = np.empty((len(src), 2))
     elevation_bounds = np.empty_like(bounds)
@@ -1699,6 +1760,10 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
                 separation[n] = angles[second]
                 score_gap[n] = (scores[best] - scores[second]) / scale
         tied = np.flatnonzero(scores[best] - scores <= 1e-14 + 1e-12 * abs(scores[best]))
+        if aliases is not None:
+            extra = aliases(best)
+            if extra.size:
+                tied = np.union1d(tied, extra)
         if tied.size > 1:
             candidates = model.doa[tied]
             if np.any(angle_between(est[n], candidates) > 1e-9):
