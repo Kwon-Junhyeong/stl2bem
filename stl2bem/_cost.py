@@ -154,7 +154,8 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
                   krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1, *,
                   nearfield_nnz=None, check_pressure=False, mixed=False, correction_nnz=None,
-                  gpu_multiprocessors=None, double_coordinates=False, reuse_adjoint=False):
+                  gpu_multiprocessors=None, double_coordinates=False, reuse_adjoint=False,
+                  frequency_workers=1):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -219,6 +220,9 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     double_coordinates : bool, optional
         Allow for double precision geometry with single precision matrix entries.
         Timings use the original single precision calibration.
+    frequency_workers : int, optional
+        Maximum simultaneous CPU factorizations. Memory includes the extra
+        matrices. Times refer to one worker.
     reuse_adjoint : bool, optional
         Include previous receiver solutions. Times assume independent solves.
     check_pressure : bool
@@ -290,6 +294,11 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
               dyn_quad, itemsize, correction_nnz)
     (N, R, D, n_chief, n_freq, n_free, doa_chunk, dyn_quad, itemsize, correction_nnz) = (
         int(v) if isinstance(v, np.integer) else v for v in counts)
+    frequency_workers = positive_count(frequency_workers, "frequency_workers")
+    if frequency_workers > 1 and (gpu or itemsize != 16 or mixed or solver != "direct"
+                                  or formulation != "chief" or incidence != "plane"):
+        raise ValueError("frequency_workers > 1 requires direct CPU solves for "
+                         "rigid plane waves in double precision")
     wide = double_coordinates and itemsize == 8
     extra = 0
     if wide:
@@ -495,6 +504,10 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
             if compact:
                 rhs += 16 * n_chief * N  # conjugate of the extra rows
             peak = max(setup, mat + rhs + scale * rec + 32 * fields)
+        # The first factorization initializes the shared geometry. Each
+        # outstanding solve holds a separate matrix and factor workspace.
+        concurrent = max(1, min(frequency_workers, n_freq - n_free - 1))
+        peak += (concurrent - 1) * max(setup, mat)
         mem = 0.5e9 + peak + 8 * R * D
         per_freq = 4.9e-11 * N ** 2.89 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
     if not gpu and n_freq - n_free > 1 and integration == "analytic":
