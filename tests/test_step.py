@@ -125,6 +125,28 @@ def test_joined_lid_and_cavity(tmp_path):
     assert outer.info["volume_m3"] == pytest.approx(1100e-9)
 
 
+@pytest.mark.parametrize("mode", ["surface", "snap"])
+def test_microphone_on_a_sealed_wall(tmp_path, mode):
+    import stl2bem as bem
+
+    path = tmp_path / "sealed.step"
+    with _assembly(path) as cad:
+        base = cad.addBox(0, 0, 0, 20, 14, 10)
+        hole = cad.addBox(2, 3, 3, 16, 8, 8)
+        cad.cut([(3, base)], [(3, hole)])
+        cad.addBox(0, 0, 10, 20, 14, 2)
+    settings = dict(target_edge=6, units="mm", fuse_touching=True, receivers=mode)
+    mics = [[8.1, 7.2, 12.], [8.1, 7.2, 3.]]
+    assert len(bem.inspect_microphones(path, mics[:1], **settings)) == 1
+    with pytest.raises(ValueError, match="microphone 2 .*sealed cavity"):
+        bem.inspect_microphones(path, mics, **settings)
+    with pytest.raises(ValueError, match="microphone 2 .*sealed cavity"):
+        bem.simulate(path, mics, freqs=[250, 500], azimuths=[0, 90], **settings)
+    with pytest.warns(UserWarning, match="removal of enclosed surfaces"):
+        _, inside = bem.inspect_microphones(path, mics, exterior_only=True, **settings)
+    assert inside.distance_m >= 0.003 - 1e-12
+
+
 def test_fusion_requires_a_boolean():
     with pytest.raises(ValueError, match="fuse_touching"):
         mesh_from_step(HOUSING, target_edge=3, fuse_touching="False")
