@@ -109,7 +109,8 @@ class Table:
         f = np.flatnonzero(_band_mask(self.freqs, (hz, hz)))
         if not f.size:
             nearest = self.freqs[np.argmin(abs(self.freqs.astype(np.float64) - hz))]
-            raise ValueError(f"{hz:.15g} Hz is absent. Nearest frequency: {nearest:.15g} Hz")
+            raise ValueError(f"{_lookup_value(hz)} Hz is absent. "
+                             f"Nearest frequency: {_lookup_value(nearest)} Hz")
         result = self.p[:, d[0], f[0]]
         if d.size > 1 or f.size > 1:
             _check_duplicates(self.p[:, d[:, None], f], result[:, None, None])
@@ -181,8 +182,9 @@ class Table:
         if not d.size:
             nearest = np.argmin(angle_between(self.doa, direction))
             a, e = self.az_el
-            raise ValueError(f"({az:g}, {el:g}) deg is absent. Nearest direction: "
-                             f"({a[nearest]:.8g}, {e[nearest]:.8g}) deg")
+            requested = f"({_lookup_value(az)}, {_lookup_value(el)})"
+            closest = f"({_lookup_value(a[nearest])}, {_lookup_value(e[nearest])})"
+            raise ValueError(f"{requested} deg is absent. Nearest direction: {closest} deg")
         if self.sources is not None:
             if distance is not None:
                 # An angle read back from the table already includes coordinate rounding.
@@ -891,6 +893,11 @@ def _pressure_grid(table):
     return f, p
 
 
+def _lookup_value(value):
+    """Keep distinct coordinates distinguishable in a failed lookup."""
+    return str(float(value)).removesuffix(".0")
+
+
 def _scalar(value, name):
     x = np.asarray(value)
     if x.ndim or x.dtype.kind not in "iuf" or not np.isfinite(x):
@@ -909,7 +916,8 @@ def _ring_indices(grid, sources, elevation, distance):
     match = np.flatnonzero(abs(levels - el) <= np.degrees(np.finfo(np.float32).eps))
     if not match.size:
         nearest = levels[np.argmin(abs(levels - el))]
-        raise ValueError(f"{el:g} deg is absent. Nearest elevation: {nearest:.8g} deg")
+        raise ValueError(f"{_lookup_value(el)} deg is absent. "
+                         f"Nearest elevation: {_lookup_value(nearest)} deg")
     if match.size != 1:
         raise ValueError(f"multiple elevations match {el:g} deg")
     indices = np.flatnonzero(groups == match[0])
@@ -1056,7 +1064,8 @@ def _source_indices(sources, indices, distance, *, direction=None):
         return indices
     if not same.any():
         nearest = radii[np.argmin(abs(radii - distance))]
-        raise ValueError(f"{distance:g} m is absent. Nearest distance: {nearest:g} m")
+        raise ValueError(f"{_lookup_value(distance)} m is absent. "
+                         f"Nearest distance: {_lookup_value(nearest)} m")
     return indices[same]
 
 
