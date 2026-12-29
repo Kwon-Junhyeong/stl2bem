@@ -1020,10 +1020,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if use_chief:
         data["chief_points"] = np.asarray(chief_points, np.float64)
     elif not bm and not beta and impedance is None:
-        from .chief import _interior_bound
+        from .chief import _interior_bound, _interior_notice
         bound = _interior_bound(surface_vertices(verts, tris), c)
         if bound is not None:
             attrs["interior_bound_hz"] = bound
+            if rigid_plane_z is not None:
+                notice = _interior_notice(bound, freqs, rigid_plane=True)
+                if notice:
+                    warnings.warn(notice, RuntimeWarning, stacklevel=2)
     if chief_band:
         attrs["chief_cutoff_hz"] = cutoff
         data["chief_active"] = active.astype(np.uint8)

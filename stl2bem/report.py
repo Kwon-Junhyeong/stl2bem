@@ -199,7 +199,9 @@ def _summary(path):
         if f.attrs.get("save_adjoint") and "adjoint/rows" in f:
             print("Adjoint rows saved for additional plane-wave directions")
         print(f"Frequencies: {_span(hz, exact=True)} Hz, {done.sum()}/{len(hz)} complete")
-        if notice := _interior_notice(f.attrs.get("interior_bound_hz"), hz):
+        notice = _interior_notice(f.attrs.get("interior_bound_hz"), hz,
+                                  rigid_plane="rigid_plane_z" in f.attrs)
+        if notice:
             print(notice)
         if attempts.any():
             print(f"Failed solves or pressure checks: {attempts.sum()}")

@@ -38,16 +38,17 @@ def _interior_bound(verts, c):
         return None
 
 
-def _interior_notice(bound, freqs):
+def _interior_notice(bound, freqs, *, rigid_plane=False):
     """Locate samples where the box bound cannot exclude an irregular frequency."""
     if bound is None or not np.isfinite(bound) or bound <= 0:
         return None
     exposed = freqs[freqs >= bound]
     if not len(exposed):
         return None
+    advice = ("Check sharp peaks with interior CHIEF points." if rigid_plane else
+              "Check sharp peaks with CHIEF points or the Burton-Miller formulation.")
     return (f"No CHIEF points. From {axis_value(exposed.min())} Hz in this sweep, the box bound "
-            f"({bound:.6g} Hz) cannot rule out interior resonances. "
-            "Check sharp peaks with CHIEF points or the Burton-Miller formulation.")
+            f"({bound:.6g} Hz) cannot rule out interior resonances. {advice}")
 
 
 def _chief_weights(freqs, cutoff):

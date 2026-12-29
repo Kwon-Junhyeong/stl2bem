@@ -62,6 +62,17 @@ def test_image_body(device, tmp_path, mode, chief, rule):
         np.testing.assert_allclose(result.p, expected, atol=2e-6, rtol=2e-6)
 
 
+def test_plane_without_interior_points(device, tmp_path, capsys):
+    out = tmp_path / "plane.h5"
+    with pytest.warns(RuntimeWarning, match="No CHIEF points") as caught:
+        solve(device, out, bem.direction_grid([0, 90]), freqs=[1000., 7000.],
+              rigid_plane_z=0.)
+    assert "Burton-Miller" not in str(caught[0].message)
+    main(["inspect", str(out)])
+    detail = capsys.readouterr().out
+    assert "No CHIEF points" in detail and "Burton-Miller" not in detail
+
+
 def test_plane_rows_and_resume(device, tmp_path):
     path, grid = tmp_path / "saved.h5", bem.direction_grid([0, 37, 81], [0, 37])
     opts = dict(receivers=[[.071, .05, .11]], save_adjoint=True, frequency_workers=2)

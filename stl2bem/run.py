@@ -675,7 +675,9 @@ def _run(args):
     n_chief = len(pts) if use_chief else 0
     if not n_chief and not coated and args.formulation == "chief":
         bound = _interior_bound(used, args.c_sound)
-        if notice := _interior_notice(bound, freqs):
+        plane = args.rigid_plane_z is not None
+        notice = _interior_notice(bound, freqs, rigid_plane=plane)
+        if notice and (args.dry_run or not plane):
             print(f"  [WARN] {notice}")
     krylov = args.krylov
     nearfield = None
