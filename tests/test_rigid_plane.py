@@ -199,7 +199,7 @@ def test_compiled_image_columns(device, quad, monkeypatch):
     assert not image_boundary(out[:el.n], k, el, -1.e8, 1.)
 
 
-@pytest.mark.skipif(not bem.gpu_available(), reason="requires a CUDA device")
+@pytest.mark.skipif(not bem.gpu_available()[0], reason="requires a CUDA device")
 @pytest.mark.parametrize("rule", ["analytic", "near"])
 def test_plane_on_gpu(device, rule, tmp_path):
     path = tmp_path / "pressure.h5"
