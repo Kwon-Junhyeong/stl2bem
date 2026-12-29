@@ -1174,6 +1174,18 @@ def test_boundary_geometry_reuse(rule, quad):
                                   double_layer(40., off_surface, reference, np.complex128))
 
 
+@pytest.mark.parametrize("k", [0., 1., 440.])
+def test_dynamic_factor_across_tiles(k):
+    radii = np.geomspace(1e-200, 12., 8192)
+    radii[:4] = [0., np.nextafter(.1, 0.), .1, np.nextafter(.1, 1.)]
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        actual, safe = _dynamic_factor(np, k, radii, np.complex128)
+        pieces = [_dynamic_factor(np, k, r, np.complex128)[0]
+                  for r in np.array_split(radii, 8)]
+    np.testing.assert_array_equal(safe, np.where(radii > 0., radii, 1.))
+    np.testing.assert_allclose(actual, np.concatenate(pieces), atol=0, rtol=1e-13)
+
+
 def test_boundary_geometry_budget():
     el = _elements(mesh_from_arrays(*icosphere(.07, 1)))
     el._cache_boundary = True
