@@ -199,7 +199,8 @@ class Table:
             raise ValueError("distance applies only to point sources")
         return d
 
-    def interpolate_frequencies(self, freqs, *, rational_order=None) -> "Table":
+    def interpolate_frequencies(self, freqs, *, rational_order=None,
+                                spline_residual=False) -> "Table":
         """Estimate complex pressures at frequencies within the sampled range.
 
         Parameters
@@ -210,6 +211,9 @@ class Table:
             Fit a common denominator of degree m and a numerator of degree m + 2
             per response. Requires at least m + 4 frequencies and enough independent
             responses to determine the denominator. Omit for cubic splines.
+        spline_residual : bool, optional
+            With a rational fit, interpolate the numerator residuals using cubic
+            splines so the fitted curve passes through the samples.
 
         Returns
         -------
@@ -228,7 +232,9 @@ class Table:
         -----
         Cubic splines interpolate the real and imaginary parts separately.
         The optional rational fit uses all channels and directions together.
-        At stored frequencies both methods return the original samples.
+        At stored frequencies all methods return the original samples. A rational
+        least-squares curve can differ from them as it approaches a sample.
+        Correcting the residuals restores continuity but can amplify errors near a pole.
         Check intermediate frequencies against independent solves. A resonance
         between two samples can go undetected. A finer interpolated grid
         cannot recover arrivals lost to coarse frequency sampling.
@@ -243,6 +249,7 @@ class Table:
             raise ValueError("requested frequencies must be within "
                              f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
 
+        _check_spline_residual(spline_residual, rational_order)
         result = np.empty((*p.shape[:2], target.size), dtype=np.complex128)
         index = np.searchsorted(f, target)
         stored = f[index] == target
@@ -257,7 +264,7 @@ class Table:
             if f.size < order + 4:
                 raise ValueError(f"rational_order={order} requires at least {order + 4} samples")
             if missing.size:
-                _rational_estimate(f, p, missing, order, result, ~stored)
+                _rational_estimate(f, p, missing, order, result, ~stored, spline_residual)
 
         keys = ("c_sound", "origin_shift", "convention", "incidence", "azimuth_step_deg",
                 "normalized_directions", "explicit_ranges", "rigid_plane_z")
@@ -273,6 +280,8 @@ class Table:
             attrs["interpolation_spacing_hz"] = gap
         if rational_order is not None:
             attrs["frequency_rational_order"] = order
+            if spline_residual:
+                attrs["frequency_spline_residual"] = True
         sources = None if self.sources is None else self.sources.copy()
         return Table(result, self.doa.copy(), target.copy(), self.positions.copy(), attrs,
                      sources, _input_rows=self._input_rows)
@@ -282,7 +291,7 @@ class Table:
         return "frequency_nodes_hz" in self.attrs or self.attrs.get("frequency_interpolated", False)
 
     def suggest_frequency_checks(self, freqs, *, count, min_spacing=0., rational_order=None,
-                                 scales=(1., .1, 1.)):
+                                 scales=(1., .1, 1.), compare_order=None, spline_residual=False):
         """Select frequencies for direct solves where two interpolants disagree most.
 
         Parameters
@@ -295,11 +304,17 @@ class Table:
         min_spacing : float
             Minimum separation in Hz between selected checks.
         rational_order : int, optional
-            Compare rational fits of degrees m and m - 1 in the denominator.
-            Requires m of at least two. Omit to compare cubic and linear interpolation.
+            Denominator degree of the reference fit. Omit to compare cubic and
+            linear interpolation.
         scales : tuple of three floats
             Positive scales for relative complex difference in percent, level
             difference in dB and phase difference in degrees.
+        compare_order : int, optional
+            A different positive denominator degree for the second fit. Defaults
+            to one less than `rational_order`. Each fit needs at least four more
+            samples than its degree.
+        spline_residual : bool, optional
+            Apply the numerator correction in `interpolate_frequencies` to both fits.
 
         Returns
         -------
@@ -317,19 +332,29 @@ class Table:
         -----
         At each microphone and elevation, divide the relative difference and the
         95th percentiles of absolute level and phase differences by their scales.
-        The largest of these ratios sets the priority. The degree m fit supplies
-        the reference pressure when requested. Otherwise the spline is the reference.
+        The largest of these ratios sets the priority. The reference pressure
+        comes from the fit of degree `rational_order` or from the cubic spline.
         Exact nulls take priority over finite scores.
         Both fits can miss the same resonance. Compare with direct solves before
         using the interpolated pressures.
         """
         if self._frequency_interpolated:
             raise ValueError("use the original samples to select frequency checks")
-        order = None
+        _check_spline_residual(spline_residual, rational_order)
+        order = other = None
         if rational_order is not None:
             order = positive_count(rational_order, "rational_order")
-            if order < 2:
-                raise ValueError("frequency checks require rational_order of at least two")
+            if compare_order is None:
+                if order < 2:
+                    raise ValueError("frequency checks require rational_order of at least two "
+                                     "unless compare_order is specified")
+                other = order - 1
+            else:
+                other = positive_count(compare_order, "compare_order")
+                if other == order:
+                    raise ValueError("compare_order must differ from rational_order")
+        elif compare_order is not None:
+            raise ValueError("compare_order requires rational_order")
         count = positive_count(count, "count")
         spacing = _scalar(min_spacing, "min_spacing")
         if spacing < 0:
@@ -339,7 +364,7 @@ class Table:
                 or not np.isfinite(scales).all() or (scales <= 0).any()):
             raise ValueError("scales must contain three positive finite values")
         f, p = _pressure_grid(self)
-        minimum = (order or 0) + 4
+        minimum = max(order or 0, other or 0) + 4
         if len(f) < minimum or (np.diff(f) <= 0).any():
             raise ValueError(f"frequency checks require at least {minimum} increasing samples")
         candidates = np.unique(frequencies(np.atleast_1d(freqs)))
@@ -350,7 +375,8 @@ class Table:
         if not candidates.size:
             return candidates
         _, groups = elevation_groups(directions(self.doa, stored=True))
-        scores = _frequency_scores(f, p, candidates, order, groups, scales)
+        scores = _frequency_scores(f, p, candidates, order, other, groups, scales,
+                                   spline_residual)
         ranked = np.argsort(-scores, kind="stable")
         if spacing == 0:
             return candidates[ranked[:count]]
@@ -820,8 +846,15 @@ def _direction_spline(values, levels, rings, target, n_az):
 _FIT_BLOCK_BYTES = 8 * 1024**2
 
 
-def _rational_fit(f, p, targets, order):
-    """Return the evaluation and projection matrices for a shared rational denominator."""
+def _check_spline_residual(enabled, order):
+    if not isinstance(enabled, (bool, np.bool_)):
+        raise ValueError("spline_residual must be a boolean")
+    if enabled and order is None:
+        raise ValueError("spline_residual requires rational_order")
+
+
+def _rational_fit(f, p, targets, order, spline_residual):
+    """Fit the shared denominator and return a block evaluator and its column limit."""
     width = f[-1] - f[0]
     x = 2 * ((f - f[0]) / width) - 1
     u = 2 * ((targets - f[0]) / width) - 1
@@ -860,7 +893,24 @@ def _rational_fit(f, p, targets, order):
 
     evaluate = np.vander(u, order + 3) / at_targets[:, None]
     project = np.linalg.solve(r, q.T) * at_nodes
-    return evaluate, project, step
+
+    def prepare(values):
+        coefficients = project @ values
+        if not spline_residual:
+            return lambda sl: evaluate[sl] @ coefficients
+
+        from scipy.interpolate import CubicSpline
+
+        residual = at_nodes[:, None] * values - basis @ coefficients
+        spline = CubicSpline(f, residual, axis=0, extrapolate=False)
+
+        def predict(sl):
+            fit = evaluate[sl] @ coefficients
+            return fit + spline(targets[sl]) / at_targets[sl, None]
+
+        return predict
+
+    return prepare, step
 
 
 def _fit_blocks(p, step):
@@ -870,17 +920,18 @@ def _fit_blocks(p, step):
             yield i, block, channel[block].T.astype(np.complex128, copy=False)
 
 
-def _rational_estimate(f, p, targets, order, result, mask):
+def _rational_estimate(f, p, targets, order, result, mask, spline_residual):
     """Fit a common denominator to pressure traces and fill missing frequencies."""
-    evaluate, project, step = _rational_fit(f, p, targets, order)
+    prepare, step = _rational_fit(f, p, targets, order, spline_residual)
     for i, block, values in _fit_blocks(p, step):
-        fitted = evaluate @ (project @ values)
+        predict = prepare(values)
+        fitted = predict(slice(None))
         if not np.isfinite(fitted).all():
             raise ValueError("non-finite pressure in the rational fit")
         result[i, block][:, mask] = fitted.T
 
 
-def _frequency_scores(f, p, candidates, order, groups, scales):
+def _frequency_scores(f, p, candidates, order, other, groups, scales, spline_residual):
     """Maximum scaled discrepancy per candidate over receivers and elevations."""
     if order is None:
         from scipy.interpolate import CubicSpline
@@ -888,8 +939,8 @@ def _frequency_scores(f, p, candidates, order, groups, scales):
         j = np.searchsorted(f, candidates)
         weight = ((candidates - f[j - 1]) / (f[j] - f[j - 1]))[:, None]
     else:
-        a, x, _ = _rational_fit(f, p, candidates, order)
-        b, y, _ = _rational_fit(f, p, candidates, order - 1)
+        first, _ = _rational_fit(f, p, candidates, order, spline_residual)
+        second, _ = _rational_fit(f, p, candidates, other, spline_residual)
     scores = np.zeros(len(candidates))
     indices = np.argsort(groups, kind="stable")
     for ring in np.split(indices, np.cumsum(np.bincount(groups))[:-1]):
@@ -900,7 +951,7 @@ def _frequency_scores(f, p, candidates, order, groups, scales):
             if order is None:
                 spline = CubicSpline(f, values, axis=0)
             else:
-                high, low = x @ values, y @ values
+                reference, alternative = first(values), second(values)
             for i in range(0, len(candidates), step):
                 sl = slice(i, i + step)
                 if order is None:
@@ -908,7 +959,7 @@ def _frequency_scores(f, p, candidates, order, groups, scales):
                     left, right = values[j[sl] - 1], values[j[sl]]
                     alt = left + weight[sl] * (right - left)
                 else:
-                    ref, alt = a[sl] @ high, b[sl] @ low
+                    ref, alt = reference(sl), alternative(sl)
                 if not np.isfinite(ref).all() or not np.isfinite(alt).all():
                     raise ValueError("non-finite pressure at a candidate frequency")
                 scores[sl] = np.maximum(scores[sl], _ring_disagreement(alt, ref, scales))
