@@ -59,6 +59,32 @@ def test_lookup_precision():
     assert "90.000001" in str(error.value)
 
 
+def test_explicit_ranges_across_directions(tmp_path):
+    from stl2bem import write_csv
+
+    grid = direction_grid(np.arange(0., 360., 45.))
+    base = Table(np.ones((1, 8, 2)), grid, np.array([0., 400.]), np.array([[.02, 0., 0.]]))
+    radius = np.float32(.1)
+    model = free_field(base, source_distance=radius)
+    for i, az in enumerate(range(0, 360, 45)):
+        with pytest.raises(ValueError, match="Nearest distance"):
+            model.spectrum(az, distance=.1)
+        np.testing.assert_array_equal(model.spectrum(az, distance=radius), model.p[:, i])
+    with pytest.raises(ValueError, match="Nearest distance"):
+        free_field(model).azimuth_rms(distance=.1)
+    with pytest.raises(ValueError, match="Nearest distance"):
+        model.interpolate_azimuths(0, distance=.1)
+    with pytest.raises(ValueError, match="Nearest distance"):
+        write_csv(model, tmp_path / "ring.csv", azimuth=0, distance=.1)
+
+    distances = np.array([.1, float(radius)])
+    pair = free_field(base, doa=grid[[0, 0]], source_distance=distances)
+    for i, distance in enumerate(distances):
+        np.testing.assert_array_equal(pair.spectrum(0, distance=distance), pair.p[:, i])
+    with pytest.raises(ValueError, match="Nearest distance"):
+        pair.spectrum(0, distance=distances.mean())
+
+
 def test_spectrum_preserves_both_axes(tmp_path):
     path = tmp_path / "array.h5"
     grid = direction_grid([0, 270], [-20, 0, 90])
