@@ -737,3 +737,32 @@ def test_cli_frequency_workers(device, tmp_path, capsys):
                              backend="numpy")
     assert result.attrs["precision"] == "double"
     np.testing.assert_allclose(result.p, reference.p, atol=1e-7, rtol=1e-6)
+
+
+def test_refine_near_point_sources(device, tmp_path, capsys):
+    body, mics = device
+    target = tmp_path / "local.h5"
+    opts = dict(units="mm", freqs=[0, 500, 1000], azimuths=[0, 180], backend="numpy",
+                source_distance=.041, source_edge_ratio=1., max_triangles=700)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        result = bem.simulate(body, mics, **opts)
+    assert 12 < result.attrs["n_full_mesh"] <= 700
+    assert result.attrs["source_edge_ratio"] == 1.
+    cmd = ["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+           "--frequencies", "0", "500", "1000", "--azimuths", "0", "180", "--precision", "double",
+           "--source_distance", ".041", "--source_edge_ratio", "1", "--max_triangles", "700",
+           "--out", str(target)]
+    main(cmd + ["--dry_run"])
+    assert f"12 to {result.attrs['n_full_mesh']} triangles" in capsys.readouterr().out
+    assert not target.exists()
+    main(cmd)
+    stored = bem.load_table(target)
+    np.testing.assert_array_equal(stored.sources, result.sources)
+    np.testing.assert_allclose(stored.p, result.p, rtol=2e-6, atol=2e-6)
+    opts["max_triangles"] = 20
+    with pytest.raises(ValueError, match="max_triangles"):
+        bem.simulate(body, mics, **opts)
+    opts.pop("source_distance")
+    with pytest.raises(ValueError, match="requires source_distance"):
+        bem.simulate(body, mics, **opts)

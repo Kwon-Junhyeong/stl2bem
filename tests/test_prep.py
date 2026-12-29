@@ -692,3 +692,32 @@ def test_exterior_cli(tmp_path, capsys):
     assert "enclosed shells removed: 1" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         main(args + ["--allow_open_mesh"])
+
+
+def test_refine_for_point_sources():
+    from stl2bem.panels import closest_points_on_triangles
+    from stl2bem.prep import refine_mesh
+
+    mesh = mesh_from_arrays(*box(.1, .06, .04, 3))
+    points = np.array([[.051, 0., 0.], [-.051, .031, .021]])
+    fine = refine_mesh(mesh, sources=points, source_edge_ratio=1., max_triangles=1500)
+    assert len(mesh.tris) < len(fine.tris) <= 1500
+    assert not fine.info["open_edges"] and fine.info["winding_consistent"]
+    tri = fine.verts[fine.tris]
+    h = np.linalg.norm(tri - np.roll(tri, 1, 1), axis=2).max(axis=1)
+    for p in points:
+        nearest = closest_points_on_triangles(p, *tri.transpose(1, 0, 2))
+        assert np.all(h <= np.linalg.norm(nearest - p, axis=1) + 1e-15)
+    areas = np.bincount(fine.source_triangle_indices, weights=fine.areas)
+    np.testing.assert_allclose(areas, mesh.areas)
+    again = refine_mesh(fine, sources=points[::-1], source_edge_ratio=1.)
+    np.testing.assert_array_equal(again.tris, fine.tris)
+
+
+@pytest.mark.parametrize("ratio", [None, 0, -1, True, np.inf, np.nan, [1.]])
+def test_invalid_source_refinement(ratio):
+    from stl2bem.prep import refine_mesh
+
+    mesh = mesh_from_arrays(*box(.1, .06, .04, 1))
+    with pytest.raises(ValueError, match="source_edge_ratio"):
+        refine_mesh(mesh, sources=[[.051, 0., 0.]], source_edge_ratio=ratio)
