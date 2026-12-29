@@ -495,3 +495,40 @@ def test_frequency_interpolation_bounds():
         with pytest.raises(ValueError, match="increasing"):
             table.select(freqs=indices).interpolate_frequencies(150)
     np.testing.assert_array_equal(table.interpolate_frequencies([100, 400]).p, 1)
+
+
+def test_point_source_steering_grid():
+    positions = np.array([[.024, 0., .004], [-.025, .003, .01]])
+    f = np.array([0., 250., 875., 1500., 2000.])
+    grid = direction_grid([0., 30., 90.])
+    t = Table(np.ones((2, 3, len(f))), grid, f, positions, {"c_sound": 340.})
+    truth = free_field(t, source_distance=.1)
+    np.testing.assert_allclose(truth.sources, .1 * grid)
+    assert truth.attrs["incidence"] == "point"
+    np.testing.assert_array_equal(free_field(truth).p, truth.p)
+    with pytest.warns(UserWarning, match="plane waves"):
+        plane = free_field(truth, doa=grid)
+    np.testing.assert_allclose(abs(plane.p), 1)
+    assert plane.sources is None
+
+    search = direction_grid([0., 0., 35., 90.])
+    radius = np.array([.1, .2, .09, .1])
+    model = free_field(truth, doa=search, source_distance=radius)
+    source = search * radius[:, None]
+    path = np.linalg.norm(positions[:, None] - source, axis=2)
+    phase = 2 * np.pi * (radius - path)[..., None] * f / 340.
+    expected = (radius / path)[..., None] * np.exp(1j * phase)
+    np.testing.assert_allclose(model.p, expected, atol=1e-14)
+    np.testing.assert_allclose(model.spectrum(0, distance=.2), expected[:, 1])
+    one = free_field(truth, doa=search[:1], source_distance=.1)
+    np.testing.assert_allclose(one.p, truth.p[:, :1])
+
+
+def test_point_source_steering_input():
+    t = Table(np.ones((1, 2, 2)), direction_grid([0., 90.]), np.array([0., 1000.]),
+              np.array([[.1, 0., 0.]]))
+    for radius in (0, -1, True, np.nan, np.inf, .2j, [.1], [.2, 0], [[.1], [.2]]):
+        with pytest.raises(ValueError, match="source_distance"):
+            free_field(t, source_distance=radius)
+    with pytest.raises(ValueError, match="coincide"):
+        free_field(t, source_distance=.1)
