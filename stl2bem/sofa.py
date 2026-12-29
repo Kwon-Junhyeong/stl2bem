@@ -6,13 +6,15 @@ is nominally 1 m for plane waves. ReceiverPosition uses mesh coordinates in metr
 """
 from __future__ import annotations
 
-import sys
+import argparse
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
 
 from ._inputs import check_source_distance, coordinates, directions, frequencies, source_positions
 from ._metadata import file_error, file_label, table_attribute
+from ._table_io import new_output
 from .analysis import Table, load_table
 
 COMMENT = ("Data[m, r, n] is the complex pressure at receiver r for source m at frequency n, "
@@ -183,20 +185,30 @@ def main(argv=None):
     int
         Zero on success.
     """
-    argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv[0] in ("-h", "--help"):
-        print("usage: python -m stl2bem.sofa table.h5 [out.sofa]")
-        return 0
-    src = Path(argv[0])
-    dst = Path(argv[1]) if len(argv) > 1 else src.with_suffix(".sofa")
+    parser = argparse.ArgumentParser(prog="python -m stl2bem.sofa", allow_abbrev=False,
+                                     description="Export a pressure table to SOFA.")
+    parser.add_argument("table", type=Path, help="input HDF5 table")
+    parser.add_argument("output", type=Path, nargs="?",
+                        help="output file (default: input name with the .sofa suffix)")
+    parser.add_argument("--sample-rate", type=float, metavar="HZ",
+                        help="write GeneralFIR impulse responses at this rate (default: GeneralTF)")
+    parser.add_argument("--taper-from", type=float, metavar="HZ",
+                        help="start a half-cosine taper at this frequency (requires --sample-rate)")
+    parser.add_argument("--overwrite", action="store_true", help="replace an existing SOFA file")
+    args = parser.parse_intermixed_args(argv)
+    if args.taper_from is not None and args.sample_rate is None:
+        parser.error("--taper-from requires --sample-rate")
     try:
-        print(f"wrote {file_label(write_sofa(src, dst))}")
+        dst = (args.output or args.table).with_suffix(".sofa")
+        with nullcontext(dst) if args.overwrite else new_output(dst) as path:
+            write_sofa(args.table, path, sample_rate=args.sample_rate, taper_from=args.taper_from)
+    except FileExistsError:
+        raise SystemExit(f"{file_label(dst)} exists. Use --overwrite to replace it.") from None
     except OSError as exc:
         raise SystemExit(file_error(exc)) from None
-    except ValueError as exc:
+    except (ValueError, ImportError) as exc:
         raise SystemExit(str(exc)) from None
-    except ImportError as e:  # sofar missing: one line instead of a traceback
-        raise SystemExit(str(e))
+    print(f"wrote {file_label(dst)}")
     return 0
 
 
