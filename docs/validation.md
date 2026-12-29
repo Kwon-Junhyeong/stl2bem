@@ -30,6 +30,31 @@ The historical runs below use the settings of the stated releases. The
 include the inputs, scripts and results. For a new model, check the
 [pressure change under mesh refinement](usage.md#comparing-two-meshes).
 
+### Rigid plane and point sources
+
+[The rigid plane tests](../tests/test_rigid_plane.py) compare the pressure above
+a plane with a free-space calculation containing the body and its mirror image.
+The reference uses both incident directions and the phase shift for the height
+of the plane. The tests cover surface microphones, exterior points and triangle
+centres, with and without interior constraints. This checks the discretized
+equations. Both solutions can share the same mesh error.
+
+For an exterior point source, compare the [response after local refinement](usage.md#refinement-near-point-sources)
+with the response on the original mesh. Keep the microphone positions fixed.
+In narrow gaps, refine both facing surfaces. A small linear system residual
+alone gives no bound on the microphone pressure error.
+
+### Vented housings
+
+At a resonance of an isolated air column, an intermediate pressure can
+be undefined even when the exterior pressure is finite. The
+[port tests](../tests/test_vented.py) check the coupled solution against
+an air column with a known radiation load. They also evaluate the
+[example housing](../examples/array) at a pole of the isolated interior
+and immediately to either side. These tests check continuity across the
+pole. To resolve a peak of the coupled system, sample both sides of the
+peak and repeat with a finer wall mesh and port cross section.
+
 ## Gallery
 
 Each image links to the model or its source. The colours show the surface
