@@ -23,69 +23,115 @@ also covers edges and vertices, CHIEF points, point sources and resource estimat
 
 ## Numerical checks and scale
 
-The [examples](../examples) reproduce the following checks and benchmarks.
-
-- On a [5,120-element sphere](#rigid-sphere-against-the-exact-solution) at ka = 3.7, the median field
-  difference from the exact solution was 8.6 × 10⁻⁴ of the incident amplitude.
-- The [matrix-free solver](#iterative-solver) solved a 202,800-element sphere with 8 microphones and 6,840
-  directions. Peak active CuPy memory was 0.74 GB, excluding the CUDA context. The dense complex64
-  matrix alone would require about 330 GB.
+A comparison with an exact solution tests both the mesh and the solver.
+Comparing two solvers on the same mesh isolates differences in the linear solve.
+The historical runs below use the settings of the stated releases. The
+[archived examples](https://github.com/Kwon-Junhyeong/stl2bem/tree/v0.9.0/examples)
+include the inputs, scripts and results. For a new model, check the
+[pressure change under mesh refinement](usage.md#comparing-two-meshes).
 
 ## Gallery
 
-Six objects modeled in Fusion and exported as STL in mm, with 3,800 to 12,000 triangles each
-([examples/gallery](../examples/gallery)).
+Each image links to the model or its source. The colours show the surface
+pressure magnitude for one plane wave. White marks the incident magnitude,
+orange a higher value and blue a lower one. Each shape shows one frequency.
+See the [usage guide](usage.md) for microphone responses over a frequency band.
 
-![surface pressure](img/fig_gallery_surface.png)
+<p>
+  <a href="https://github.com/BoosterRobotics/booster_assets/tree/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1"><img src="img/gallery/t1.png" width="160" alt="Booster T1"></a>
+  <a href="https://doi.org/10.18154/RWTH-2020-11307"><img src="img/gallery/kemar.png" width="160" alt="KEMAR mannequin"></a>
+  <a href="../examples/devices/speaker.stl"><img src="img/gallery/speaker.png" width="160" alt="Smart speaker"></a>
+  <a href="../examples/array/housing.stl"><img src="img/gallery/housing.png" width="160" alt="Ported housing"></a>
+  <a href="../examples/gallery/models/boat.stl"><img src="img/gallery/boat.png" width="160" alt="Boat"></a>
+  <a href="../examples/gallery/models/bell.stl"><img src="img/gallery/bell.png" width="160" alt="Bell"></a>
+  <a href="../examples/gallery/models/mug.stl"><img src="img/gallery/mug.png" width="160" alt="Mug"></a>
+  <a href="../examples/gallery/models/bottle.stl"><img src="img/gallery/bottle.png" width="160" alt="Bottle"></a>
+  <a href="../examples/gallery/models/pipe.stl"><img src="img/gallery/pipe.png" width="160" alt="Pipe"></a>
+  <a href="../examples/gallery/models/star.stl"><img src="img/gallery/star.png" width="160" alt="Star"></a>
+</p>
 
-The maps show the level a surface microphone would measure relative to the incident wave.
+The T1 images use an upper-body mesh adapted from [Booster Robotics](https://github.com/BoosterRobotics/booster_assets/tree/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1) ([BSD-3-Clause](https://github.com/BoosterRobotics/booster_assets/blob/12a97516f57469078707afb587a5f84c1cb110d1/LICENSE)).
+The mannequin shows simulated pressure on the KEMAR model by [H. Braren and J. Fels](https://doi.org/10.18154/RWTH-2020-11307)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
 
-![resonances](img/fig_resonance.png)
+The KEMAR image uses 2 kHz. The mug, bottle and pipe use 2.5 kHz, the T1
+and boat 3 kHz, and the speaker, bell and star 4 kHz. The housing uses
+8 kHz on a mesh refined from 944 to 3,776 triangles.
 
-Pressure at a point inside the hollow objects over frequency. The resonances follow from the geometry alone and
-agree with simple estimates:
+### Cavity resonances
 
-| object | stl2bem | estimate |
-|---|---|---|
-| mug (closed at the bottom) | 764 Hz | 775 Hz, quarter-wave resonance with end correction |
-| wine bottle | 144.5 Hz | about 160 Hz, Helmholtz resonator (crude neck model) |
-| elbow pipe (open at both ends) | 1445 Hz refined around the strongest peak; 700, 2150 and 2900 Hz on the 50 Hz grid of the sweep | n × 727 Hz, open pipe with end corrections |
+The [rigid cavity models](../examples/gallery/models) illustrate physical resonances.
+The 0.3.0 runs used one field microphone in the air inside each open cavity.
+Coordinates are in mm in the original CAD frame. Directions point toward the source.
+Each sweep added 31 samples within 1.5 grid steps of the strongest coarse peak.
+
+| Model | Microphone (x, y, z) | Plane wave from | Sweep | Peak | Simple estimate |
+|---|---|---|---|---:|---|
+| Mug | (0, 0, 30) | −x | 64 samples from 150 to 2,000 Hz | 764 Hz | 775 Hz, quarter wave with end correction |
+| Wine bottle | (0, 0, 80) | +x | 69 samples from 60 to 400 Hz | 144.5 Hz | About 160 Hz, Helmholtz resonator |
+| Elbow pipe | (40, 0, 120) | −z | 57 samples from 200 to 3,000 Hz | 1,445 Hz | Multiples of 727 Hz, open pipe with end corrections |
 
 ## Rigid sphere against the exact solution
 
-A rigid sphere has an exact series solution. The sphere is written to an STL file in mm and read back like any
-other model ([examples/validation_sphere](../examples/validation_sphere), numbers in its `results.md`).
+### Frequency response up to 24 kHz
 
-![sphere field](img/fig_sphere_field.png)
+The [sphere example](../examples/validation_sphere/run.py) saves a complex
+transfer function for each of four microphones and 36 horizontal source
+directions. Run it from the repository root with a new output path.
 
-Exact solution, stl2bem and their difference (5,120 elements, ka = 3.7, 53,062 grid points). The median difference
-is 8.6 × 10⁻⁴ of the incident amplitude and 99.8 % of the points are below 10⁻². The largest differences, up to
-0.05, are at the 118 points within 1 mm of the sphere: the field formula used for the map is only first-order
-accurate on the surface itself, which is why microphones on the surface use a corrected formula (next figure). From
-2 mm, a quarter of an element, outward the largest difference is 0.015. (Up to version 0.2.1 the largest difference
-near the surface was 0.94: the rows of these points were computed from single-precision coordinates, which put
-points closer to the surface than their rounding on the wrong side of an element.)
+```bash
+python examples/validation_sphere/run.py --out sphere.h5
+```
 
-![sphere accuracy](img/fig_sphere_accuracy.png)
+The microphones lie 12 mm from the centre of a rigid sphere of radius 10 mm.
+They stay in air, 2 mm outside the ideal sphere. A 1,536-point real FFT at a
+sample rate of 48 kHz gives 769 frequencies from 0 to 24 kHz at 31.25 Hz
+intervals. The code uses the static solution at zero and solves each positive
+frequency directly. It uses 1,280 triangles, 20 CHIEF points, three quadrature
+points per triangle, near corrections and double precision.
 
-The left panel shows equatorial surface pressure for 1,280 elements. The right
-panel shows how the mean surface error decreases with element size. The curve
-labelled “Original” uses centroid quadrature and the nearest element pressure
-(`--integration centroid --receivers snap`). The other curve uses analytic
-integration and surface receivers.
+At each frequency the example divides the norm of the complex pressure error
+across all 144 microphone and direction pairs by the norm of the exact pressure.
+The largest ratio was 0.992% at 24 kHz on the [GPU](#direct-solver-on-a-rigid-box).
+This result applies
+to this sphere and these exterior microphones. A larger body or a microphone
+closer to the surface needs its own mesh convergence check.
 
-| elements | edge | centroid, 500 Hz | surface, 500 Hz | centroid, 2 kHz | surface, 2 kHz |
-|---|---|---|---|---|---|
-| 320 | 30 mm | 6.19 % | 0.57 % | 17.3 % | 2.93 % |
-| 1,280 | 15 mm | 3.44 % | 0.15 % | 9.46 % | 0.75 % |
-| 5,120 | 7.5 mm | 1.78 % | 0.037 % | 4.79 % | 0.19 % |
+### Pressure on and around a 0.1 m sphere
+
+The [0.9.0 archive](https://github.com/Kwon-Junhyeong/stl2bem/tree/v0.9.0/examples/validation_sphere)
+contains the 0.1 m radius sphere experiment. It compares the pressure on and
+around an STL mesh with the [exact series](method.md#rigid-sphere-reference-solution).
+The simulation used 343 m/s for the speed of sound.
+
+At 2 kHz (ka = 3.66), a plane wave from +x illuminated a 5,120-element sphere.
+At 53,062 points in the xz plane the median absolute difference was
+8.6 × 10⁻⁴ of the incident amplitude and 99.8% of differences were below 0.01.
+The largest difference was 0.046, within 1 mm of the sphere. At distances of
+at least 2 mm it was 0.015. The field evaluation near the boundary differs
+from the [surface correction](method.md#discretization) for a flush microphone.
+
+The 0.3.0 surface comparison used 24 microphone positions and 26 incident
+directions. Each percentage is the mean absolute difference divided by the
+mean magnitude of the exact pressure. The surface columns use analytic
+integration with the microphone projected onto the mesh. The centroid columns
+use centroid quadrature and the pressure at the assigned element center.
+Both the quadrature and the receiver position change between columns.
+
+| Elements | Mean edge | Surface, 500 Hz | Surface, 2 kHz | Centroid, 500 Hz | Centroid, 2 kHz |
+|---|---|---:|---:|---:|---:|
+| 320 | 30 mm | 0.57% | 2.93% | 6.19% | 17.3% |
+| 1,280 | 15 mm | 0.15% | 0.75% | 3.44% | 9.46% |
+| 5,120 | 7.5 mm | 0.037% | 0.19% | 1.78% | 4.79% |
 
 ### Point sources at a finite distance
 
-Point sources (`sources=`, normalized by the free field each produces at the origin) at 1.5, 3 and 12 sphere radii
-(a = 0.1 m; 26 directions each), against the exact series (`stl2bem.analytic.rigid_sphere_point`). Corrected
-microphones at 32 random surface points and field points at 1.25 a and 2.5 a; ka = 0.5-4. Relative error of the
-total pressure, range over ka:
+The [validation dataset](https://doi.org/10.5281/zenodo.25097516) compares
+0.3.0 point-source pressures with `stl2bem.analytic.rigid_sphere_point`.
+Each source produced unit incident pressure at the origin. The test used
+26 source directions at each distance (1.5, 3 and 12 times the radius a = 0.1 m),
+32 random surface microphones and field receivers at 1.25 a and 2.5 a.
+The table gives the range of relative total pressure errors over ka = 0.5 to 4.
 
 | elements | surface, source at 1.5 a | surface, source at 12 a | field at 1.25 a, source at 12 a |
 |---|---|---|---|
@@ -100,8 +146,8 @@ with the iterative solver (tolerance 10⁻⁸).
 
 ## Sphere with two surface materials
 
-The [mixed sphere test](../tests/test_impedance.py) compares exterior pressures with an
-axisymmetric spherical wave expansion. The reference projects the boundary condition onto
+The 0.5.0 [mixed sphere test](../tests/test_impedance.py) compares exterior pressures
+with an axisymmetric spherical wave expansion. The reference projects the boundary condition onto
 Legendre polynomials through degree 128, integrating each hemisphere separately. The incident
 wave comes from +z. Four receivers lie on the +x, +y, +z and −z axes at 1.5 times the radius.
 The error is the relative 2-norm of the four complex pressures. The mesh follows the equator.
@@ -171,10 +217,11 @@ successive samples was 0.0762 of the incident amplitude with zero-height weights
 
 ## Microphones on edges and vertices
 
-A box of 0.30 × 0.20 × 0.12 m has no exact solution, so the reference is a Richardson extrapolation of uniformly
-refined meshes (element sides 25 / 30 mm down to 1.6 / 1.9 mm, 704 to 180,224 elements, the finest two levels with
-the iterative solver), 8 plane-wave directions, ka = 0.5 to 6 (a = 0.15 m). Microphones exactly on three edges and at
-a vertex, and at six face points for comparison. Relative error against the reference, ka = 2:
+The [0.3.0 study](https://doi.org/10.5281/zenodo.25097516) used a rigid box
+of 0.30 × 0.20 × 0.12 m, eight plane-wave directions and ka = 0.5 to 6
+(a = 0.15 m). The reference is a Richardson extrapolation on uniformly refined
+meshes. The two finest meshes used the iterative solver. The table compares
+relative errors at ka = 2 for three edge microphones, one vertex and six face points.
 
 | microphones | 704 | 2,816 | 11,264 | 45,056 | 180,224 | order |
 |---|---|---|---|---|---|---|
@@ -184,19 +231,19 @@ a vertex, and at six face points for comparison. Relative error against the refe
 | at the vertex, 0.3.0 | 6.1 × 10⁻³ | 2.5 × 10⁻³ | 1.0 × 10⁻³ | 4.0 × 10⁻⁴ | 1.6 × 10⁻⁴* | 1.3 |
 | face points (unchanged) | 1.7 × 10⁻² | 6.8 × 10⁻³ | 2.7 × 10⁻³ | 1.1 × 10⁻³ | 4.4 × 10⁻⁴* | 1.3 |
 
-\* the size of the extrapolation step, i.e. the estimated error of the finest mesh. Up to 0.2.2 the corrected value
-assumed that the elements under a microphone subtend half the full solid angle (S = ½); on an edge they subtend ¼
-and at a box vertex ⅛, and the value kept half of the element-value error ([method.md](method.md#discretization)).
-With the general form the edge and vertex microphones converge like the face points. Nothing here converges at
-second order: the field is singular at the edges (pressure gradient ~ r^(−1/3)) and uniform constant elements
-spread that error over the whole surface (order 4/3 also at face points 46 mm or more from every edge). Microphones
-inside an element, as on the sphere above, give identical tables.
+\* The finest-mesh error is estimated from the extrapolation step.
+Through 0.2.2 the correction assumed that the elements under the microphone
+subtend half the full solid angle. On a box the fraction is ¼ at an edge and
+⅛ at a vertex. With the [solid-angle correction](method.md#discretization)
+in 0.3.0 the error decreased at a similar rate for all three groups.
+Even 46 mm or more from an edge, the observed order was about 1.3.
+Uniform refinement leaves the pressure gradient singular at a sharp edge.
 
 ## CHIEF points
 
-The placement tests below used full-weight interior equations. They assess the
-number and placement of interior points. The [frequency-dependent rule](method.md#frequency-dependent-chief-weights)
-changes their weight and was not used in these tests.
+The [0.3.0 placement tests](https://doi.org/10.5281/zenodo.25097516) used
+full-weight interior equations throughout. The results do not test
+[frequency-dependent CHIEF weights](method.md#frequency-dependent-chief-weights).
 
 For a rigid sphere of radius 0.15 m, the interior eigenvalue at a zero of $j_l$
 has multiplicity $2l+1$. Each CHIEF row removes at most one direction of the
@@ -211,22 +258,23 @@ the mesh. The tests used 128 to 256 surface receivers and four plane waves.
 | 20 (default up to 0.2.2) | 0.91 % | 5.5-13 % |
 | 40 (fixed count) / 40 (pool to 0.75 h) | | 0.68-3.8 % / 0.67-1.05 % |
 | 80 (fixed count) / 80 (pool to 0.75 h) | | 0.39-0.85 % / 0.34-0.53 % |
-| automatic (0.3.0) | 0.91 % (20 points, as before) | 0.27-0.48 % (65 points) |
+| automatic (0.3.0) | 0.91 % (20 points) | 0.27-0.48 % (65 points) |
 | Burton-Miller | 0.74 % | |
 
-Points on a nodal set of the modes fail whatever their number (the centre, the symmetry plane z = 0, the z axis:
-18-30 %), and points closer to the surface than about one element give inaccurate rows (20 points 0.25 / 0.5 / 1
-element deep: 6.2 / 2.0 / 1.2 % against 0.91 %). Away from the irregular frequencies all placements agree (median
-0.29 %). The placement tests also covered a box (2,816 elements) and the FABIAN head and torso
-(15,000 elements). On FABIAN, 20 uniformly random points sometimes missed the head,
-giving errors of 2.9 % and 7.1 % at 1,715 Hz. The default farthest-point sampling
-placed two or three points in the head in every test. The
-automatic count therefore grows with the size of the body against the wavelength (at least 20, 0.25 (kR)², pool
-down to half a wavelength from the surface; [method.md](method.md#boundary-integral-equations)); it leaves the
-box and FABIAN cases above unchanged.
+At irregular frequencies, placing all points on a nodal set (the center,
+the plane z = 0 or the z axis) gave errors of 18–30%. Placing 20 points at
+depths of 0.25, 0.5 and 1 element gave errors of 6.2%, 2.0% and 1.2%.
+Away from those frequencies the median error was 0.29%.
 
-Out of sample (bodies the constant was not fitted on; Burton-Miller on the same mesh as reference, surface error at
-the discrete irregular frequencies, five placement seeds):
+The tests also covered a box (2,816 elements) and the FABIAN head and torso
+(15,000 elements). On FABIAN, 20 uniformly random points sometimes missed
+the head, giving errors of 2.9% and 7.1% at 1,715 Hz. The
+[default sampling rule](method.md#number-and-placement-of-interior-points)
+placed two or three points in the head in every trial.
+
+For bodies excluded from the fit, the following table compares surface
+pressures at discrete irregular frequencies against Burton-Miller solutions
+on the same mesh, using five placement seeds.
 
 | body, cluster at the window (k_max R) | automatic points | automatic | 4 × automatic | 20 points | CBIE alone |
 |---|---|---|---|---|---|
@@ -235,14 +283,16 @@ the discrete irregular frequencies, five placement seeds):
 | two 0.16 m cubes and a bar, 2 × 6-fold (5.9) | 20 | 0.96-1.15 % | 0.94 % | 0.99 % | 160 % |
 | two 0.16 m cubes and a bar, 2 × 9-fold (9.8) | 20-21 | **4.3-6.9 %** | 1.61 % | 5.3 % | 167 % |
 
-The errors of 0.9-1.6 % measure the difference between the two formulations on these meshes. The automatic count fails on
-the body with two thick parts, whose eigenvalues coincide: it follows the depth of one part. 40 points gave 1.96 %
-there ([method.md](method.md#boundary-integral-equations)). Solving per receiver or per direction changed the tables
-by 2.0-4.5 × 10⁻⁶ of the largest value (1.8 × 10⁻⁵ in the window where the automatic count fails; single precision).
+The two formulations differed by about 0.9–1.6% in most cases. For two cubes
+with coincident eigenvalues, the default count followed the depth of one
+cube and the difference reached 6.9%. With 40 points the difference fell to
+1.96%. Switching between receiver and direction solves in single precision
+changed the tables by at most 1.8 × 10⁻⁵ of the largest value.
 
-The optional rule `rule="parts"` (count per thick part from its volume, [method.md](method.md#boundary-integral-equations))
-on the same bodies, windows and references (three placement seeds; seed 0 also on the regular frequencies of each
-window):
+The [parts rule](method.md#number-and-placement-of-interior-points) assigns
+points to each thick part by volume. The comparison used the same bodies,
+windows and references with three placement seeds. Seed 0 also covered the
+regular frequencies in each window.
 
 | body, window (k_max R) | points "parts" | "parts" | default | 4 × default |
 |---|---|---|---|---|
@@ -251,24 +301,54 @@ window):
 | two cubes and a bar, 2 × 6-fold (5.9) | 34-35 | 0.94 % | 0.96-1.15 % | 0.94 % |
 | two cubes and a bar, 2 × 9-fold (9.8) | 92-93 | **1.61-1.64 %** | 4.3-6.9 % | 1.61 % |
 
-The smallest singular value at the dips of the two cubes rose from 6-10 × 10⁻⁴ (default) to 4.4-4.8 × 10⁻³ (4 ×
-default: 4.3 × 10⁻³). On the sphere of radius 0.15 m up to ka = 10 it placed 28-31 points (largest surface error
-0.77-0.86 %, default 20 points 0.91-0.96 %, Burton-Miller 0.74 %), and on the box it placed the minimum of 20.
-For FABIAN up to 2.2 kHz, the rule placed 37 points, six in the head. The field error against NumCalc
-at the irregular frequencies was 0.93 %, compared with 0.95 % for the default rule.
-Up to 2.3 kHz the rule placed 40 points, six in the head. On the FABIAN mesh with its band to
-3.7 kHz it places 102 points, 19 in the head, where the default places 3 of 20: with the default the smallest
-singular value of the CHIEF system on the 15,000-element mesh fell to 7.0 × 10⁻³ at a head eigenvalue near 3.29 kHz
-(median over 1.5-3.7 kHz 3.0 × 10⁻²), with "parts" it stayed at or above 2.2 × 10⁻² at every frequency.
+For the two cubes, the smallest singular value rose from 0.0006–0.0010
+to 0.0044–0.0048 with the parts rule. Using four times the default count
+gave 0.0043. For the sphere up to ka = 10 the parts rule placed 28–31 points,
+with maximum surface errors of 0.77–0.86%. The default gave 0.91–0.96%.
+On the box the parts rule placed the minimum of 20 points.
+
+For FABIAN up to 3.7 kHz, the parts rule placed 19 of 102 points in the
+head. The default placed 3 of 20. Near 3.29 kHz the smallest singular
+value fell to 0.007 with the default rule. With the parts rule it stayed
+at or above 0.022 throughout the band.
 
 ## Performance
 
-![benchmark](img/fig_benchmark.png)
+### Complete microphone tables
 
-Time and peak memory per frequency for a box with 8 microphones and 6,840 plane-wave directions (1 degree in
-azimuth, 10 degrees in elevation), assembly included ([examples/benchmark](../examples/benchmark)). GPU: RTX 4060
-Ti 8 GB. CPU: Intel Core i5-13500 (20 threads), NumPy/SciPy. Memory in GB (10⁹ bytes): on the GPU what the solve
-adds to the memory the process held before it, on the CPU the peak resident memory of the process.
+The housing in [the array example](../examples/array) has 944 triangles and
+four microphones. The CPU runs below covered 72 azimuths at 5° intervals.
+Times include loading the mesh, computing the complex responses, writing
+HDF5 and loading the completed table. They exclude interpreter startup.
+Both versions used the double-precision direct solver on an Intel Core
+i5-13500 with six BLAS threads and up to 16 NumPy assembly threads.
+The processes had access to 14 physical cores. Times are medians from
+seven paired runs with alternating order. The comparison uses the 0.9.0
+wheel and the development build that introduced geometry reuse in 0.10.0.
+
+| Range | Step | Frequencies | 0.9.0 | 0.10.0 (development) |
+|---|---:|---:|---:|---:|
+| 100 to 2,000 Hz | 100 Hz | 20 | 3.11 s | 1.73 s |
+| 0 to 2,000 Hz | 31.25 Hz | 65 | 9.57 s | 5.45 s |
+
+Both versions returned identical stored complex pressures in these runs.
+Use the [quick start](../README.md#quick-start) with `backend="numpy"` for
+the first row. For the second, set `freqs=np.fft.rfftfreq(512, 1 / 16000)[:65]`
+and choose a new output file.
+
+The NumPy path reuses geometry across frequencies when it fits within a
+quarter of the assembly budget. Larger meshes can take a different path.
+These timings do not predict a speedup for a compiled kernel or GPU.
+
+### Direct solver on a rigid box
+
+The 0.3.0 [direct solver](method.md#solves-per-receiver) ran on an RTX 4060 Ti
+8 GB and an Intel Core i5-13500 (20 threads, NumPy and SciPy). A rigid box
+(0.30 × 0.20 × 0.15 m) had eight surface microphones, 20 CHIEF points and
+6,840 plane-wave directions (360 azimuths and 19 elevations). Times average
+the 800 and 1,000 Hz runs in single precision, including assembly and output.
+Memory is in GB (10⁹ bytes). GPU memory is the increase above baseline,
+sampled every 50 ms. CPU memory is the peak resident size of the process.
 
 | elements | GPU time | GPU memory | CPU time | CPU memory |
 |---|---|---|---|---|
@@ -278,38 +358,34 @@ adds to the memory the process held before it, on the CPU the peak resident memo
 | 14,700 | 1.7 s | 2.1 GB | not run | |
 | 24,300 | 7.3 s | 5.1 GB | not run | |
 
-Where the time of one frequency goes, with 8 microphones
-([profile_phases.py](../examples/benchmark/profile_phases.py), [profile.json](../examples/benchmark/profile.json)):
+The 1 kHz profile below gives the time for each phase in 0.3.0.
+The final column gives the total time for 0.1.1, which solved per direction.
 
-| | elements | directions | assembly | factorization | solves per microphone | incident fields | rest (products and output) | total | 0.1.1 |
+| Device | Elements | Directions | Assembly | Factorization | Receiver solves | Incident fields | Products and output | Total | 0.1.1 |
 |---|---|---|---|---|---|---|---|---|---|
 | GPU | 10,800 | 6,840 | 0.005 s | 0.68 s | 0.02 s | 0.01 s | 0.02 s | 0.74 s | 5.9 s |
 | GPU | 10,800 | 65,160 | 0.005 s | 0.68 s | 0.02 s | 0.09 s | 0.04 s | 0.84 s | 15.2 s |
 | CPU | 7,500 | 65,160 | 1.1 s | 5.5 s | 0.16 s | 2.8 s | 0.56 s | 10.1 s | 232 s |
 
-Version 0.2.1 solves for the microphones instead of the directions ([method.md](method.md#solves-per-receiver)),
-assembles the matrix in one CUDA kernel, factorizes it in place without forming Q, and on the CPU forms the normal
-equations with a Hermitian rank-k update and computes the incident fields on up to 16 threads. The QR factorization is
-now nearly all of the GPU time. It grows as N³, and the matrix (8 bytes × N²) sets the largest mesh: 24,300 elements
-take 5.1 GB on the 8 GB GPU, less than in version 0.2.1 (6.0 GB) because the solve per microphone frees the
-factorization before the directions.
-
-The solve per microphone returns the table of the solve per direction up to rounding: in double precision the
-two agree to 10⁻⁹ of the largest value for every receiver mode, both formulations and point sources
-(tests/test_core.py), and GPU tables agree with CPU tables to 10⁻⁶ (tests/test_gpu.py).
+At 10,800 elements, GPU factorization took about 0.68 s with either
+direction grid. Releasing the factors before evaluating incident fields
+limited the GPU memory peak. These measurements predate changes to CPU
+factorization and GPU kernels. Use [a short local run](usage.md#pausing-and-resuming-a-sweep)
+to estimate the cost on your hardware.
 
 ### Iterative solver
 
-`--solver iterative` against the direct solver on meshes the direct solver still holds, then on larger spheres
-([examples/benchmark/iterative.py](../examples/benchmark/iterative.py),
-[results_iterative.json](../examples/benchmark/results_iterative.json)). Rigid sphere of radius 0.1 m (cube-sphere
-mesh, 12 n² triangles) and two gallery models, 8 microphones on the surface, 6,840 plane-wave directions, 20 CHIEF
-points, single precision, solves per microphone, tol = 10⁻⁵, default `krylov="auto"`. Time per frequency, assembly
-or near-field setup included; memory: peak of CuPy's memory pool. Test conditions: RTX 4060 Ti 8 GB on an idle
-machine (other processes below 0.25 cores on average, no other job computing on the GPU), pool limited to 1.1 GB,
-microphones 1 nm above the surface, one run per case; the two large spheres in a separate run of the same script.
-Agreement: max |p_iterative − p_direct| / max |p_direct|; error: mean relative error of the iterative table against
-the series solution (the direct tables have the same errors to two digits).
+The 0.3.0 GPU runs used a rigid sphere of radius 0.1 m (12 n² triangles on
+a projected cube) and two gallery models. Each solve used eight surface
+microphones at a 1 nm evaluation height, 6,840 plane waves, 20 CHIEF points
+and single precision. The iterative solver used `krylov="auto"` and
+`tol=1e-5`. Times include matrix assembly or near-field setup for one
+frequency. Peak active CuPy memory excludes the CUDA context. The pool
+limit was 1.1 GB. Each case ran once on an idle GPU.
+
+Agreement is the largest absolute difference between the two tables divided
+by the largest direct pressure magnitude. Sphere error is the mean absolute
+difference from the exact solution divided by the mean exact magnitude.
 
 | body | elements | f (Hz) | ka | direct | iterative | iterations | agreement | error |
 |---|---|---|---|---|---|---|---|---|
@@ -332,19 +408,18 @@ the series solution (the direct tables have the same errors to two digits).
 | sphere | 202,800 | 1,715 | 3.14 | - | 42.15 s, 0.74 GB | 13 | - | 5.0e-05 |
 | sphere | 202,800 | 4,000 | 7.33 | - | 51.65 s, 0.74 GB | 16 | - | 1.4e-04 |
 
-* The tables agree to 1.4 × 10⁻⁵ (spheres) and 7.5 × 10⁻⁵ (star, boat) of the largest value.
-* At 10,092 elements the iterative solver takes 0.27-0.45 s against 0.61 s for the direct one, with a quarter of the
-  memory; at 4,800 the factorization is cheap and the direct solver is faster.
-* Thin walls slow LSQR down. On the boat `krylov="auto"` keeps GMRES at 1 and 4 kHz (14 and 30 iterations, 0.7-1.0
-  times the direct time) and falls back to LSQR at 8 kHz (487 iterations, 13 times the direct time;
-  [method.md](method.md#iterative-solver), thin-wall sweeps below).
-* 58,800 and 202,800 elements, whose matrices alone would take 28 GB and 330 GB, ran with a pool peak of 0.69 and
-  0.74 GB.
-* Up to version 0.2.1 the microphones were evaluated 1 µm above the surface; the corrected surface value holds in
-  the limit of zero height and its error grows linearly with it ([method.md](method.md#discretization)). The
-  receiver-height table below (development version before 0.2.2,
-  [results_receiver_height.json](../examples/benchmark/results_receiver_height.json)) shows how 1 µm stopped the
-  convergence:
+At 10,092 elements the iterative solve used about a quarter of the direct
+solver's GPU memory. On the boat, automatic selection used GMRES at 1 and
+4 kHz but switched to LSQR at 8 kHz, where it took 13 times as long as the
+direct solve. The dense complex64 matrix alone would require 28 GB for
+58,800 elements or 329 GB for 202,800 elements.
+
+#### Surface evaluation height
+
+The [surface correction](method.md#discretization) is derived in the limit
+of zero height. Version 0.2.2 reduced the offset from 1 µm to 1 nm.
+The sphere study compared the mean errors at 1,715 and 4,000 Hz using
+both offsets. The difference matters most on the finest meshes.
 
 | elements | ka = π, 1 µm | ka = π, 1 nm | ka = 7.33, 1 µm | ka = 7.33, 1 nm |
 |---|---|---|---|---|
@@ -353,12 +428,12 @@ the series solution (the direct tables have the same errors to two digits).
 | 58,800 | 2.26 × 10⁻⁴ | 1.67 × 10⁻⁴ | 6.02 × 10⁻⁴ | 4.71 × 10⁻⁴ |
 | 202,800 | 1.87 × 10⁻⁴ | 5.02 × 10⁻⁵ | 4.31 × 10⁻⁴ | 1.41 × 10⁻⁴ |
 
-  At 1 nm the error falls by 3.3 at both ka from 58,800 to 202,800 elements, the ratio of the squared element sizes
-  being 3.4.
+#### Thin walls
 
-Thin walls ([thin_walls.py](../examples/benchmark/thin_walls.py), [thin_walls.json](../examples/benchmark/thin_walls.json),
-360 directions, 8 microphones): LSQR against GMRES on the square CBIE over frequency sweeps on the idle GPU, both
-against the table of the direct solver with CHIEF points.
+The 0.3.0 sweeps used eight surface microphones and 360 directions
+(36 azimuths and ten elevations). The test compared LSQR and GMRES
+on the same meshes against a direct solve with CHIEF points. It used
+single precision and `tol=1e-5`.
 
 | body | thin walls | CHIEF points | LSQR iterations | GMRES iterations (accepted) | GMRES vs direct CHIEF table, accepted | rejected frequencies |
 |---|---|---|---|---|---|---|
@@ -367,11 +442,12 @@ against the table of the direct solver with CHIEF points.
 | mug (8,400) | 83 % | 5 | 94-902 | 19-54 | ≤ 1.1 × 10⁻⁴ | 6.5-7.5, 8.5-9.5 kHz (up to 5.5 × 10⁻⁴) |
 | bell (12,012) | 92 % | 7 | 90-376 | 21-41 | ≤ 2.4 × 10⁻⁴ | 6, 6.5 kHz (up to 2.0 × 10⁻⁴) |
 
-"Accepted": the probe solution misses the CHIEF rows by at most 2 × 10⁻³ (`krylov="auto"` keeps GMRES there; the
-star is not thin-walled, so `auto` uses LSQR for it). Forced GMRES also solves the rejected frequencies, where it can
-miss the CHIEF table (boat: up to 2.7 × 10⁻² at 7.5 kHz). Time of the whole sweep (19 frequencies on the boat and the
-mug, 13 on the bell; two runs each, within 0.6 %, the first shown) with `krylov="auto"`, which falls back to LSQR at
-the rejected frequencies, against LSQR and GMRES at every frequency and the dense solver:
+A probe residual of at most 0.002 at the CHIEF points counted as acceptance.
+The automatic solver used LSQR on the star and switched from GMRES to LSQR
+at rejected frequencies on the thin-walled models. Forcing GMRES on the boat
+gave a difference of up to 2.7% at 7.5 kHz. The sweep times below cover
+19 frequencies for the boat and mug and 13 for the bell. Two runs agreed
+within 0.6%. The table shows the first.
 
 | body | LSQR | `auto` (GMRES / LSQR frequencies) | GMRES forced | dense | `auto` vs dense |
 |---|---|---|---|---|---|
@@ -379,22 +455,19 @@ the rejected frequencies, against LSQR and GMRES at every frequency and the dens
 | mug | 105 s | 63 s (13 / 6) | 17 s | 10 s | ≤ 4.1 × 10⁻⁴ |
 | bell | 69 s | 30 s (11 / 2) | 16 s | 16 s | ≤ 4.7 × 10⁻⁴ |
 
-On the boat the fallback frequencies take 72 % of the LSQR iterations. At these sizes the dense solver is the
-fastest; the iterative solvers are for meshes whose matrix does not fit.
-
-The probe is a single excitation. Checked against 16 other plane waves near interior resonances (a 0.12 m cube with
-a 0.24 m × 6 mm plate through it, 6,012 elements, and the boat, 70 frequencies from 0 to 5 % and 14-60 % from a
-resonance): the worst direction missed the CHIEF least-squares table by 0.5-14 times the probe residual within 1 % of
-a resonance (14 on the boat) and 0.06-1.7 times farther away. In these forced-GMRES runs the criterion
-ρ ≤ 2 × 10⁻³ passed at only 3 of the 70 frequencies (all far from any resonance; every direction within
-8.3 × 10⁻⁵ of the direct CHIEF table) and failed at the others down to a residual of 2.3 × 10⁻³, including the boat
-at 16 and 34 % from the nearest resonance. Whether the probe converged was not recorded in these runs. This supports
-the criterion as a conservative filter on these cases; it does not certify other excitations.
+The probe uses one excitation. A separate check compared 16 plane waves
+with the same-mesh direct CHIEF solution at 70 frequencies on the boat and
+a cube with a thin plate. Within 1% of a resonance, the worst directional
+difference reached 14 times the probe residual. Only three frequencies
+passed the residual criterion. The largest difference at those frequencies
+was 8.3 × 10⁻⁵. Probe convergence was not recorded in these runs. Check
+[forward and adjoint pressures](method.md#iterative-solver) when a particular
+response matters.
 
 #### LSQR across narrow gaps
 
-For two rigid plates separated by 0.1 mm, the initial near-field
-preconditioner gave 719 and 672 iterations at 900 and 910 Hz. Allowing
+In the 0.9.0 study of two rigid plates separated by 0.1 mm, the initial
+near-field preconditioner gave 719 and 672 iterations at 900 and 910 Hz. Allowing
 more fill without shifting the diagonal reduced both counts to 17.
 The mesh had 192 triangles and no interior points. These were double
 precision receiver solves with six microphones and 72 plane waves.
@@ -422,8 +495,8 @@ used when resuming the table.
 
 ### Accuracy of the resource estimate
 
-For point sources the GPU kernel now evaluates the distance, phase and
-optional normal derivative together. In a single precision run on an
+The 0.9.0 GPU kernel evaluates point-source distances, phases and optional
+normal derivatives together. In a single precision run on an
 RTX 4060 Ti with CuPy 14.1.1, the direct CHIEF solver used 15,000 FABIAN
 triangles, 20 interior points, two ears and 11,950 sources at 1.7 m.
 The peak live CuPy allocations were 1.87 GB for source blocks of 256,
@@ -432,46 +505,39 @@ allowance for the device context and libraries. At 200, 1,000 and
 2,300 Hz the largest absolute pressure difference between the 256-source
 block and any other block was 3.14 × 10⁻⁵.
 
-The following calibration predates the GPU point-source kernel and the
-current CPU factorization. Its timings and memory use describe those runs.
+The [0.3.0 calibration](https://doi.org/10.5281/zenodo.25097516) used two
+microphones, single precision and two repetitions per case on the same CPU
+and GPU. Rigid spheres had 1,280, 5,120 or 20,480 elements, ka = 3 and
+10,000 plane waves. The FABIAN meshes had 15,000, 24,000 or 30,820 elements
+and 11,950 point sources at 1.7 m and 1 kHz. The results predate the GPU
+point-source kernel and later CPU factorizations.
 
-`estimate_cost` (and the dry run) against one-frequency runs: rigid spheres of 1,280, 5,120 and 20,480 elements
-(ka = 3, 10,000 plane waves) and the FABIAN head and torso of 15,000, 24,000 and 30,820 elements (1 kHz, 11,950
-point sources at 1.7 m), 2 microphones, single precision, two repetitions (spread at most 3.8 % from 5,120
-elements on) on an idle machine. RTX 4060 Ti 8 GB; Intel Core i5-13500, 20 threads. Memory: the GPU memory of the
-process (CUDA context included), the peak resident memory on the CPU. Estimate / measured − 1:
+The ranges give the estimate divided by the measurement minus one.
+GPU process memory includes the CUDA context. CPU memory is peak resident
+size. Fixed costs dominated the 1,280-element runs, where the estimate
+understated dense solve time by about 60%.
 
-| | time | memory |
+| Solver | Time | Memory |
 |---|---|---|
-| dense GPU, 5,120-24,000 elements | −4 % to +8 % (before: −58 % to +21 %) | +1 % to +10 % from 15,000 elements (before: +1 % to +50 %) |
-| dense CPU, 5,120-15,000 elements | −5 % to 0 % (before: −25 % to +1 %) | −6 % to +4 % (before: +4 % to +26 %) |
-| iterative GPU, measured iteration count | −26 % to +1 % | −24 % to +20 % (before: −46 % to +32 %) |
-| iterative GPU, estimated count (12 + 3 ka) | spheres +7 % to +87 %, FABIAN −28 % to 0 % (before: −73 % to +5,291 %) | |
+| Dense GPU, 5,120–24,000 elements | −4% to +8% | +1% to +10% from 15,000 elements |
+| Dense CPU, 5,120–15,000 elements | −5% to 0% | −6% to +4% |
+| Iterative GPU, measured iteration count | −26% to +1% | −24% to +20% |
+| Iterative GPU, estimated count | Spheres +7% to +87%, FABIAN −28% to 0% | |
 
-On other runs not used for any fit (5,120-element sphere, 2-32 microphones, 10-10,000 directions, solves per
-microphone and per direction) the time estimate is within −7 % to +5 % (dense GPU), −40 % to −2 % (dense CPU) and
-−24 % to −10 % (iterative with the measured iteration count). What changed:
-
-* Releasing the factorization before evaluating the incident fields made
-  the peak the larger of the two phases. At 24,000 elements and blocks
-  of 256 point sources, the estimate was 5.41 GB and the run used 5.17 GB.
-* The earlier array implementation used 104 bytes per element and point
-  source, including temporary arrays. The [current memory model](method.md#memory-and-time)
-  accounts for source coordinates and the complex field separately.
-* The iterative estimate counts blocks of directions no wider than the number of directions (at 10 directions it
-  counted 327 columns), takes a measured iteration count when given (`iterations=`), and its product and
-  preconditioner costs were refitted to the present kernels. The iteration model itself (12 + 3 ka) remains a rough
-  guide: 9-10 iterations on the spheres where it assumes 21, 39-55 on the head and torso where it assumes 37.
-* The factorization time was refitted (GPU 3.6 × 10⁻¹¹ N^2.57 s in single precision, about 20 times that in double
-  on this GPU; CPU 4.9 × 10⁻¹¹ N^2.89 s).
-
-At 1,280 elements fixed costs dominate: the dense time is underestimated by about 60 % (tens of milliseconds), the
-iterative time from the iteration model overestimated by about 10 %, and the GPU memory overestimated by 0.5 GB (the 0.7 GB constant for the context and libraries; 0.18 GB measured).
+On a 5,120-element sphere excluded from the fit, tests varied the microphone
+count from 2 to 32 and the direction count from 10 to 10,000 with both solve
+orientations. The time estimates differed from measurements by −7% to +5%
+(dense GPU), −40% to −2% (dense CPU) and −24% to −10% (iterative GPU with
+measured counts). The [cost model](method.md#memory-and-time) accepts
+`iterations=` for a measured count. The estimate of 12 + 3 ka at a tolerance
+of 10⁻⁵ predicted 21 iterations on spheres that took 9–10, and 37 on the
+head and torso that took 39–55.
 
 #### Mixed precision GMRES
 
-The [housing](../examples/array/housing.stl) has 944 triangles and
-[four surface microphones](../examples/array/mics.csv). At 725, 780.5 and 800 Hz,
+The 0.8.0 comparison used a [housing](../examples/array/housing.stl) with
+944 triangles and [four surface microphones](../examples/array/mics.csv).
+At 725, 780.5 and 800 Hz,
 each microphone received 12 plane waves at each of three elevations
 (−45°, 0° and 45°). All three solves used the same surface equations without
 interior points. The reference was a double precision direct solve on the CPU.
@@ -486,7 +552,7 @@ divided by the reference norm, maximized over microphones, elevations and
 frequencies. The values are rounded up. This comparison tests the linear
 solver on one mesh. It does not measure discretization error.
 
-From `examples/array`, use these options for all three runs.
+Run this command from [examples/array](../examples/array).
 
 ```bash
 stl2bem --stl housing.stl --units mm --mics mics.csv --frequencies 725 780.5 800 \
@@ -505,8 +571,9 @@ The estimate counts each pass over the elements and the residual check at the en
 of each GMRES cycle. It excludes the sparse correction for `--integration near`.
 To time a solve locally, use [`--max_frequencies 1`](usage.md#pausing-and-resuming-a-sweep).
 
-A rigid sphere with 5,120 elements and 1, 4, 8 and 16 columns supplied the GPU
-timings for all but the single precision one-point rule. A separate rigid box
+For the 0.8.0 calibration a rigid sphere with 5,120 elements and 1, 4, 8 and
+16 columns supplied GPU timings for all but the single precision one-point rule.
+A separate rigid box
 with 8,112 elements tested 3, 11 and 18 columns. Both used an RTX 4060 Ti and
 a wavenumber of 30 rad/m. The table gives the range of estimated / measured
 time minus one for forward and adjoint products on the box. Each measured time

@@ -10,6 +10,7 @@ import math
 import os
 import time
 import warnings
+from contextlib import ExitStack, closing
 from functools import partial
 
 import h5py
@@ -20,10 +21,10 @@ from ._cost import (PLANE_FIELD_BYTES, POINT_FIELD_BYTES, adjoint_capacity, esti
                     forward_columns, gmres_tolerance, incident_columns, iterations_estimate,
                     krylov_limit, use_adjoint)
 from ._field import check_field_points, interior_coordinates
-from ._inputs import (bm_lengths, check_source_distance, coordinates, directions, element_arrays,
-                      frequencies, material_table, operator_frame, panel_integration,
-                      point_solve_precision, positive_count, source_positions, surface_vertices,
-                      unit_directions, workspace_mb)
+from ._inputs import (axis_value, bm_lengths, check_source_distance, coordinates, directions,
+                      element_arrays, frequencies, material_table, operator_frame,
+                      panel_integration, point_solve_precision, positive_count,
+                      source_positions, surface_vertices, unit_directions, workspace_mb)
 from ._metadata import file_label
 from ._table_io import (CONVENTION, NORMAL_TOL, ROW_TOL, check_previous_solve, create_table,
                         krylov_failure, rebuilt_matrices, resume_table, setup_fingerprint,
@@ -78,7 +79,7 @@ class TimeLimitReached(TimeoutError):
         self.elapsed = float(elapsed)
         message = (f"Time limit reached after {elapsed:.3g} s. "
                    f"{completed} complete ({reused} reused), {failed} failed, "
-                   f"{pending} pending. Paused before {freq:g} Hz.")
+                   f"{pending} pending. Paused before {axis_value(freq)} Hz.")
         if completed == reused and not failed:
             message += " Preparation used the entire time allowance. Increase the time limit."
         if not opened:
@@ -105,7 +106,8 @@ class FrequencyLimitReached(RuntimeError):
         self.pending = int(pending)
         self.next_frequency = float(freq)
         super().__init__(f"Frequency limit reached. {completed} complete ({reused} reused), "
-                         f"{failed} failed, {pending} pending. Paused before {freq:g} Hz.")
+                         f"{failed} failed, {pending} pending. "
+                         f"Paused before {axis_value(freq)} Hz.")
 
 
 class _SolveBudget:
@@ -314,6 +316,48 @@ def _assemble_direct(k, el, interior, weight, coefficient, alpha, integration, b
             extra *= weight
 
 
+def _frequency_factors(indices, workers, el, interior, weights, c, freqs,
+                       integration, budget_mb):
+    """Factor independent CPU matrices and yield them in the requested order."""
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy
+
+    bk, n = el.bk, el.n
+
+    def factor(body, i):
+        start = time.perf_counter()
+        k = 2 * np.pi * freqs[i] / c
+        weight = float(weights[i]) if weights is not None else 1.
+        points = interior if weight else None
+        assemble = partial(_assemble_direct, k, body, points, weight, None, None,
+                           integration, budget_mb)
+        if points is None:
+            a = bk.matrix(n, n, np.complex128)
+            assemble(a, None)
+            result = bk.lu_factor(a)
+        else:
+            result = bk._factor_chief(n, len(points), np.complex128, assemble)
+        return result, time.perf_counter() - start
+
+    # Populate the shared geometry before starting workers. The list of
+    # recently used receiver and interior blocks stays private to each worker.
+    rest = iter(indices)
+    el._frequency_workers = workers
+    yield factor(el, next(rest))
+    bodies = [copy(el) for _ in range(workers)]
+    for body in bodies:
+        body._near_extra = list(el._near_extra)
+    queue = deque()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for j, i in enumerate(rest):
+            queue.append(pool.submit(factor, bodies[j % workers], i))
+            if len(queue) == workers:
+                yield queue.popleft().result()
+        while queue:
+            yield queue.popleft().result()
+
+
 def _refinement_tile(n, m, r, budget_mb):
     from .cuda_kernels import lsqr_layout
 
@@ -352,7 +396,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 chief_rule="depth", normalized_admittance=0.0, *, impedance=None,
                 material_ids=None, rho=None, nearfield=None, check_pressure=False,
                 time_limit=None, chief_band=False, max_frequencies=None,
-                save_adjoint=False, overwrite=True, reuse_adjoint=False):
+                save_adjoint=False, overwrite=True, reuse_adjoint=False, frequency_workers=1):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -498,6 +542,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Use up to three previous receiver solutions to start GMRES or LSQR at evenly spaced
         frequencies. Requires iterative double or mixed precision. Selects receiver
         solves when ``adjoint="auto"``. A resumed solve starts with no previous rows.
+    frequency_workers : int, optional
+        Maximum number of simultaneous CPU factorizations. Values above one
+        require double precision, rigid plane waves and direct solves
+        without a time limit. Each worker needs its own matrix. Set BLAS to
+        one thread per worker before starting Python. The default is one.
     overwrite : bool, optional
         Allow replacing an existing file when starting a new solve. Set to False
         to require a new path. A resumed solve always validates the existing file.
@@ -646,12 +695,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if formulation != "chief":
             raise ValueError("solver='iterative' solves the CHIEF formulation (or the CBIE alone), "
                              "not Burton-Miller")
-        maxiter = 1000 if maxiter is None else int(maxiter)
+        maxiter = 1000 if maxiter is None else positive_count(maxiter, "maxiter")
         if krylov not in ("auto", "lsqr", "gmres"):
             raise ValueError(f"unknown krylov {krylov!r} (auto, lsqr or gmres)")
-        if not (0 < float(tol) < 1) or maxiter < 1:
-            raise ValueError(f"tol must lie in (0, 1) and maxiter be positive, not tol={tol!r}, "
-                             f"maxiter={maxiter!r}")
+        if not 0 < float(tol) < 1:
+            raise ValueError(f"tol must lie in (0, 1), got {tol!r}")
     bm = formulation == "burton-miller"
     if bm:
         use_chief = False  # Burton-Miller needs no interior points
@@ -668,6 +716,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         cutoff = _chief_cutoff(surface_vertices(verts, tris), c)
         row_weights = _chief_weights(freqs, cutoff)
         use_chief = bool(row_weights.any())
+    frequency_workers = positive_count(frequency_workers, "frequency_workers")
+    if frequency_workers > 1:
+        if (backend == "cupy" or precision != "double" or iterative or bm or beta
+                or impedance is not None or sources is not None or budget):
+            raise ValueError("frequency_workers > 1 requires direct CPU solves for "
+                             "rigid plane waves in double precision without time_limit")
+        if backend == "auto":
+            backend = "numpy"
     bk = Backend(backend)
     xp = bk.xp
     rdt, cdt = (np.float32, np.complex64) if precision == "single" else (np.float64, np.complex128)
@@ -751,7 +807,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             if r_idx.dtype.kind not in "iu" or (r_idx < 0).any() or (r_idx >= N).any():
                 raise ValueError(f"receiver_elements out of range [0, {N})")
             r_idx = r_idx.astype(np.int64, copy=False)
-            # 1 / (1 - S): 2 on a face, more on an edge or a vertex
+            # The exterior solid angle sets the scale at edges and vertices.
             r_scale = 1.0 + r_w.sum(axis=1)
             if not np.all(np.isfinite(r_scale)) or (r_scale < 1).any():
                 raise ValueError("receiver_elements: the weights of a receiver must be finite with "
@@ -987,7 +1043,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         """Incident field of the directions d0:d1 at the points."""
         if incidence == "plane":
             d = receiver_doa if pts.dtype == np.float64 else doa_g
-            return plane_waves(k, d[d0:d1], pts, cdt, xp, bm_normals=bm_normals)
+            return plane_waves(k, d[d0:d1], pts, cdt, xp, bm_normals=bm_normals,
+                               parallel=frequency_workers == 1)
         return point_sources(k, src_g[d0:d1], pts, cdt, xp, bm_normals=bm_normals)
 
     interior = bk.asarray(local_chief, dtype=rdt) if use_chief else None
@@ -1337,7 +1394,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if budget and not existing and budget.expired():
         raise TimeLimitReached(freqs[0], 0, 0, 0, n_freq, budget.elapsed(), opened=False)
     paused = None
-    with h5py.File(out_h5_path, fmode) as f:
+    with h5py.File(out_h5_path, fmode) as f, ExitStack() as cleanup:
         if not existing:
             create_table(f, data, attrs, extra_metadata)
         saved, rebuild_flags = table_state(f, not existing)
@@ -1347,6 +1404,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             done = np.zeros(n_freq, dtype=bool)
         previous_seconds = float(f.attrs.get("solve_seconds", 0.))
         work = np.flatnonzero(~done)
+        if not bk.gpu and not iterative and max_frequencies != 1:
+            count = len(work) if incidence == "point" else np.count_nonzero(freqs[work])
+            el._cache_boundary = count > 1
         if work.size and "frequency_seconds" not in f:
             timing = f.create_dataset("frequency_seconds", (n_freq,), dtype="f8", fillvalue=np.nan)
         else:
@@ -1387,6 +1447,15 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             print(f"          resume: {int(done.sum())}/{n_freq} frequencies already done")
         it = tqdm(work, desc=f"[{scheme}] p_total", unit="freq") if verbose and work.size else work
 
+        pending = None
+        if frequency_workers > 1:
+            indices = work[freqs[work] != 0][:max_frequencies]
+            if len(indices) > 2:
+                size = min(frequency_workers, len(indices) - 1)
+                factors = _frequency_factors(indices, size, el, interior,
+                                             row_weights if chief_band else None, c, freqs,
+                                             integration, budget_mb)
+                pending = cleanup.enter_context(closing(factors))
         attempted = 0
         warned_precision = False
         for i in it:
@@ -1425,22 +1494,23 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 failure = "" if stats["converged"] else krylov_failure(f, i)
                 if (not warned_precision and failure and precision == "single"
                         and stats["iterations"] == 0):
-                    warnings.warn(f"{freq:g} Hz. {failure}", RuntimeWarning, stacklevel=2)
+                    warnings.warn(f"{axis_value(freq)} Hz. {failure}", RuntimeWarning, stacklevel=2)
                     warned_precision = True
                 if check_pressure and verbose and stats["pressure_ratio"] > 1:
-                    tqdm.write(f"          {freq:.1f} Hz failed the pressure check "
+                    tqdm.write(f"          {axis_value(freq)} Hz failed the pressure check "
                                f"(maximum ratio {stats['pressure_ratio']:.3g})")
                 if verbose and stats.get("row_residual", 0.) > ROW_TOL:
-                    tqdm.write(f"          {freq:.1f} Hz failed the receiver row check "
+                    tqdm.write(f"          {axis_value(freq)} Hz failed the receiver row check "
                                f"(relative residual {stats['row_residual']:.3g})")
                 bk.free()
                 if verbose:
                     it.set_postfix(krylov=stats["krylov"], iterations=stats["iterations"],
                                    residual=f"{stats['residual']:.1e}")
                     if failure:
-                        tqdm.write(f"          {freq:.1f} Hz. {failure}")
+                        tqdm.write(f"          {axis_value(freq)} Hz. {failure}")
                     elif not stats["converged"]:
-                        tqdm.write(f"          warning: {freq:.1f} Hz did not reach tol={tol:g} in "
+                        tqdm.write(f"          warning: {axis_value(freq)} Hz "
+                                   f"did not reach tol={tol:g} in "
                                    f"{maxiter} iterations (residual {stats['residual']:.1e})")
                 continue
             method, steps, ratio = "double", -1, np.nan
@@ -1463,8 +1533,25 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             alpha, bm_normals = _bm_terms(k, lengths, el.normals if bm else None, xp)
             assemble = partial(_assemble_direct, k, el, chief_g, weight, coefficient,
                                alpha, integration, budget_mb, fused=fused)
+            if (bk.gpu and adjoint and precision == "double" and coefficient is None
+                    and incidence == "plane" and N >= 1024 and 0 < count <= 32 and R <= 16
+                    and integration in ("analytic", "near") and dyn_quad <= 3):
+                W = bk._chief_adjoint(N, count, assemble, receiver_rows(k))
+                bk.free()
+                if W is not None:
+                    directions_from_rows(k, W, None, chief_g, weight)
+                    del W
+                    record(i, buf, method=method, steps=steps, ratio=ratio)
+                    bk.free()
+                    continue
             refine_here = refine and adjoint and (chief_g is None or bk.gpu)
-            if chief_g is not None and not refine_here:
+            if pending is not None:
+                if chief_g is None:
+                    lu, duration = next(pending)
+                else:
+                    fac, duration = next(pending)
+                started = time.perf_counter() - duration
+            elif chief_g is not None and not refine_here:
                 rebuild = (partial(rebuild_chief, k, weight)
                            if not bk.gpu and cdt == np.complex64 else None)
                 fac = bk._factor_chief(N, count, cdt, assemble, rebuild=rebuild)

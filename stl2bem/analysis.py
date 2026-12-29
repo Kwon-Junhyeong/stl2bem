@@ -7,8 +7,9 @@ import warnings
 import h5py
 import numpy as np
 
-from ._inputs import (check_separation, check_source_distance, coordinates, directions,
-                      elevation_groups, frequencies, positive_count, unit_directions)
+from ._inputs import (axis_value, check_separation, check_source_distance, coordinates,
+                      directions, elevation_groups, frequencies, positive_count,
+                      unit_directions)
 from ._table_io import (frequency_status, krylov_failure, precision_failure, pressure_axes,
                         previous_precision_notice, read_pressure, warn_unverified_solve)
 from .bem_core import direction_grid
@@ -105,15 +106,60 @@ class Table:
             If the requested frequency or source is absent or ambiguous.
         """
         hz = _scalar(frequency, "frequency")
+        d = self._matching_sources(azimuth, elevation, distance)
+        f = np.flatnonzero(_band_mask(self.freqs, (hz, hz)))
+        if not f.size:
+            nearest = self.freqs[np.argmin(abs(self.freqs.astype(np.float64) - hz))]
+            raise ValueError(f"{axis_value(hz)} Hz is absent. "
+                             f"Nearest frequency: {axis_value(nearest)} Hz")
+        result = self.p[:, d[0], f[0]]
+        if d.size > 1 or f.size > 1:
+            _check_duplicates(self.p[:, d[:, None], f], result[:, None, None])
+        return result
+
+    def spectrum(self, azimuth, elevation=0, *, distance=None):
+        """Return the complex pressure at every microphone and frequency for one source.
+
+        Parameters
+        ----------
+        azimuth : float
+            Source azimuth in degrees from +x towards +y.
+        elevation : float
+            Elevation in degrees above the xy plane, from -90 to 90.
+        distance : float, optional
+            Distance from the origin in metres for point sources on the same ray.
+
+        Returns
+        -------
+        ndarray of complex, shape (R, F)
+            Pressure relative to the incident pressure at the origin. Rows follow
+            channel order and columns follow `freqs`, including repeated frequencies.
+
+        Raises
+        ------
+        ValueError
+            If the source is absent or ambiguous, the frequency axis is empty
+            or duplicate samples disagree.
+        """
+        d = self._matching_sources(azimuth, elevation, distance)
+        result = self.p[:, d[0], :]
+        reference = result
+        if np.any(self.freqs[1:] <= self.freqs[:-1]):
+            _, first, inverse = np.unique(self.freqs, return_index=True, return_inverse=True)
+            if first.size < self.freqs.size:
+                reference = result[:, first[inverse]]
+                _check_duplicates(result, reference)
+        for i in d[1:]:
+            _check_duplicates(self.p[:, i, :], reference)
+        return result
+
+    def _matching_sources(self, azimuth, elevation, distance):
+        """Find all stored samples on the requested ray and at the requested range."""
         az = _scalar(azimuth, "azimuth") % 360
         el = _scalar(elevation, "elevation")
         direction = direction_grid(az, el)[0]
         if not self.freqs.size or not self.doa.size:
             raise ValueError("the table has no frequencies or directions")
-        f = np.flatnonzero(_band_mask(self.freqs, (hz, hz)))
-        if not f.size:
-            nearest = self.freqs[np.argmin(abs(self.freqs.astype(np.float64) - hz))]
-            raise ValueError(f"{hz:.15g} Hz is absent. Nearest frequency: {nearest:.15g} Hz")
 
         # Allow half a float32 spacing for stored direction cosines.
         match = np.isclose(self.doa, direction, rtol=np.finfo(np.float32).eps / 2,
@@ -137,23 +183,20 @@ class Table:
         if not d.size:
             nearest = np.argmin(angle_between(self.doa, direction))
             a, e = self.az_el
-            raise ValueError(f"({az:g}, {el:g}) deg is absent. Nearest direction: "
-                             f"({a[nearest]:.8g}, {e[nearest]:.8g}) deg")
+            requested = f"({axis_value(az)}, {axis_value(el)})"
+            closest = f"({axis_value(a[nearest])}, {axis_value(e[nearest])})"
+            raise ValueError(f"{requested} deg is absent. Nearest direction: {closest} deg")
         if self.sources is not None:
             if distance is not None:
                 # An angle read back from the table already includes coordinate rounding.
                 gap = angle_between(self.doa[d], direction)
                 if np.all(gap <= np.degrees(_DIRECTION_ATOL)):
                     direction = None
-            d = _source_indices(self.sources, d, distance, direction=direction)
+            d = _source_indices(self.sources, d, distance, direction=direction,
+                                explicit=self.attrs.get("explicit_ranges", False))
         elif distance is not None:
             raise ValueError("distance applies only to point sources")
-        result = self.p[:, d[0], f[0]]
-        if d.size > 1 or f.size > 1:
-            values = self.p[:, d[:, None], f]
-            if not np.allclose(values, result[:, None, None], rtol=0, atol=1e-12):
-                raise ValueError("duplicate entries disagree. Use Table.select to choose one")
-        return result
+        return d
 
     def interpolate_frequencies(self, freqs, *, rational_order=None) -> "Table":
         """Estimate complex pressures at frequencies within the sampled range.
@@ -195,7 +238,8 @@ class Table:
             raise ValueError("interpolation requires at least four increasing frequencies")
         target = frequencies(np.atleast_1d(freqs))
         if target.min() < f[0] or target.max() > f[-1]:
-            raise ValueError(f"requested frequencies must be within {f[0]:g} to {f[-1]:g} Hz")
+            raise ValueError("requested frequencies must be within "
+                             f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
 
         result = np.empty((*p.shape[:2], target.size), dtype=np.complex128)
         index = np.searchsorted(f, target)
@@ -214,7 +258,7 @@ class Table:
                 _rational_estimate(f, p, missing, order, result, ~stored)
 
         keys = ("c_sound", "origin_shift", "convention", "incidence", "azimuth_step_deg",
-                "normalized_directions")
+                "normalized_directions", "explicit_ranges")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -292,7 +336,8 @@ class Table:
             raise ValueError(f"frequency checks require at least {minimum} increasing samples")
         candidates = np.unique(frequencies(np.atleast_1d(freqs)))
         if candidates[0] < f[0] or candidates[-1] > f[-1]:
-            raise ValueError(f"requested frequencies must be within {f[0]:g} to {f[-1]:g} Hz")
+            raise ValueError("requested frequencies must be within "
+                             f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
         candidates = np.setdiff1d(candidates, f, assume_unique=True)
         if not candidates.size:
             return candidates
@@ -399,7 +444,8 @@ class Table:
         ValueError
             If the requested elevation or distance is absent or ambiguous.
         """
-        indices = _ring_indices(self.doa, self.sources, elevation, distance)
+        indices = _ring_indices(self.doa, self.sources, elevation, distance,
+                                explicit=self.attrs.get("explicit_ranges", False))
         return _rms_magnitude(self.p[:, indices, :])
 
     def interpolate_azimuths(self, azimuths, elevation=0, *, distance=None,
@@ -438,7 +484,8 @@ class Table:
         """
         if not isinstance(normalize, (bool, np.bool_)):
             raise ValueError("normalize must be a boolean")
-        ids = _ring_indices(self.doa, self.sources, elevation, distance)
+        ids = _ring_indices(self.doa, self.sources, elevation, distance,
+                            explicit=self.attrs.get("explicit_ranges", False))
         grid = direction_grid(azimuths, elevation)
         if len(ids) < 4 or abs(elevation) == 90:
             raise ValueError("interpolation requires at least four directions away from the poles")
@@ -456,7 +503,8 @@ class Table:
     def _direction_attrs(self):
         """Keep the acoustic reference and frequency provenance on a new direction grid."""
         keys = ("c_sound", "origin_shift", "convention", "incidence", "normalized_directions",
-                "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated")
+                "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated",
+                "explicit_ranges")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -505,7 +553,8 @@ class Table:
         el = np.atleast_1d(elevations).astype(float)
         table = self
         if self.sources is not None:
-            ids = _source_indices(self.sources, np.arange(len(self.doa)), distance)
+            ids = _source_indices(self.sources, np.arange(len(self.doa)), distance,
+                                  explicit=self.attrs.get("explicit_ranges", False))
             table = self.select(doa=ids)
         elif distance is not None:
             raise ValueError("distance applies only to point sources")
@@ -557,6 +606,11 @@ class Table:
             rows = tuple(self.original_microphones[r].tolist())
         return Table(pressure, self.doa[d], self.freqs[f], self.positions[r], attrs,
                      None if self.sources is None else self.sources[d], _input_rows=rows)
+
+
+def _check_duplicates(values, reference):
+    if not np.allclose(values, reference, rtol=0, atol=1e-12):
+        raise ValueError("duplicate entries disagree. Use Table.select to choose one")
 
 
 def _check_bounds(index, name, size):
@@ -854,7 +908,7 @@ def _scalar(value, name):
     return float(x)
 
 
-def _ring_indices(grid, sources, elevation, distance):
+def _ring_indices(grid, sources, elevation, distance, *, explicit=False):
     """Select one stored elevation and, for point sources, one range."""
     el = _scalar(elevation, "elevation")
     if not -90 <= el <= 90:
@@ -865,12 +919,13 @@ def _ring_indices(grid, sources, elevation, distance):
     match = np.flatnonzero(abs(levels - el) <= np.degrees(np.finfo(np.float32).eps))
     if not match.size:
         nearest = levels[np.argmin(abs(levels - el))]
-        raise ValueError(f"{el:g} deg is absent. Nearest elevation: {nearest:.8g} deg")
+        raise ValueError(f"{axis_value(el)} deg is absent. "
+                         f"Nearest elevation: {axis_value(nearest)} deg")
     if match.size != 1:
         raise ValueError(f"multiple elevations match {el:g} deg")
     indices = np.flatnonzero(groups == match[0])
     if sources is not None:
-        return _source_indices(sources, indices, distance)
+        return _source_indices(sources, indices, distance, explicit=explicit)
     if distance is not None:
         raise ValueError("distance applies only to point sources")
     return indices
@@ -979,7 +1034,7 @@ def _rounded_on_ray(points, direction, target):
     ])
 
 
-def _source_indices(sources, indices, distance, *, direction=None):
+def _source_indices(sources, indices, distance, *, direction=None, explicit=False):
     """Select point sources by range after matching the direction."""
     if distance is not None:
         distance = _scalar(distance, "distance")
@@ -987,10 +1042,15 @@ def _source_indices(sources, indices, distance, *, direction=None):
             raise ValueError("distance must be positive")
     points = np.asarray(sources[indices], dtype=np.float64)
     radii = np.linalg.norm(points, axis=1)
-    target = _source_radius(points, distance, radii)
+    # An explicit radius scales a unit vector in double precision. A coordinate
+    # on an axis can look like a rounded float32 position by coincidence.
+    if explicit and distance is None:
+        target = radii.mean()
+    else:
+        target = _source_radius(points, distance, radii)
     same = np.isclose(radii, target, rtol=_RANGE_TOL, atol=0)
     rounded = ~same & np.isclose(radii, target, rtol=_ROUND_TOL, atol=0)
-    if rounded.any():
+    if not explicit and rounded.any():
         rounded[rounded] = _rounded_ranges(points[rounded], target)
         if same.any() and rounded.any():
             from scipy.spatial import cKDTree
@@ -1012,7 +1072,8 @@ def _source_indices(sources, indices, distance, *, direction=None):
         return indices
     if not same.any():
         nearest = radii[np.argmin(abs(radii - distance))]
-        raise ValueError(f"{distance:g} m is absent. Nearest distance: {nearest:g} m")
+        raise ValueError(f"{axis_value(distance)} m is absent. "
+                         f"Nearest distance: {axis_value(nearest)} m")
     return indices[same]
 
 
@@ -1108,19 +1169,21 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
             if failed[f_idx].any():
                 hz = freqs[f_idx[failed[f_idx]][0]]
                 if "direct_method" in f:
-                    raise ValueError(f"invalid refinement record at {hz:g} Hz. "
+                    raise ValueError(f"invalid refinement record at {axis_value(hz)} Hz. "
                                      "Resume the calculation or select a completed band.")
                 index = f_idx[failed[f_idx]][0]
                 detail = krylov_failure(f, index)
                 if precision_failure(f, index):
-                    raise ValueError(f"incomplete iterative result at {hz:g} Hz. {detail}")
+                    raise ValueError(f"incomplete iterative result at {axis_value(hz)} Hz. "
+                                     f"{detail}")
                 detail = detail or "Increase the iteration limit or select a converged band."
-                raise ValueError(f"iterative solver did not converge at {hz:g} Hz. {detail}")
+                raise ValueError(f"iterative solver did not converge at {axis_value(hz)} Hz. "
+                                 f"{detail}")
             if mismatch[f_idx].any():
                 hz = freqs[f_idx[mismatch[f_idx]][0]]
-                raise ValueError(f"pressure check incomplete or failed at {hz:g} Hz")
+                raise ValueError(f"pressure check incomplete or failed at {axis_value(hz)} Hz")
             hz = freqs[f_idx[~done[f_idx]][0]]
-            raise ValueError(f"incomplete table at {hz:g} Hz. Resume the calculation "
+            raise ValueError(f"incomplete table at {axis_value(hz)} Hz. Resume the calculation "
                              "or select a completed band.")
         warn_unverified_solve(f, f_idx)
         p = read_pressure(f["p"], r_idx, d_idx, f_idx)
@@ -1138,7 +1201,8 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
     return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src, _input_rows=rows)
 
 
-def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Table:
+def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
+               source_distance=None) -> Table:
     """Compute free-field pressures at the receiver positions.
 
     Parameters
@@ -1148,9 +1212,14 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Ta
     positions : array_like, shape (R, 3), optional
         Receiver positions [m]. By default, use the positions in `t`.
     doa : array_like, shape (D, 3), optional
-        Plane-wave directions. By default, use the sources of `t`.
+        Unit vectors towards the sources. A new grid specifies plane waves
+        unless `source_distance` is given. Omit both to keep the sources of `t`.
     c : float, optional
         Speed of sound [m/s]. Defaults to the table's sound speed, or 343 if absent.
+    source_distance : float or array_like, shape (D,), optional
+        Point source distance from the phase origin in metres. Supply one
+        positive value for the grid or one per direction, in direction order.
+        Use the same precision for the distance when selecting a response.
 
     Returns
     -------
@@ -1161,17 +1230,32 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Ta
     rows = t._input_rows if positions is None else None
     if c is None:
         c = t.attrs.get("c_sound", 343.0)
-    if not np.isfinite(c) or c <= 0:
+    c = _scalar(c, "c")
+    if c <= 0:
         raise ValueError("c must be positive and finite")
-    point = t.sources is not None and doa is None
-    attrs = dict(mesh_type="free_field", c_sound=c, incidence="point" if point else "plane")
+    d = t.doa if doa is None else directions(doa)
+    s = t.sources if doa is None else None
+    if source_distance is not None:
+        distance = np.asarray(source_distance)
+        if (distance.shape not in ((), (len(d),)) or distance.dtype.kind not in "iuf"
+                or not np.isfinite(distance).all() or np.any(distance <= 0)):
+            raise ValueError("source_distance must be positive and finite, "
+                             "with one value for the grid or one per direction")
+        wave = directions(d, stored=doa is None)
+        s = (wave / np.linalg.norm(wave, axis=1, keepdims=True)) * distance[..., None]
+    elif doa is not None and t.sources is not None:
+        warnings.warn("Specifying doa switches point sources to plane waves. "
+                      "Set source_distance in metres to use point sources on the new grid.",
+                      UserWarning, stacklevel=2)
+    attrs = dict(mesh_type="free_field", c_sound=c, incidence="point" if s is not None else "plane")
     if "origin_shift" in t.attrs:
         attrs["origin_shift"] = np.array(t.attrs["origin_shift"], copy=True)
     if "convention" in t.attrs:
         attrs["convention"] = t.attrs["convention"]
     k = 2 * np.pi * t.freqs.astype(np.float64) / c
-    if point:
-        s = t.sources
+    if s is not None:
+        if source_distance is not None or t.attrs.get("explicit_ranges"):
+            attrs["explicit_ranges"] = True
         r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
         r0 = np.linalg.norm(s, axis=1)[None]
         check_separation(r, r0)
@@ -1179,8 +1263,7 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Ta
             raise ValueError("a point source at the origin cannot be normalized")
         dr = ((pos * pos).sum(1)[:, None] - 2 * pos @ s.T) / (r + r0)
         p = (r0 / r)[:, :, None] * np.exp(-1j * dr[:, :, None] * k[None, None, :])
-        return Table(p, t.doa.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
-    d = t.doa if doa is None else directions(doa)
+        return Table(p, d.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
     wave = t._wave_directions if doa is None else unit_directions(d)
     if wave is not d:
         attrs["normalized_directions"] = True
@@ -1331,6 +1414,18 @@ def _elevation_degrees(directions):
     return np.degrees(np.arctan2(z, np.hypot(x, y)))
 
 
+def _permuted_microphones(truth, model):
+    """Require a unique one-to-one match within one micrometre, as in compare_tables."""
+    if np.array_equal(truth, model):
+        return False
+    from scipy.spatial import cKDTree
+
+    distances, indices = cKDTree(model).query(truth, k=2)
+    order = indices[:, 0]
+    return (np.all(distances[:, 0] <= 1e-6) and np.all(distances[:, 1] > 1e-6)
+            and np.unique(order).size == len(truth) and np.any(order != np.arange(len(truth))))
+
+
 def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
               search: str = "azimuth", sources=None) -> dict:
     """Estimate the angular error for each source direction using a steering table.
@@ -1372,6 +1467,12 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``sources`` has the wrong shape or contains non-integer indices.
     IndexError
         If a source index is out of bounds for ``truth.doa``.
+
+    Warns
+    -----
+    UserWarning
+        If microphone positions match uniquely within one micrometre but in a
+        different order. The calculation uses the supplied channel order.
     """
     if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
             or not np.allclose(truth.freqs, model.freqs)):
@@ -1389,6 +1490,9 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     _check_bounds(src, "sources", len(truth.doa))
     if not src.size:
         src = src.astype(np.intp)
+    elif _permuted_microphones(truth.positions, model.positions):
+        warnings.warn("Microphone positions match in a different order. "
+                      "Check the channel order in truth and model.", stacklevel=2)
     S = model.p[:, :, f_sel]
     est = np.empty((len(src), 3))
     bounds = np.empty((len(src), 2))

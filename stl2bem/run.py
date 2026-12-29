@@ -16,8 +16,9 @@ from ._metadata import file_error, file_label
 from .backend import Backend, BackendUnavailable
 from ._cost import krylov_limit
 from ._field import check_field_points
-from ._inputs import (check_source_distance, frequencies, material_table, operator_frame,
-                      panel_integration, point_solve_precision, surface_vertices, workspace_mb)
+from ._inputs import (axis_value, check_source_distance, frequencies, material_table,
+                      operator_frame, panel_integration, point_solve_precision,
+                      surface_vertices, workspace_mb)
 from ._table_io import frequency_status, krylov_failure, new_output, precision_failure
 from .bem_core import (_SolveBudget, _format_size, FrequencyLimitReached, TimeLimitReached,
                        direction_grid, estimate_cost, solve_table, write_free_field)
@@ -115,7 +116,7 @@ def build_parser():
                    help="receivers spread over the surface when --mics is not given")
     g.add_argument("--receivers", default="surface", choices=["surface", "field", "snap"],
                    help="surface: closest surface point, field: given points in the air, "
-                        "snap: value of the nearest element")
+                        "snap: nearest unused element centroid in input order")
     g.add_argument("--max_receiver_dist", "--max_panel_dist", dest="max_receiver_dist", type=float,
                    default=0.05,
                    help="largest allowed distance between a given receiver and the surface [m]")
@@ -180,12 +181,14 @@ def build_parser():
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
                    help="points per triangle for the dynamic term (default 1)")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
-                   help="auto: CPU for impedance, otherwise GPU if available")
+                   help="auto: CPU for impedance or parallel frequencies, "
+                        "otherwise GPU if available")
     g.add_argument("--precision", default=None, choices=["single", "double", "mixed"],
                    help="mixed uses single precision LU or GPU QR factors for direct "
                         "refinement or single precision GMRES products with double precision "
                         "residuals for rigid bodies "
-                        "(default: double for impedance, --check_pressure or --reuse_adjoint, "
+                        "(default: double for impedance, --check_pressure, --reuse_adjoint "
+                        "or parallel frequencies, "
                         "single otherwise)")
     g.add_argument("--dtype", default=None, choices=["c64", "c128"],
                    help="older name of --precision")
@@ -195,12 +198,16 @@ def build_parser():
                    help="workspace for assembly and iterative solves [MiB]")
     g.add_argument("--save_adjoint", action="store_true",
                    help="save receiver rows for additional plane-wave directions")
+    g.add_argument("--frequency_workers", type=_positive_int, default=1, metavar="N",
+                   help="concurrent CPU factorizations for rigid plane waves "
+                        "(direct, double precision, default: 1)")
     g.add_argument("--reuse_adjoint", action="store_true",
                    help="start from previous receiver solutions at equally spaced "
                         "frequencies (iterative solver, double or mixed precision)")
     g.add_argument("--solve_per", default="auto", choices=["auto", "receiver", "direction"],
                    help="auto selects receiver solves for --save_adjoint, --reuse_adjoint "
-                        "or fewer receivers than directions, and direction solves otherwise")
+                        "or when receivers are fewer than directions and the receiver "
+                        "rows fit the memory budget")
     g.add_argument("--solver", default="direct", choices=["direct", "iterative"],
                    help="direct: assemble and factorize the matrix (memory ~ N^2); iterative: "
                         "matrix-free LSQR or GMRES (--krylov) with a near-field preconditioner "
@@ -255,7 +262,7 @@ def _load_materials(path, freqs, mesh):
             hz = data["freqs"]
             if (hz.dtype.kind not in "iuf" or hz.shape != freqs.shape
                     or not np.allclose(hz, freqs, rtol=1e-10, atol=1e-10)):
-                raise ValueError("freqs must match the FFT bins from --nfft and --fs, including DC")
+                raise ValueError("material frequencies must match the list or FFT bins in Hz")
             if "material_ids" not in keys:
                 return data["impedance"], None
             centers = data["centroids"]
@@ -401,6 +408,18 @@ def _sampling(args):
     return freqs, direction_grid(az, el)
 
 
+def _check_output_paths(outputs, *inputs):
+    """Check all exports before replacing the first file."""
+    seen = [Path(src) for src in inputs if src is not None]
+    for path in outputs:
+        target = path.resolve()
+        for other in seen:
+            linked = path.exists() and other.exists() and path.samefile(other)
+            if linked or target == other.resolve():
+                raise SystemExit(f"{file_label(path)}: input and output files must be distinct")
+        seen.append(path)
+
+
 def _run(args):
     t0 = time.perf_counter()
     budget = _SolveBudget.begin(args.time_limit)
@@ -442,6 +461,14 @@ def _run(args):
     if args.resolve_seams is not None and args.receivers != "surface":
         raise SystemExit("--resolve_seams and --no_resolve_seams require --receivers surface")
     precision = args.precision or {"c64": "single", "c128": "double"}.get(args.dtype)
+    if args.frequency_workers > 1:
+        if (args.backend == "cupy" or args.solver != "direct" or coated
+                or args.formulation != "chief" or precision not in (None, "double")
+                or args.source_distance is not None or budget):
+            raise SystemExit("--frequency_workers above 1 requires direct CPU solves for "
+                             "rigid plane waves in double precision without --time_limit")
+        args.backend = "numpy"
+        precision = "double"
     precise = coated or args.check_pressure or args.reuse_adjoint
     precision = precision or ("double" if precise else "single")
     if args.reuse_adjoint:
@@ -510,9 +537,10 @@ def _run(args):
           + (f", point sources at {args.source_distance:g} m" if sources is not None
              else ", plane waves"))
     if args.frequencies is not None and len(freqs) <= 8:
-        print("  freq     : " + ", ".join(f"{f:g}" for f in freqs) + " Hz")
+        print("  freq     : " + ", ".join(axis_value(f) for f in freqs) + " Hz")
     else:
-        print(f"  freq     : {len(freqs)} frequencies ({freqs[0]:g} to {f_max:g} Hz)")
+        print(f"  freq     : {len(freqs)} frequencies "
+              f"({axis_value(freqs[0])} to {axis_value(f_max)} Hz)")
     print(f"  lambda/6 : ~{valid_up_to_hz(mesh, args.c_sound):.0f} Hz "
           f"(guideline based on the longest edge)")
     used = surface_vertices(mesh.verts, mesh.tris)
@@ -540,7 +568,7 @@ def _run(args):
               "single precision products")
     if f_max:
         d_far = 2 * size ** 2 * f_max / args.c_sound
-        print(f"  far field: 2D^2/lambda = {d_far:.2f} m at {f_max:g} Hz "
+        print(f"  far field: 2D^2/lambda = {d_far:.2f} m at {axis_value(f_max)} Hz "
               f"(D = {size * 100:.1f} cm, largest dimension)")
 
     cutoff = None
@@ -571,7 +599,7 @@ def _run(args):
         inputs = None
         targets = auto_panel_targets(mesh, n=args.n_receivers)
         print(f"  mics     : {len(targets)} spread over the surface")
-    with microphone_errors(inputs):
+    with microphone_errors(inputs, cli=True):
         positions, receiver_args, distance = receiver_setup(
             mesh, targets, args.receivers, args.max_receiver_dist, offset=args.surface_offset,
             resolve_seams=args.resolve_seams is not False, verbose=True)
@@ -638,7 +666,8 @@ def _run(args):
             krylov=method, integration=args.integration, dyn_quad=args.dyn_quad,
             nearfield_nnz=nearfield.nnz if nearfield is not None else None,
             check_pressure=args.check_pressure, mixed=precision == "mixed",
-            correction_nnz=correction, reuse_adjoint=args.reuse_adjoint)
+            correction_nnz=correction, reuse_adjoint=args.reuse_adjoint,
+            frequency_workers=args.frequency_workers)
 
     low = None
     if cutoff is not None and n_chief and freqs[0] <= cutoff:
@@ -652,6 +681,11 @@ def _run(args):
                                           for s in (low, est))
         for key in ("memory_gb", "gpu_gb"):
             est[key] = max(est[key], low[key])
+        if args.frequency_workers > 1:
+            # Workers can span the cutoff. Only the first factor of the
+            # entire sweep is computed before the pool starts.
+            combined = estimate(freqs, n_chief, krylov)
+            est["memory_gb"] = max(est["memory_gb"], combined["memory_gb"])
     else:
         est = estimate(freqs, n_chief, krylov)
     if (args.solver == "iterative" and args.krylov == "auto"
@@ -678,6 +712,9 @@ def _run(args):
         print(f"             pressure buffer in RAM: {buf_size}")
     print(f"  reference: solve time {when} for the full grid excluding setup and output "
           f"({'GPU' if bk.gpu else 'CPU'} in docs/validation.md)")
+    if args.frequency_workers > 1:
+        print(f"             up to {args.frequency_workers} simultaneous factorizations, "
+              "time estimate for one worker")
     if wide and single:
         print("             time estimate excludes the cost of double precision coordinates")
     uses_gmres = gmres_possible and (
@@ -798,6 +835,8 @@ def _run(args):
         outputs.append(ff_path)
     if args.sofa:
         outputs += [path.with_suffix(".sofa") for path in outputs]
+    if args.overwrite or args.resume:
+        _check_output_paths(outputs, model, args.mics, args.materials)
     if not args.overwrite and (args.resume or not args.dry_run):
         for path in outputs:
             if args.resume and path == out_path:
@@ -812,7 +851,7 @@ def _run(args):
     if args.dry_run and not (args.resume and out_path.exists()):
         if args.receivers == "field":
             try:
-                with microphone_errors(inputs):
+                with microphone_errors(inputs, cli=True):
                     check_field_points(positions, mesh.verts, mesh.tris, use_gpu=bk.gpu)
             except ValueError as exc:
                 raise SystemExit(f"--receivers field: {exc}") from exc
@@ -845,7 +884,7 @@ def _run(args):
     if args.chief_rule != "depth":
         meta.update(chief_rule=args.chief_rule)
 
-    with microphone_errors(inputs):
+    with microphone_errors(inputs, cli=True):
         result = solve_table(
             mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
             doa_grid if sources is None else None, str(out_path), sources=sources,
@@ -859,7 +898,7 @@ def _run(args):
             solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov,
             nearfield=nearfield, check_pressure=args.check_pressure, time_limit=budget,
             max_frequencies=args.max_frequencies, save_adjoint=args.save_adjoint,
-            reuse_adjoint=args.reuse_adjoint,
+            reuse_adjoint=args.reuse_adjoint, frequency_workers=args.frequency_workers,
             **receiver_args, **material)
     if args.dry_run:
         labels, counts = np.unique(result, return_counts=True)
@@ -867,7 +906,7 @@ def _run(args):
         remaining = np.flatnonzero(result != "complete")
         if remaining.size:
             i = remaining[0]
-            print(f"             next frequency {freqs[i]:g} Hz ({result[i]})")
+            print(f"             next frequency {axis_value(freqs[i])} Hz ({result[i]})")
         if "recheck" in labels:
             print("             repeat frequencies missing solver checks")
         print("\n[dry_run] Settings match. Pressure values are checked on resume.")
@@ -880,14 +919,15 @@ def _run(args):
             if args.check_pressure and failed.size:
                 mismatch = np.flatnonzero(bad_ratio & ~unconverged)
                 if mismatch.size:
-                    raise SystemExit(f"Pressure check failed at {freqs[mismatch[0]]:g} Hz. "
+                    raise SystemExit("Pressure check failed at "
+                                     f"{axis_value(freqs[mismatch[0]])} Hz. "
                                      "Check the result with the direct solver in a new file.")
             if failed.size:
                 detail = krylov_failure(f, failed[0], cli=True)
                 message = ("Incomplete iterative result" if precision_failure(f, failed[0])
                            else "Iterative solver did not converge")
                 detail = detail or "Retry with --resume and a higher --maxiter."
-                raise SystemExit(f"{message} at {freqs[failed[0]]:g} Hz "
+                raise SystemExit(f"{message} at {axis_value(freqs[failed[0]])} Hz "
                                  f"({failed.size} of {len(freqs)} frequencies incomplete). "
                                  f"{detail}")
 
@@ -910,7 +950,7 @@ def _run(args):
     print(f"done ({time.perf_counter() - t0:.1f} s)")
     if args.frequencies is not None:
         print(f'  From the output directory, run stl2bem inspect "{file_label(out_path)}" '
-              f'--frequency {freqs[-1]:g}')
+              f'--frequency {axis_value(freqs[-1])}')
     return 0
 
 

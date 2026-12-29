@@ -965,6 +965,32 @@ def test_field_rows_released_between_frequencies(tmp_path, monkeypatch):
     assert len(rows) == 2
 
 
+def test_chief_receiver_rows():
+    rng = np.random.default_rng(38)
+    n = 40
+    a = rng.normal(size=(n + 5, n)) + 1j * rng.normal(size=(n + 5, n))
+    a[:n] += 2 * np.sqrt(n) * np.eye(n)
+    t = a[[0, 7, 13]].copy()
+
+    def assemble(b, d):
+        b[:] = a[:n]
+        d[:] = a[n:]
+
+    w = BK._chief_adjoint(n, 5, assemble, t)
+    expected = np.linalg.lstsq(a.conj().T, t.conj().T, rcond=None)[0].conj().T
+    np.testing.assert_allclose(w, expected, rtol=0, atol=1e-13)
+
+
+@pytest.mark.parametrize("strength", [0., 1e-12, .001])
+def test_chief_receiver_rows_retry(strength):
+    def assemble(b, d):
+        b[:] = np.eye(8)
+        b[-1, -1] = strength
+        d[:] = np.eye(8)[-1]
+
+    assert BK._chief_adjoint(8, 1, assemble, np.eye(8)[:2]) is None
+
+
 def test_chief_as_extra_rows():
     rng = np.random.default_rng(20)
     n = 512
@@ -1104,3 +1130,84 @@ def test_mixed_precision_unsupported(tmp_path, options):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [700], np.eye(3), path,
                     panel_indices=[2], backend="numpy", precision="mixed", **options)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1.9, True, np.bool_(True), "100"])
+def test_invalid_iteration_limit(tmp_path, limit):
+    mesh = mesh_from_arrays(*icosphere(.1, 0))
+    out = tmp_path / "table.h5"
+    with pytest.raises(ValueError, match="maxiter"):
+        solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                    [550], [[1, 0, 0]], out, panel_indices=[1], backend="numpy",
+                    solver="iterative", maxiter=limit)
+    assert not out.exists()
+
+
+def test_integer_rhs_preserves_fractional_solution():
+    a = np.array([[2.], [0.]])
+    np.testing.assert_allclose(BK.lstsq_solve(BK.lstsq_factor(a), np.array([1, 0])), [.5])
+
+
+def test_sphere_zeros_above_twenty():
+    from stl2bem.analytic import interior_dirichlet_ka
+
+    roots = interior_dirichlet_ka(n_max=2, count=9)
+    assert len(roots) == 27
+    np.testing.assert_allclose([x for x, n in roots if n == 0], np.pi * np.arange(1, 10))
+
+
+@pytest.mark.parametrize("rule", ["analytic", "near"])
+@pytest.mark.parametrize("quad", [1, 3, 7])
+def test_boundary_geometry_reuse(rule, quad):
+    mesh = mesh_from_arrays(*icosphere(.07, 1))
+    reference = _elements(mesh, quad)
+    el = _elements(mesh, quad)
+    el._cache_boundary = True
+    for i, k in enumerate((0.2, 18., 40.5)):
+        opts = dict(integration=rule, exclude_self=True, threads=2, tile=13 + i, fused=False)
+        actual = double_layer(k, el.centroids, el, np.complex128, **opts)
+        expected = double_layer(k, reference.centroids, reference, np.complex128, **opts)
+        np.testing.assert_array_equal(actual, expected)
+        assert el._boundary_geometry.shape == (1 + 2 * quad, el.n, el.n)
+    off_surface = mesh.centroids * 1.01
+    np.testing.assert_array_equal(double_layer(40., off_surface, el, np.complex128),
+                                  double_layer(40., off_surface, reference, np.complex128))
+
+
+@pytest.mark.parametrize("k", [0., 1., 440.])
+def test_dynamic_factor_across_tiles(k):
+    radii = np.geomspace(1e-200, 12., 8192)
+    radii[:4] = [0., np.nextafter(.1, 0.), .1, np.nextafter(.1, 1.)]
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        actual, safe = _dynamic_factor(np, k, radii, np.complex128)
+        pieces = [_dynamic_factor(np, k, r, np.complex128)[0]
+                  for r in np.array_split(radii, 8)]
+    np.testing.assert_array_equal(safe, np.where(radii > 0., radii, 1.))
+    np.testing.assert_allclose(actual, np.concatenate(pieces), atol=0, rtol=1e-13)
+
+
+def test_boundary_geometry_budget():
+    el = _elements(mesh_from_arrays(*icosphere(.07, 1)))
+    el._cache_boundary = True
+    double_layer(2., el.centroids, el, np.complex128, exclude_self=True, budget_mb=.1)
+    assert el._boundary_geometry is None
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint8])
+def test_sphere_roots_at_integer_limit(dtype):
+    from stl2bem.analytic import interior_dirichlet_ka
+
+    last = np.iinfo(dtype).max
+    roots = interior_dirichlet_ka(dtype(last), dtype(2))
+    orders = np.bincount([n for _, n in roots])
+    np.testing.assert_array_equal(orders, np.full(last + 1, 2))
+
+
+@pytest.mark.parametrize("bad", [-1, 1.5, True, np.bool_(False)])
+def test_sphere_root_counts(bad):
+    from stl2bem.analytic import interior_dirichlet_ka
+
+    with pytest.raises(ValueError, match="n_max"):
+        interior_dirichlet_ka(bad, 1)
+    with pytest.raises(ValueError, match="count"):
+        interior_dirichlet_ka(1, bad)

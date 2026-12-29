@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 
-from stl2bem import (ReceiverProjection, chief_points, mesh_from_arrays, project_to_surface,
-                      receiver_projections, rigid_sphere, solve_table)
+from stl2bem import (ReceiverProjection, chief_points, map_to_elements, mesh_from_arrays,
+                      project_to_surface, receiver_projections, rigid_sphere, solve_table)
 from stl2bem.analysis import load_table
 from stl2bem.backend import Backend
 from stl2bem.kernels import Elements
@@ -97,8 +97,9 @@ def _box_edge_points():
                                     [0, 0, 1j], np.zeros((2, 1, 3))])
 def test_projection_requires_finite_xyz_coordinates(points):
     m = mesh_from_arrays(*box(.2, .1, .05, 1))
-    with pytest.raises(ValueError, match="three finite coordinates"):
-        receiver_projections(points, m)
+    for project in (receiver_projections, project_to_surface, map_to_elements):
+        with pytest.raises(ValueError, match="three finite coordinates"):
+            project(points, m)
 
 
 def test_projection_distinguishes_shared_points_from_opposite_walls():
@@ -460,8 +461,6 @@ def test_surface_centroid_with_impedance(tmp_path, solver):
 
 @pytest.mark.parametrize("gap, expected", [(.00035, "0.35"), (.00030000001, "0.30000001")])
 def test_snap_distance_precision(gap, expected):
-    from stl2bem import map_to_elements
-
     mesh = mesh_from_arrays(*box(.1, .1, .1, 1))
     target = mesh.centroids[0] + gap * mesh.normals[0]
     with pytest.raises(ValueError) as error:
@@ -472,7 +471,7 @@ def test_snap_distance_precision(gap, expected):
 
 def test_surface_receiver_limits(tmp_path):
     from stl2bem import surface_receivers
-    from stl2bem.panels import auto_panel_targets, map_to_elements
+    from stl2bem.panels import auto_panel_targets
 
     m = mesh_from_arrays(*box(.1, .1, .1, 1))
     for offset in (0., -1e-9, np.nan, np.inf):

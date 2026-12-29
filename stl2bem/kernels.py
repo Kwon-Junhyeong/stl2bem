@@ -98,7 +98,28 @@ class Elements:
         self.qp, self.qw = asr(qp), [float(x) for x in w]
         self.real_dtype = real_dtype
         self._near_self = None
+        self._cache_boundary = False
+        self._frequency_workers = 1
+        self._boundary_geometry = None
         self._near_extra = []
+
+
+def _dynamic_numpy(k, r):
+    """Evaluate the double precision dynamic term with real sine and cosine arrays."""
+    kr = k * r
+    sine, cosine = np.sin(kr), np.cos(kr)
+    result = np.empty(r.shape, dtype=np.complex128)
+    result.real = 1 - cosine - kr * sine
+    result.imag = sine - kr * cosine
+    small = kr < .1
+    if small.any():
+        u = kr[small]
+        u2 = u * u
+        result.real[small] = -(k * k) * (.5 - u2 * (1 / 8 - u2 / 144))
+        result.imag[small] = (k * k) * u * (1 / 3 - u2 / 30)
+    radius = np.where(small, 1, r)
+    result /= 4 * math.pi * radius * radius
+    return result, np.where(r > 0, r, 1)
 
 
 def _dynamic_factor(xp, k, r, cdtype):
@@ -106,6 +127,8 @@ def _dynamic_factor(xp, k, r, cdtype):
 
     A series is used for small kr. Returns D and r with its zeros replaced by 1.
     """
+    if xp is np and r.size >= 4096 and cdtype == np.complex128 and r.dtype == np.float64:
+        return _dynamic_numpy(float(k), r)
     kr = (k * r).astype(r.dtype)
     z = (-1j * kr).astype(cdtype)
     num_direct = (z - 1) * xp.exp(z) + 1
@@ -144,6 +167,12 @@ def _static_angle(xp, trip, den, la, lb, lc):
     # A sliver can leave den slightly negative and atan2(0, den) equal to pi.
     error = (32 * np.finfo(trip.dtype).eps) * la * lb * lc
     return xp.where((trip == 0) & (den >= -error), 0, xp.arctan2(trip, den))
+
+
+def _boundary_bytes(n, quad, itemsize, budget_mb):
+    """Bytes for the signed angle, distances and normal components within 1/4 of the budget."""
+    size = (1 + 2 * int(quad)) * int(n)**2 * int(itemsize)
+    return size if size <= budget_mb * 2**18 else 0
 
 
 def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "analytic",
@@ -217,28 +246,49 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
         if cpu_kernels.phase_in_range(k, x_all, el):
             cpu_kernels.boundary_columns(k, el, M)
             return M
+    cache = None
+    reuse = False
+    if (el._cache_boundary and exclude_self and x_all is el.centroids
+            and integration == "analytic"):
+        size = _boundary_bytes(N, len(el.qw), x_all.itemsize, budget_mb)
+        if size:
+            budget_mb -= size / 2**20
+            cache = el._boundary_geometry
+            reuse = cache is not None
+            if not reuse:
+                cache = np.empty((1 + 2 * len(el.qw), N, N), dtype=x_all.dtype)
     if threads is None:
-        threads = 1 if bk.gpu else max(1, min(16, os.cpu_count() or 1))
+        threads = 1 if bk.gpu or el._frequency_workers > 1 else max(1, min(16, os.cpu_count() or 1))
     if tile is None:
         per_pair = 160 if el.real_dtype == np.float32 else 320  # bytes of temporaries
-        tile = int(max(8, min(T, budget_mb * 2 ** 20 / threads // max(1, N * per_pair))))
-    starts = list(range(0, T, tile))
+        rows = int(budget_mb * 2**20 / max(1, N * per_pair))
+        if el._frequency_workers > 1:
+            rows = min(64, rows // el._frequency_workers)
+        threads = min(threads, max(1, rows // 8))
+        tile = max(1, min(T, rows // threads))
+
+    def fill(start):
+        stop = min(start + tile, T)
+        rows = None if cache is None else cache[:, start:stop]
+        _fill_rows(k, x_all, el, M, start, stop, cdtype, integration, rows, reuse)
+
+    starts = range(0, T, tile)
     if threads > 1 and len(starts) > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(threads) as pool:
-            list(pool.map(
-                lambda t0: _fill_rows(k, x_all, el, M, t0, min(t0 + tile, T), cdtype, integration),
-                starts))
+            list(pool.map(fill, starts))
     else:
-        for t0 in starts:
-            _fill_rows(k, x_all, el, M, t0, min(t0 + tile, T), cdtype, integration)
+        for start in starts:
+            fill(start)
+    if cache is not None:
+        el._boundary_geometry = cache
     if exclude_self:
         idx = xp.arange(N)
         M[idx, idx] = 0
     return M
 
 
-def _fill_rows(k, x_all, el, M, t0, t1, cdtype, integration):
+def _fill_rows(k, x_all, el, M, t0, t1, cdtype, integration, cache=None, reuse=False):
     """Write the rows t0:t1 of the double-layer matrix into M."""
     xp = el.bk.xp
     two_pi, four_pi = 2 * math.pi, 4 * math.pi
@@ -252,27 +302,39 @@ def _fill_rows(k, x_all, el, M, t0, t1, cdtype, integration):
         blk = G * (-1j * k - 1.0 / rs) * Rn / rs * el.areas[None]
         blk = xp.where(r > 0, blk, 0)
     elif integration == "analytic":
-        a = el.v0[None] - x
-        b = el.v1[None] - x
-        c = el.v2[None] - x
-        la, lb, lc = (xp.sqrt((u * u).sum(-1)) for u in (a, b, c))
-        trip = (a * el.n2[None]).sum(-1)  # (v0 - x) . n2
-        den = (la * lb * lc + (a * b).sum(-1) * lc + (a * c).sum(-1) * lb + (b * c).sum(-1) * la)
-        del a, b, c
-        angle = _static_angle(xp, trip, den, la, lb, lc)
-        del la, lb, lc
-        blk = (angle / two_pi).astype(cdtype)  # Omega / (4 pi)
+        if reuse:
+            angle = cache[0]
+        else:
+            a = el.v0[None] - x
+            b = el.v1[None] - x
+            c = el.v2[None] - x
+            la, lb, lc = (xp.sqrt((u * u).sum(-1)) for u in (a, b, c))
+            trip = (a * el.n2[None]).sum(-1)  # (v0 - x) . n2
+            den = (la * lb * lc + (a * b).sum(-1) * lc
+                   + (a * c).sum(-1) * lb + (b * c).sum(-1) * la)
+            del a, b, c
+            angle = _static_angle(xp, trip, den, la, lb, lc)
+            del la, lb, lc
+            del trip, den
+            if cache is not None:
+                cache[0] = angle
+        blk = (angle / two_pi).astype(cdtype)
         del angle
-        del trip, den
         dyn = None
         for q, w in enumerate(el.qw):
-            R = x - el.qp[q][None]
-            r = xp.sqrt((R * R).sum(-1))
-            Rn = (R * el.normals[None]).sum(-1)
+            if reuse:
+                r, Rn = cache[1 + 2 * q], cache[2 + 2 * q]
+            else:
+                R = x - el.qp[q][None]
+                r = xp.sqrt((R * R).sum(-1))
+                Rn = (R * el.normals[None]).sum(-1)
+                del R
+                if cache is not None:
+                    cache[1 + 2 * q], cache[2 + 2 * q] = r, Rn
             D, rs = _dynamic_factor(xp, k, r, cdtype)
             term = w * D * (Rn / rs)
             dyn = term if dyn is None else dyn + term
-            del R, r, Rn, D, rs
+            del r, Rn, D, rs
         blk += dyn * el.areas[None]
         del dyn
     else:
@@ -313,7 +375,7 @@ def _bm_terms(k, lengths, normals, xp):
     return -1j * length, normals * (k * length)[:, None]
 
 
-def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None):
+def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None, parallel=True):
     """Incident field exp(+jk d.x) of plane waves.
 
     `doa` (D, 3) holds the unit vectors towards the sources and `points` (P, 3) the evaluation
@@ -327,6 +389,11 @@ def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None):
         out = xp.empty(ph.shape, dtype=cdtype)
         xp.cos(ph, out=out.real)
         xp.sin(ph, out=out.imag)
+    elif not parallel:
+        # The other workers can still hold factors while this field is in use.
+        out = xp.empty(ph.shape, dtype=cdtype)
+        xp.multiply(1j * k, ph, out=out)
+        xp.exp(out, out=out)
     else:
         out = _by_rows(xp, *ph.shape, cdtype, lambda r0, r1: xp.exp((1j * k) * ph[r0:r1]))
     if bm_normals is not None and k != 0:

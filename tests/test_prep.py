@@ -343,6 +343,24 @@ def test_refinement_keeps_the_coordinate_frame(tmp_path):
     np.testing.assert_array_equal(unchanged.source_triangle_indices, result.source_triangle_indices)
 
 
+@pytest.mark.parametrize("merge", [True, False])
+def test_prep_preserves_input_stl(tmp_path, merge):
+    from stl2bem import write_stl
+    from stl2bem.prep import main
+
+    v, t = box(10., 10., 10., 1)
+    source = write_stl(tmp_path / "box.stl", v[t])
+    original = source.read_bytes()
+    if merge:
+        other = write_stl(tmp_path / "part.stl", v[t] + [5., 0., 0.])
+        args = [str(other), str(source), "--pitch", "2"]
+    else:
+        args = [str(source), "--max_edge", "5"]
+    with pytest.raises(SystemExit, match="--out must differ"):
+        main([*args, "--units", "mm", "--out", str(source)])
+    assert source.read_bytes() == original
+
+
 def test_refinement_cli(tmp_path, capsys):
     from stl2bem import build_mesh, write_stl
     from stl2bem.prep import main

@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-29
+
+### Added
+
+- `inspect_microphones` reports requested, projected and evaluated
+  positions for STL and STEP models before a solve.
+- `Table.spectrum` returns complex responses at all stored frequencies
+  for one source direction.
+- `free_field` accepts source distances for a new direction grid.
+- `write_sofa` can export impulse responses in GeneralFIR format.
+- `frequency_workers` sets the number of concurrent CPU factorizations
+  for rigid plane waves in double precision.
+
+### Changed
+
+- The NumPy direct solver can reuse boundary geometry across frequencies.
+  See [complete table timings](docs/validation.md#complete-microphone-tables).
+- The GPU can solve for receiver rows with a small number of CHIEF
+  points using LU and a row correction. It retries with QR if checks fail.
+- The SOFA conversion command requires `--overwrite` to replace a file.
+- `simulate` warns about ties between distinct surface projections.
+  `doa_error` warns when microphone positions match in a different order.
+- The array example compares two meshes and two sets of frequencies.
+  The device example takes a model name and an output file. The sphere
+  example compares the stored table with the exact solution over a band.
+
+### Fixed
+
+- Iterative solves reject fractional and Boolean iteration limits.
+  `estimate_cost` handles small NumPy integer types in memory estimates.
+- `evaluate_directions` checks saved double-precision microphone coordinates
+  without rounding them to single precision.
+- `Backend.lstsq_solve` retains fractional solutions for integer inputs.
+  `interior_dirichlet_ka` searches for all requested sphere resonances.
+- `stl2bem-prep` rejects an output path that points to an input mesh.
+  The solver checks for input and output files that share a path or
+  point to the same file. SOFA export protects the input pressure table.
+  The pad example checks for existing output files before writing.
+- SOFA export checks the compression level and preserves the destination
+  if writing fails. Comments distinguish free-field and scattering results.
+- Source lookup errors distinguish nearby angles, frequencies and distances.
+
+### Removed
+
+- The [0.9.0 examples](https://github.com/Kwon-Junhyeong/stl2bem/tree/v0.9.0/examples)
+  retain the former benchmark scripts, model variants and reference outputs.
+
 ## 0.9.0 - 2026-12-29
 
 ### Added
@@ -72,7 +119,8 @@
   on rigid bodies with active CHIEF points or close opposing panels.
 - `solve_table` rejects CHIEF points on or outside the mesh and checks
   point source separation before rounding coordinates.
-- `points_inside` counts a ray crossing a shared edge once.
+- `points_inside` excludes rays that hit shared edges or vertices.
+  It uses the winding number to resolve ties.
   `chief_points` samples widely separated shells individually.
 - `compute_p_total_panel_major` accepts centroid data without a triangle mesh
   when CHIEF is disabled.
@@ -412,7 +460,7 @@ solver reduced time per frequency by factors of about 7–17 on the GPU and 5–
 backends were profiled with 4,800 and 7,500 triangles, and the GPU was also profiled with 10,800. Each mesh was tested
 with 6,840 and 65,160 plane-wave directions.
 See the [solver validation](docs/validation.md#performance) and
-[timing profiles](examples/benchmark/profile.json).
+[timing profiles](https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.9.0/examples/benchmark/profile.json).
 
 - **One solve per microphone.** The microphone values are linear in the surface solution, so the transposed system
   is solved once per microphone, W = t A⁺, and every direction costs one product W b instead of a solve. Chosen

@@ -1,24 +1,29 @@
-"""Export complex pressure tables in the SOFA GeneralTF 2.0 convention (AES69).
+"""Export SOFA transfer functions (GeneralTF 2.0) or impulse responses (GeneralFIR 1.0).
 
-Data.Real and Data.Imag have axes (source, receiver, frequency). SourcePosition
+The data axes are source, receiver and frequency or sample. SourcePosition
 contains azimuth and elevation in degrees and distance in metres. The distance
 is nominally 1 m for plane waves. ReceiverPosition uses mesh coordinates in metres.
 """
 from __future__ import annotations
 
-import sys
+import argparse
+from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
 from ._inputs import check_source_distance, coordinates, directions, frequencies, source_positions
 from ._metadata import file_error, file_label, table_attribute
+from ._table_io import new_output
 from .analysis import Table, load_table
 
-COMMENT = ("Transfer functions computed by the boundary element method (stl2bem). Data[m, r, n] is "
-           "the complex pressure at receiver r for source m at frequency n, relative to the "
-           "free-field pressure the source produces at the coordinate origin; spectra of received "
-           "signals (FFT kernel exp(-jwt)) are S(w) * Data. ")
+COMMENT = ("Data[m, r, n] is the complex pressure at receiver r for source m at frequency n, "
+           "relative to the free-field pressure at the origin. With the FFT kernel exp(-jwt), "
+           "the received spectrum is S(w) * Data. ")
+COMMENT_FIR = ("Data.IR[m, r, n] is the impulse response at receiver r for source m, "
+               "relative to the free-field pressure at the origin. Sample n (starting at 0) "
+               "occurs at (n + Data.Delay[0, r]) / Data.SamplingRate seconds. ")
 COMMENT_PLANE = "Sources are plane waves: the SourcePosition distance is nominal (1 m)."
 COMMENT_POINT = "Sources are point sources (near field) at SourcePosition."
 
@@ -52,8 +57,8 @@ def _export_data(table):
 
 
 def to_sofa(table, title: str = "", author_contact: str = "", organization: str = "",
-            license: str = ""):
-    """Convert an stl2bem table to a ``sofar.Sofa`` object (GeneralTF 2.0).
+            license: str = "", *, sample_rate=None, taper_from=None):
+    """Convert a pressure table to SOFA transfer functions or impulse responses.
 
     Parameters
     ----------
@@ -63,16 +68,27 @@ def to_sofa(table, title: str = "", author_contact: str = "", organization: str 
         ``GLOBAL_Title``. Default: the ``body_id`` attribute of the table.
     author_contact, organization, license : str
         The SOFA global attributes of the same names.
+    sample_rate : float, optional
+        Sampling rate in Hz for GeneralFIR 1.0. The frequency grid must start
+        at 0 Hz and meet the requirements of `Table.impulse_response`.
+        Omit this argument for GeneralTF 2.0.
+    taper_from : float, optional
+        Starting frequency in Hz of the half-cosine taper in `Table.impulse_response`.
+        Requires `sample_rate`. The default applies no taper.
 
     Returns
     -------
     sofa : sofar.Sofa
+        For GeneralFIR, ``Data.IR`` holds centred samples and ``Data.Delay`` gives
+        the first sample's offset in samples from the incident wave at the origin.
 
     Raises
     ------
     ValueError
-        If pressures, frequencies or coordinates are invalid or their dimensions do not match.
+        If the table is invalid or cannot produce the requested impulse response.
     """
+    if sample_rate is None and taper_from is not None:
+        raise ValueError("taper_from requires sample_rate")
     try:
         import sofar as sf
     except ImportError as e:  # optional dependency
@@ -81,19 +97,41 @@ def to_sofa(table, title: str = "", author_contact: str = "", organization: str 
 
     t, dist = _export_data(table if isinstance(table, Table) else load_table(table))
     az, el = t.az_el
-    s = sf.Sofa("GeneralTF", version="2.0")
-    s.Data_Real = np.ascontiguousarray(t.p.real.transpose(1, 0, 2), dtype=np.float64)  # (M, R, N)
-    s.Data_Imag = np.ascontiguousarray(t.p.imag.transpose(1, 0, 2), dtype=np.float64)
-    s.N = np.asarray(t.freqs, np.float64)
+    if sample_rate is None:
+        s = sf.Sofa("GeneralTF", version="2.0")
+        s.Data_Real = np.ascontiguousarray(t.p.real.transpose(1, 0, 2), dtype=np.float64)
+        s.Data_Imag = np.ascontiguousarray(t.p.imag.transpose(1, 0, 2), dtype=np.float64)
+        s.N = np.asarray(t.freqs, np.float64)
+        comment = COMMENT
+        quantity = "transfer functions"
+    else:
+        time, response = t.impulse_response(sample_rate=sample_rate, taper_from=taper_from)
+        if not np.isfinite(response).all():
+            raise ValueError("impulse responses must be finite")
+        s = sf.Sofa("GeneralFIR", version="1.0")
+        s.Data_IR = response.transpose(1, 0, 2)
+        s.Data_SamplingRate = float(sample_rate)
+        s.Data_Delay = np.full((1, len(t.positions)), -(len(time) // 2), dtype=float)
+        comment = COMMENT_FIR
+        quantity = "impulse responses"
     s.SourcePosition = np.column_stack([az, el, dist])
     s.ReceiverPosition = np.asarray(t.positions, np.float64)
     body = str(t.attrs.get("body_id", "stl2bem table"))
     s.GLOBAL_Title = title or table_attribute("body_id", body)
-    s.GLOBAL_Comment = COMMENT + (COMMENT_PLANE if t.sources is None else COMMENT_POINT)
+    method = ""
+    if t.attrs.get("mesh_type") in ("free_field", b"free_field"):
+        method = f"Free-field {quantity} without a scattering body. "
+    elif "setup_sha256" in t.attrs:
+        method = f"{quantity.capitalize()} computed by the boundary element method. "
+    s.GLOBAL_Comment = method + comment + (COMMENT_PLANE if t.sources is None else COMMENT_POINT)
     s.GLOBAL_Origin = f"stl2bem {__version__}"
-    s.GLOBAL_History = "; ".join(
-        f"{k}={t.attrs[k]}" for k in ("receiver_mode", "integration", "precision", "convention")
-        if k in t.attrs)
+    keys = ("receiver_mode", "integration", "precision", "convention")
+    history = [f"{k}={t.attrs[k]}" for k in keys if k in t.attrs]
+    if sample_rate is not None:
+        history.append(f"last_frequency_hz={t.freqs[-1]}")
+        if taper_from is not None:
+            history.append(f"taper_from_hz={float(taper_from)}")
+    s.GLOBAL_History = "; ".join(history)
     s.GLOBAL_AuthorContact = author_contact
     s.GLOBAL_Organization = organization
     if license:
@@ -102,17 +140,22 @@ def to_sofa(table, title: str = "", author_contact: str = "", organization: str 
     return s
 
 
-def write_sofa(table, path, compression: int = 4, **kwargs) -> Path:
-    """Write an stl2bem table as a SOFA file (GeneralTF 2.0).
+def write_sofa(table, path, compression: int = 4, *, sample_rate=None, taper_from=None,
+               **kwargs) -> Path:
+    """Write SOFA transfer functions or impulse responses from a pressure table.
 
     Parameters
     ----------
     table : str, Path or Table
         HDF5 file written by `solve_table`, or a loaded table.
     path : str or Path
-        SOFA file to write.
+        SOFA file to replace after a successful write.
     compression : int
         Compression level of the file, 0 to 9.
+    sample_rate : float, optional
+        Sampling rate in Hz for GeneralFIR 1.0. If omitted, write GeneralTF 2.0.
+    taper_from : float, optional
+        Half-cosine taper start in Hz. Requires `sample_rate`.
     **kwargs
         ``title``, ``author_contact``, ``organization`` and ``license``, passed to `to_sofa`.
 
@@ -121,9 +164,19 @@ def write_sofa(table, path, compression: int = 4, **kwargs) -> Path:
     path : Path
         Output filename with the .sofa suffix.
     """
-    import sofar as sf
+    if (isinstance(compression, (bool, np.bool_))
+            or not isinstance(compression, (int, np.integer)) or not 0 <= compression <= 9):
+        raise ValueError("compression must be an integer from 0 to 9")
     path = Path(path).with_suffix(".sofa")
-    sf.write_sofa(str(path), to_sofa(table, **kwargs), compression=compression)
+    if not isinstance(table, Table) and path.exists() and path.samefile(table):
+        raise ValueError("SOFA output must differ from the input table")
+    sofa = to_sofa(table, sample_rate=sample_rate, taper_from=taper_from, **kwargs)
+    import sofar as sf
+    # A failed NetCDF write can leave a truncated file.
+    with TemporaryDirectory(dir=path.parent) as folder:
+        partial = Path(folder) / "output.sofa"
+        sf.write_sofa(str(partial), sofa, compression=int(compression))
+        partial.replace(path)
     return path
 
 
@@ -140,20 +193,30 @@ def main(argv=None):
     int
         Zero on success.
     """
-    argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv[0] in ("-h", "--help"):
-        print("usage: python -m stl2bem.sofa table.h5 [out.sofa]")
-        return 0
-    src = Path(argv[0])
-    dst = Path(argv[1]) if len(argv) > 1 else src.with_suffix(".sofa")
+    parser = argparse.ArgumentParser(prog="python -m stl2bem.sofa", allow_abbrev=False,
+                                     description="Export a pressure table to SOFA.")
+    parser.add_argument("table", type=Path, help="input HDF5 table")
+    parser.add_argument("output", type=Path, nargs="?",
+                        help="output file (default: input name with the .sofa suffix)")
+    parser.add_argument("--sample-rate", type=float, metavar="HZ",
+                        help="write GeneralFIR impulse responses at this rate (default: GeneralTF)")
+    parser.add_argument("--taper-from", type=float, metavar="HZ",
+                        help="start a half-cosine taper at this frequency (requires --sample-rate)")
+    parser.add_argument("--overwrite", action="store_true", help="replace an existing SOFA file")
+    args = parser.parse_intermixed_args(argv)
+    if args.taper_from is not None and args.sample_rate is None:
+        parser.error("--taper-from requires --sample-rate")
     try:
-        print(f"wrote {file_label(write_sofa(src, dst))}")
+        dst = (args.output or args.table).with_suffix(".sofa")
+        with nullcontext(dst) if args.overwrite else new_output(dst) as path:
+            write_sofa(args.table, path, sample_rate=args.sample_rate, taper_from=args.taper_from)
+    except FileExistsError:
+        raise SystemExit(f"{file_label(dst)} exists. Use --overwrite to replace it.") from None
     except OSError as exc:
         raise SystemExit(file_error(exc)) from None
-    except ValueError as exc:
+    except (ValueError, ImportError) as exc:
         raise SystemExit(str(exc)) from None
-    except ImportError as e:  # sofar missing: one line instead of a traceback
-        raise SystemExit(str(e))
+    print(f"wrote {file_label(dst)}")
     return 0
 
 

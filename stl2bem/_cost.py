@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from ._inputs import workspace_mb
+from ._inputs import positive_count, workspace_mb
 from .backend import _Q_BLOCK, _few_chief_rows
 
 
@@ -154,7 +154,8 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
                   krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1, *,
                   nearfield_nnz=None, check_pressure=False, mixed=False, correction_nnz=None,
-                  gpu_multiprocessors=None, double_coordinates=False, reuse_adjoint=False):
+                  gpu_multiprocessors=None, double_coordinates=False, reuse_adjoint=False,
+                  frequency_workers=1):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -219,6 +220,9 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     double_coordinates : bool, optional
         Allow for double precision geometry with single precision matrix entries.
         Timings use the original single precision calibration.
+    frequency_workers : int, optional
+        Maximum simultaneous CPU factorizations. Memory includes the extra
+        matrices. Times refer to one worker.
     reuse_adjoint : bool, optional
         Include previous receiver solutions. Times assume independent solves.
     check_pressure : bool
@@ -285,7 +289,16 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if integration not in ("analytic", "near", "centroid"):
         raise ValueError("estimate_cost needs integration='analytic', 'near' or 'centroid'. "
                          "Use --dry_run to select integration from the mesh.")
-    N, R, D = n_elem, n_panel, n_doa
+    # Promote small NumPy integers before computing storage in bytes.
+    counts = (n_elem, n_panel, n_doa, n_chief, n_freq, n_free, doa_chunk,
+              dyn_quad, itemsize, correction_nnz)
+    (N, R, D, n_chief, n_freq, n_free, doa_chunk, dyn_quad, itemsize, correction_nnz) = (
+        int(v) if isinstance(v, np.integer) else v for v in counts)
+    frequency_workers = positive_count(frequency_workers, "frequency_workers")
+    if frequency_workers > 1 and (gpu or itemsize != 16 or mixed or solver != "direct"
+                                  or formulation != "chief" or incidence != "plane"):
+        raise ValueError("frequency_workers > 1 requires direct CPU solves for "
+                         "rigid plane waves in double precision")
     wide = double_coordinates and itemsize == 8
     extra = 0
     if wide:
@@ -324,6 +337,7 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if check_pressure and (solver != "iterative" or itemsize != 16 or mixed):
         raise ValueError("check_pressure requires the double-precision iterative solver")
     if solver == "iterative":
+        maxiter = positive_count(maxiter, "maxiter")
         if mixed and krylov == "lsqr":
             raise ValueError("mixed precision requires krylov='auto' or 'gmres'")
         if krylov not in ("auto", "lsqr", "gmres"):
@@ -331,7 +345,6 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         if krylov == "auto" and not n_chief:
             krylov = "gmres"
         if gpu_multiprocessors is not None:
-            from ._inputs import positive_count
             gpu_multiprocessors = positive_count(gpu_multiprocessors, "gpu_multiprocessors")
         if (mixed or (gpu and integration != "centroid")) and dyn_quad not in (1, 3, 7):
             raise ValueError("dyn_quad must be 1, 3 or 7")
@@ -491,8 +504,16 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
             if compact:
                 rhs += 16 * n_chief * N  # conjugate of the extra rows
             peak = max(setup, mat + rhs + scale * rec + 32 * fields)
+        # The first factorization initializes the shared geometry. Each
+        # outstanding solve holds a separate matrix and factor workspace.
+        concurrent = max(1, min(frequency_workers, n_freq - n_free - 1))
+        peak += (concurrent - 1) * max(setup, mat)
         mem = 0.5e9 + peak + 8 * R * D
         per_freq = 4.9e-11 * N ** 2.89 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
+    if not gpu and n_freq - n_free > 1 and integration == "analytic":
+        from .kernels import _boundary_bytes
+
+        extra += _boundary_bytes(N, dyn_quad, 8 if wide else itemsize // 2, budget_mb)
     double_memory = (mem + extra) / 1e9
     if mixed and adjoint and (gpu or not lsq):
         # Keep the complex128 matrix for residuals and the complex64 factors.

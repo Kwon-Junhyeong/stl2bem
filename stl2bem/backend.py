@@ -280,8 +280,6 @@ class Backend:
         self.xp = _cp if self.gpu else np
         self._la = _cpx_la if self.gpu else _sp_la
 
-    # Transfers
-
     def asarray(self, a, dtype=None):
         """Array of the backend."""
         return self.xp.asarray(a, dtype=dtype)
@@ -301,8 +299,6 @@ class Backend:
             return None
         return _cp.cuda.Device().mem_info[0] / 1e9
 
-    # Dense linear algebra
-
     def qr(self, a):
         """Reduced QR factorization."""
         return self.xp.linalg.qr(a, mode="reduced")
@@ -316,6 +312,55 @@ class Backend:
         # A tall complex64 matrix on the CPU changes layout when promoted to complex128.
         promote = not self.gpu and m > n and np.dtype(dtype) == np.complex64
         return self.xp.empty((m, n), dtype=dtype, order="C" if promote else "F")
+
+    def _chief_adjoint(self, n, count, assemble, t):
+        """Try the minimum-norm receiver rows for a small CHIEF update."""
+        xp = self.xp
+        b = self.matrix(n, n, t.dtype)
+        d = self.matrix(count, n, t.dtype)
+        assemble(b, d)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", _sp_la.LinAlgWarning)
+                lu = self.lu_factor(b)
+            pivots = xp.abs(lu[0].diagonal())
+            if not bool(pivots.min() > 64 * np.sqrt(np.finfo(float).eps) * pivots.max()):
+                return None
+            # U B = D and V B = T share the triangular solves.
+            rows = self.lu_adjoint(lu, xp.concatenate((d, t)))
+            u, v = rows[:count], rows[count:]
+            if not float(xp.linalg.norm(u)) < 64:
+                return None
+            gram = u @ u.conj().T
+            gram.flat[::count + 1] += 1.
+            y = xp.linalg.solve(gram, u @ v.conj().T).conj().T
+            x = v - y @ u
+            # Fixed probes screen for large inverse gains outside the receiver
+            # span. They do not bound the condition number.
+            probes = np.random.default_rng(0).standard_normal((n, 4))
+            rhs = xp.column_stack((x.conj().T, xp.asarray(probes)))
+            solution = self.lu_solve(lu, xp.asfortranarray(rhs))
+            z = solution[:, :len(t)]
+            if not float(xp.abs(solution[:, len(t):]).max()) < 1e4:
+                return None
+            del lu, rows, u, v
+        except (np.linalg.LinAlgError, _sp_la.LinAlgWarning, FloatingPointError):
+            return None
+
+        # LU overwrote B. Rebuild it in place to test both W A = T and
+        # A Z = W^H for A = [B; D] and W = [X Y].
+        assemble(b, d)
+        norm = xp.linalg.norm
+        target = norm(t, axis=1)
+        size = norm(x, axis=1) + norm(y, axis=1)
+        equation = norm(x @ b + y @ d - t, axis=1)
+        distance = norm(b @ z - x.conj().T, axis=0) + norm(d @ z - y.conj().T, axis=0)
+        ok = ((target > 0) & (size > 0) & (size <= 64 * target)
+              & (norm(z, axis=0) <= 64 * size)
+              & (equation <= 1e-11 * target) & (distance <= 1e-11 * size))
+        if not bool(ok.all()):
+            return None
+        return xp.concatenate((x, y), axis=1)
 
     def _factor_chief(self, n, count, dtype, assemble, *, rebuild=None):
         """Assemble the boundary and CHIEF rows in the layout needed by the solver."""
@@ -408,6 +453,8 @@ class Backend:
             return self._la.solve_triangular(r, q.conj().T @ b, lower=False)
         _, a64, c = fac
         out = np.result_type(b.dtype, np.complex64) if a64.dtype.kind == "c" else b.dtype
+        if out.kind in "biu":
+            out = a64.dtype
         b64 = np.asfortranarray(b, dtype=a64.dtype)
         rhs = (_sp_blas.zgemm(1.0, a64, b64, trans_a=2) if a64.dtype.kind == "c"
                else _sp_blas.dgemm(1.0, a64, b64, trans_a=1))  # A^H b, no copy of A

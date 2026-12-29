@@ -14,8 +14,9 @@ class TriangleLimitError(ValueError):
 class ReceiverError(ValueError):
     """Keep the receiver index when reporting a placement error in the CAD frame."""
 
-    def __init__(self, index, reason, position=None):
+    def __init__(self, index, reason, position=None, *, distance_mode=None):
         self.index = int(index)
+        self.distance_mode = distance_mode
         self.reason = reason
         where = "" if position is None else f" at {np.round(position, 6)}"
         super().__init__(f"receiver {self.index}{where} {reason}")
@@ -300,10 +301,10 @@ def workspace_mb(value):
 def positive_count(value, name):
     """Require a positive integer number of points or columns."""
     try:
-        count = operator.index(value)
+        count = 0 if isinstance(value, (bool, np.bool_)) else operator.index(value)
     except TypeError:
         count = 0
-    if count <= 0 or isinstance(value, (bool, np.bool_)):
+    if count <= 0:
         raise ValueError(f"{name} must be a positive integer")
     return count
 
@@ -345,6 +346,11 @@ def check_separation(distances, radii, name="receivers"):
     """Allow for roundoff when converting a source direction to Cartesian coordinates."""
     if np.any(distances <= _SOURCE_TOL * radii):
         raise ValueError(f"point sources must not coincide with {name}")
+
+
+def axis_value(value):
+    """Format an axis value without rounding it to an adjacent sample."""
+    return str(float(value)).removesuffix(".0")
 
 
 def frequencies(freqs, c=343.0):

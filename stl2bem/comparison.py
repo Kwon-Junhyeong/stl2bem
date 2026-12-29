@@ -10,8 +10,8 @@ import warnings
 import h5py
 import numpy as np
 
-from ._inputs import (coordinates, directions, elevation_groups, frequencies, positive_count,
-                      source_positions)
+from ._inputs import (axis_value, coordinates, directions, elevation_groups, frequencies,
+                      positive_count, source_positions)
 from ._metadata import file_error, file_label
 from ._table_io import (pressure_axes, previous_precision_notice, read_pressure,
                         warn_unverified_solve)
@@ -123,18 +123,18 @@ def _indices(hz, frequency):
         return np.arange(len(hz))
     indices = np.flatnonzero(hz == frequency)
     if len(indices) != 1:
-        raise ValueError(f"expected exactly one sample at {frequency:g} Hz in each table")
+        raise ValueError(f"expected exactly one sample at {axis_value(frequency)} Hz in each table")
     return indices
 
 
 def _pressure(table, done, index, receivers, sources):
     hz = table.freqs[index]
     if not done[index]:
-        raise ValueError(f"incomplete pressure table at {hz:g} Hz")
+        raise ValueError(f"incomplete pressure table at {axis_value(hz)} Hz")
     p = read_pressure(table.p, receivers, sources, np.array([index]))
     p = np.asarray(p[:, :, 0], dtype=np.complex128)
     if not np.isfinite(p).all():
-        raise ValueError(f"non-finite pressure at {hz:g} Hz")
+        raise ValueError(f"non-finite pressure at {axis_value(hz)} Hz")
     if (hz == 0 and table.sources is None and "setup_sha256" in table.attrs
             and not np.all(p == 1)):
         raise ValueError("inconsistent plane-wave pressure at 0 Hz")
@@ -343,14 +343,14 @@ def join_frequencies(*tables):
                 raise ValueError("pressure conventions differ between the tables")
             if not done.all():
                 hz = table.freqs[np.flatnonzero(~done)[0]]
-                raise ValueError(f"incomplete pressure table at {hz:g} Hz")
+                raise ValueError(f"incomplete pressure table at {axis_value(hz)} Hz")
             _warn_selected(table, done, np.arange(len(table.freqs)))
             records.extend((hz, index, column) for column, hz in enumerate(table.freqs))
         records.sort()
         hz = np.array([row[0] for row in records])
         duplicate = np.flatnonzero(hz[1:] == hz[:-1])
         if duplicate.size:
-            raise ValueError(f"duplicate frequency {hz[duplicate[0]]:g} Hz")
+            raise ValueError(f"duplicate frequency {axis_value(hz[duplicate[0]])} Hz")
         admittances = {complex(t.attrs.get("normalized_admittance", 0.))
                        for t, _ in opened if "setup_sha256" in t.attrs and "rho" not in t.attrs}
         if len(admittances) > 1:
@@ -468,7 +468,7 @@ def compare_tables(table, reference, *, frequency=None, max_shift=1e-6, limits=N
 
 
 def _location(row):
-    return (f"{row['frequency_hz']:g} Hz, microphone {row['microphone']}, "
+    return (f"{axis_value(row['frequency_hz'])} Hz, microphone {row['microphone']}, "
             f"elevation {row['elevation_deg']:.6g} deg")
 
 
@@ -592,7 +592,7 @@ def main(argv=None):
     except (KeyError, StopIteration, IndexError):
         raise SystemExit("invalid or empty pressure table") from None
     if args.common:
-        names = ", ".join(f"{hz:g}" for hz in sorted(frequencies_seen)[:12])
+        names = ", ".join(axis_value(hz) for hz in sorted(frequencies_seen)[:12])
         rest = f" and {len(frequencies_seen) - 12} more" if len(frequencies_seen) > 12 else ""
         print(f"Common frequencies ({len(frequencies_seen)}): {names} Hz{rest}")
     if args.microphone is not None:
@@ -617,7 +617,7 @@ def main(argv=None):
             row = peak[key]
             where = _location(row)
             if key.startswith("phase_step_"):
-                where = f"{row['step_from_hz']:g} to {where}"
+                where = f"{axis_value(row['step_from_hz'])} to {where}"
                 if key == "phase_step_deg_max":
                     where += f", azimuth {row['phase_step_azimuth_deg']:.6g} deg"
             if "pair" in row:
@@ -648,7 +648,7 @@ def main(argv=None):
         for title, values in (("Outside limits or undefined", outside),
                               ("References outside limits or undefined", reference_outside)):
             if values:
-                names = ", ".join(f"{hz:g}" for hz in sorted(values)[:12])
+                names = ", ".join(axis_value(hz) for hz in sorted(values)[:12])
                 rest = f" and {len(values) - 12} more" if len(values) > 12 else ""
                 print(f"{title}: {names} Hz{rest}")
     if step_nulls:

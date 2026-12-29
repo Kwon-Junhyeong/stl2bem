@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._inputs import surface_vertices
+from ._inputs import axis_value, surface_vertices
 from .backend import gpu_available
 
 try:
@@ -45,7 +45,7 @@ def _interior_notice(bound, freqs):
     exposed = freqs[freqs >= bound]
     if not len(exposed):
         return None
-    return (f"No CHIEF points. From {exposed.min():.6g} Hz in this sweep, the box bound "
+    return (f"No CHIEF points. From {axis_value(exposed.min())} Hz in this sweep, the box bound "
             f"({bound:.6g} Hz) cannot rule out interior resonances. "
             "Check sharp peaks with CHIEF points or the Burton-Miller formulation.")
 

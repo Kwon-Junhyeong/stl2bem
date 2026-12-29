@@ -787,3 +787,33 @@ def test_checked_receiver_rows_on_thin_body(tmp_path):
     with h5py.File(path) as f:
         assert f["solver_row_residual"][0] <= 1e-5
         assert f["solver_pressure_ratio"][0] <= 1
+
+
+def test_chief_receiver_rows_against_qr(tmp_path, monkeypatch):
+    import h5py
+    import stl2bem as bem
+    from stl2bem.shapes import icosphere
+
+    mesh = bem.mesh_from_arrays(*icosphere(.1, 3))
+    args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+            [0., 450., 1714., 1715., 1716.], bem.direction_grid(np.arange(0, 360, 20)))
+    opts = dict(panel_indices=[3, 41, 180], precision="double", dyn_quad=3, backend="cupy",
+                chief_points=np.zeros((1, 3)), verbose=False, adjoint=True, save_adjoint=True)
+    regular, reference = tmp_path / "result.h5", tmp_path / "qr.h5"
+    calls = []
+    original = Backend._chief_adjoint
+
+    def observe(*args):
+        rows = original(*args)
+        calls.append(rows is not None)
+        return rows
+
+    monkeypatch.setattr(Backend, "_chief_adjoint", observe)
+    bem.solve_table(*args, regular, **opts)
+    assert len(calls) == 4 and any(calls)
+    monkeypatch.setattr(Backend, "_chief_adjoint", lambda *args: None)
+    bem.solve_table(*args, reference, **opts)
+    with h5py.File(regular) as a, h5py.File(reference) as b:
+        np.testing.assert_allclose(a["adjoint/rows"][1:], b["adjoint/rows"][1:], atol=1e-10,
+                                   rtol=1e-9)
+        np.testing.assert_allclose(a["p"][:], b["p"][:], atol=1e-7, rtol=1e-6)

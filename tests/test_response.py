@@ -1,10 +1,12 @@
 """Microphone responses at stored frequencies and source angles."""
+import warnings
+
 import numpy as np
 import pytest
 
 from stl2bem import (Table, compare_tables, direction_grid, join_frequencies, load_table,
                      write_free_field)
-from stl2bem.analysis import free_field
+from stl2bem.analysis import doa_error, free_field
 
 
 def test_angles_and_channel_order(tmp_path):
@@ -34,6 +36,102 @@ def test_source_range(tmp_path):
     with pytest.raises(ValueError, match="Nearest distance.*0.5 m"):
         t.response(500, az, distance=.4)
     np.testing.assert_array_equal(t.response(500, az, distance=1), t.p[:, 1, 0])
+    np.testing.assert_array_equal(t.spectrum(az, distance=1), t.p[:, 1, :])
+    with pytest.raises(ValueError, match="Specify distance"):
+        t.spectrum(az)
+    with pytest.raises(ValueError, match="Nearest distance"):
+        t.spectrum(az, distance=.4)
+
+
+def test_lookup_precision():
+    grid = direction_grid([90.])
+    table = Table(np.ones((1, 1, 1)), grid, np.array([500.]), np.zeros((1, 3)))
+    model = free_field(table, source_distance=np.float32(.1))
+    with pytest.raises(ValueError, match="Nearest distance") as error:
+        model.spectrum(90, distance=.1)
+    assert "0.10000000149011612 m" in str(error.value)
+    np.testing.assert_array_equal(model.spectrum(90, distance=float(np.float32(.1))), model.p[:, 0])
+    with pytest.raises(ValueError, match="Nearest frequency") as error:
+        table.response(np.nextafter(500., 501.), 90)
+    assert "500.00000000000006 Hz" in str(error.value)
+    with pytest.raises(ValueError, match="Nearest direction") as error:
+        table.spectrum(90.000001)
+    assert "90.000001" in str(error.value)
+
+
+def test_explicit_ranges_across_directions(tmp_path):
+    from stl2bem import write_csv
+
+    grid = direction_grid(np.arange(0., 360., 45.))
+    base = Table(np.ones((1, 8, 2)), grid, np.array([0., 400.]), np.array([[.02, 0., 0.]]))
+    radius = np.float32(.1)
+    model = free_field(base, source_distance=radius)
+    for i, az in enumerate(range(0, 360, 45)):
+        with pytest.raises(ValueError, match="Nearest distance"):
+            model.spectrum(az, distance=.1)
+        np.testing.assert_array_equal(model.spectrum(az, distance=radius), model.p[:, i])
+    with pytest.raises(ValueError, match="Nearest distance"):
+        free_field(model).azimuth_rms(distance=.1)
+    with pytest.raises(ValueError, match="Nearest distance"):
+        model.interpolate_azimuths(0, distance=.1)
+    with pytest.raises(ValueError, match="Nearest distance"):
+        write_csv(model, tmp_path / "ring.csv", azimuth=0, distance=.1)
+
+    distances = np.array([.1, float(radius)])
+    pair = free_field(base, doa=grid[[0, 0]], source_distance=distances)
+    for i, distance in enumerate(distances):
+        np.testing.assert_array_equal(pair.spectrum(0, distance=distance), pair.p[:, i])
+    with pytest.raises(ValueError, match="Nearest distance"):
+        pair.spectrum(0, distance=distances.mean())
+
+
+def test_spectrum_preserves_both_axes(tmp_path):
+    path = tmp_path / "array.h5"
+    grid = direction_grid([0, 270], [-20, 0, 90])
+    write_free_field([[.04, 0, 0], [0, .05, 0]], grid, [0, 500, 2000], path, verbose=False)
+    t = load_table(path, receivers=[1, 0]).select(freqs=[2, 0, 1, 2])
+    spectrum = t.spectrum(-90, -20)
+    assert spectrum.shape == (2, 4) and spectrum.dtype == t.p.dtype
+    np.testing.assert_array_equal(spectrum, t.p[:, 3, :])
+    for i, hz in enumerate(t.freqs):
+        np.testing.assert_array_equal(spectrum[:, i], t.response(hz, -90, -20))
+    np.testing.assert_array_equal(t.spectrum(120, 90), t.p[:, 2, :])
+    with pytest.raises(ValueError, match="Nearest direction"):
+        t.spectrum(45)
+    with pytest.raises(ValueError, match="only to point sources"):
+        t.spectrum(0, distance=1)
+    with pytest.raises(ValueError, match="no frequencies"):
+        t.select(freqs=[]).spectrum(0)
+    t.p[0, 5, 2] += 1j
+    with pytest.raises(ValueError, match="duplicate"):
+        t.spectrum(0, 90)
+    np.testing.assert_array_equal(t.response(2000, 0, 90), t.p[:, 2, 0])
+
+
+@pytest.mark.parametrize("method", ["srp-phat", "music"])
+def test_permuted_microphones(method):
+    mics = np.array([[.025, 0, 0], [-.025, 0, 0], [0, .04, 0]])
+    grid = Table(None, direction_grid([0, 90, 180, 270]), np.array([500, 1000, 2000]), mics)
+    truth = free_field(grid)
+    for model in (truth.select(receivers=[1, 0, 2]),
+                  free_field(grid, positions=mics[[1, 0, 2]].astype(np.float32))):
+        with pytest.warns(UserWarning, match="channel order"):
+            result = doa_error(truth, model, method=method)
+        np.testing.assert_allclose(result["angle"], [180, 0, 180, 0], atol=1e-12)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        np.testing.assert_allclose(doa_error(truth, truth, method=method)["angle"], 0)
+        moved = mics[[1, 0, 2]] + [.8e-6, .8e-6, 0]
+        doa_error(truth, free_field(grid, positions=moved), method=method)
+
+
+def test_ambiguous_microphone_positions():
+    mics = np.array([[.025, 0, 0], [.025, 0, .5e-6], [0, .04, 0]])
+    grid = Table(None, direction_grid([0, 180]), np.array([500]), mics)
+    truth = free_field(grid)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        doa_error(truth, truth.select(receivers=[2, 1, 0]))
 
 
 @pytest.mark.parametrize("radius, dtype", [(.5, np.float32), (.3, np.float32), (.3, float)])
@@ -191,6 +289,8 @@ def test_level_and_duplicate_frequencies():
     t.p[0, 0, 2] = 1
     with pytest.raises(ValueError, match="duplicate"):
         t.response(500, 0)
+    with pytest.raises(ValueError, match="duplicate"):
+        t.spectrum(0)
 
 
 def test_plane_wave_arrival_times():
@@ -437,3 +537,40 @@ def test_frequency_interpolation_bounds():
         with pytest.raises(ValueError, match="increasing"):
             table.select(freqs=indices).interpolate_frequencies(150)
     np.testing.assert_array_equal(table.interpolate_frequencies([100, 400]).p, 1)
+
+
+def test_point_source_steering_grid():
+    positions = np.array([[.024, 0., .004], [-.025, .003, .01]])
+    f = np.array([0., 250., 875., 1500., 2000.])
+    grid = direction_grid([0., 30., 90.])
+    t = Table(np.ones((2, 3, len(f))), grid, f, positions, {"c_sound": 340.})
+    truth = free_field(t, source_distance=.1)
+    np.testing.assert_allclose(truth.sources, .1 * grid)
+    assert truth.attrs["incidence"] == "point"
+    np.testing.assert_array_equal(free_field(truth).p, truth.p)
+    with pytest.warns(UserWarning, match="plane waves"):
+        plane = free_field(truth, doa=grid)
+    np.testing.assert_allclose(abs(plane.p), 1)
+    assert plane.sources is None
+
+    search = direction_grid([0., 0., 35., 90.])
+    radius = np.array([.1, .2, .09, .1])
+    model = free_field(truth, doa=search, source_distance=radius)
+    source = search * radius[:, None]
+    path = np.linalg.norm(positions[:, None] - source, axis=2)
+    phase = 2 * np.pi * (radius - path)[..., None] * f / 340.
+    expected = (radius / path)[..., None] * np.exp(1j * phase)
+    np.testing.assert_allclose(model.p, expected, atol=1e-14)
+    np.testing.assert_allclose(model.spectrum(0, distance=.2), expected[:, 1])
+    one = free_field(truth, doa=search[:1], source_distance=.1)
+    np.testing.assert_allclose(one.p, truth.p[:, :1])
+
+
+def test_point_source_steering_input():
+    t = Table(np.ones((1, 2, 2)), direction_grid([0., 90.]), np.array([0., 1000.]),
+              np.array([[.1, 0., 0.]]))
+    for radius in (0, -1, True, np.nan, np.inf, .2j, [.1], [.2, 0], [[.1], [.2]]):
+        with pytest.raises(ValueError, match="source_distance"):
+            free_field(t, source_distance=radius)
+    with pytest.raises(ValueError, match="coincide"):
+        free_field(t, source_distance=.1)

@@ -954,3 +954,15 @@ def test_adjoint_command(mesh, tmp_path, capsys):
     assert "additional data" in capsys.readouterr().out
     assert main(cmd) == 0
     assert bem.evaluate_directions(file, [0, 30]).p.shape == (3, 2, 1)
+
+
+def test_saved_receiver_precision(tmp_path, mesh):
+    path = tmp_path / "rows.h5"
+    bem.solve_table(*system(mesh), bem.direction_grid([0, 90, 180]), path,
+                    receivers=[[.22, 0, 0]], precision="double", backend="numpy",
+                    adjoint=True, save_adjoint=True, verbose=False)
+    bem.evaluate_directions(path, [10])
+    with h5py.File(path, "r+") as f:
+        f["adjoint/receivers"][0, 0] += 1e-10
+    with pytest.raises(ValueError, match="geometry"):
+        bem.evaluate_directions(path, [10])
