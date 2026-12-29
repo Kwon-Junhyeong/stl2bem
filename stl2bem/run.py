@@ -676,6 +676,15 @@ def _run(args):
         single = wide = False
         print("  precision: double for nearby point sources when LSQR is possible")
 
+    def worker_count(grid):
+        solves = np.count_nonzero(grid)
+        if args.max_frequencies is not None:
+            solves = min(solves, args.max_frequencies)
+        # The first solve initializes the shared geometry.
+        return max(1, min(args.frequency_workers, solves - 1))
+
+    workers = worker_count(freqs)
+
     def estimate(grid, count, method):
         target = args.tol
         if source_peak and not single:
@@ -696,7 +705,7 @@ def _run(args):
             nearfield_nnz=nearfield.nnz if nearfield is not None else None,
             check_pressure=args.check_pressure, mixed=precision == "mixed",
             correction_nnz=correction, reuse_adjoint=args.reuse_adjoint,
-            frequency_workers=args.frequency_workers)
+            frequency_workers=workers)
 
     low = None
     if cutoff is not None and n_chief and freqs[0] <= cutoff:
@@ -710,7 +719,7 @@ def _run(args):
                                           for s in (low, est))
         for key in ("memory_gb", "gpu_gb"):
             est[key] = max(est[key], low[key])
-        if args.frequency_workers > 1:
+        if workers > 1:
             # Workers can span the cutoff. Only the first factor of the
             # entire sweep is computed before the pool starts.
             combined = estimate(freqs, n_chief, krylov)
@@ -742,8 +751,13 @@ def _run(args):
     print(f"  reference: solve time {when} for the full grid excluding setup and output "
           f"({'GPU' if bk.gpu else 'CPU'} in docs/validation.md)")
     if args.frequency_workers > 1:
-        print(f"             up to {args.frequency_workers} simultaneous factorizations, "
-              "time estimate for one worker")
+        if args.resume:
+            print("             memory estimate assumes a fresh run, time is for one worker")
+        elif workers > 1:
+            print(f"             up to {workers} simultaneous factorizations, "
+                  "time estimate for one worker")
+        else:
+            print("             too few solves for concurrent factorizations")
     if args.rigid_plane_z is not None:
         print("             time and memory estimates exclude the reflected field and image rows")
     if wide and single:
@@ -834,10 +848,9 @@ def _run(args):
               f"preconditioner ~ {size_text} of RAM")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
-        grows = ("linearly with the element count" if args.solver == "iterative"
-                 else "with the square of the element count; --solver iterative needs memory ~ N")
-        print(f"  [WARN] free GPU memory {free:.1f} GB < estimate {est['gpu_gb']:.1f} GB: use "
-              f"fewer elements or a smaller --doa_chunk (memory grows {grows})")
+        advice = ("Try a smaller mesh or a smaller --doa_chunk." if args.solver == "iterative"
+                  else "Check --solver iterative before allocating the dense matrix.")
+        print(f"  [WARN] free GPU memory {free:.1f} GB < estimate {est['gpu_gb']:.1f} GB. {advice}")
 
     out = Path(args.out)
     if out.suffix.lower() == ".h5":
@@ -947,6 +960,10 @@ def _run(args):
         if remaining.size:
             i = remaining[0]
             print(f"             next frequency {axis_value(freqs[i])} Hz ({result[i]})")
+            if args.frequency_workers > 1 and np.any(freqs[remaining]):
+                count = worker_count(freqs[remaining])
+                print(f"             remaining solves use up to {count} "
+                      f"worker{'s' if count > 1 else ''}")
         if "recheck" in labels:
             print("             repeat frequencies missing solver checks")
         print("\n[dry_run] Settings match. Pressure values are checked on resume.")
