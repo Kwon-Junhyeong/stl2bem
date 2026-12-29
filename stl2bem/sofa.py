@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -148,7 +149,7 @@ def write_sofa(table, path, compression: int = 4, *, sample_rate=None, taper_fro
     table : str, Path or Table
         HDF5 file written by `solve_table`, or a loaded table.
     path : str or Path
-        SOFA file to write, replacing any existing file.
+        SOFA file to replace after a successful write.
     compression : int
         Compression level of the file, 0 to 9.
     sample_rate : float, optional
@@ -163,12 +164,19 @@ def write_sofa(table, path, compression: int = 4, *, sample_rate=None, taper_fro
     path : Path
         Output filename with the .sofa suffix.
     """
+    if (isinstance(compression, (bool, np.bool_))
+            or not isinstance(compression, (int, np.integer)) or not 0 <= compression <= 9):
+        raise ValueError("compression must be an integer from 0 to 9")
     path = Path(path).with_suffix(".sofa")
     if not isinstance(table, Table) and path.exists() and path.samefile(table):
         raise ValueError("SOFA output must differ from the input table")
     sofa = to_sofa(table, sample_rate=sample_rate, taper_from=taper_from, **kwargs)
     import sofar as sf
-    sf.write_sofa(str(path), sofa, compression=compression)
+    # A failed NetCDF write can leave a truncated file.
+    with TemporaryDirectory(dir=path.parent) as folder:
+        partial = Path(folder) / "output.sofa"
+        sf.write_sofa(str(partial), sofa, compression=int(compression))
+        partial.replace(path)
     return path
 
 
