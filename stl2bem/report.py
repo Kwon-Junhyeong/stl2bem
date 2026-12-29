@@ -317,8 +317,11 @@ def _progress(path, csv_path):
                     group = complete
                 if len(group) < _PREVIEW:
                     group.append(row)
+    preview = (pending + retries + complete)[:_PREVIEW]
+    labels = [axis_value(row["frequency_hz"]) for row in preview]
     columns = {
-        "frequency_hz": ("Hz", 12), "status": ("Status", 17), "seconds": ("Seconds", 10),
+        "frequency_hz": ("Hz", max(12, *map(len, labels))),
+        "status": ("Status", 17), "seconds": ("Seconds", 10),
         "matrix_rebuilt": ("Rebuilt", 8),
         "direct_method": ("Method", 10), "refinement_steps": ("Steps", 7),
         "refinement_residual": ("Row residual", 14), "krylov": ("Krylov", 7),
@@ -335,8 +338,8 @@ def _progress(path, csv_path):
     }
     fmt = " ".join("{:>" + str(columns[key][1]) + "}" for key in first)
     print(fmt.format(*(columns[key][0] for key in first)))
-    for row in (pending + retries + complete)[:_PREVIEW]:
-        print(fmt.format(*map(_cell, row.values())))
+    for label, row in zip(labels, preview):
+        print(fmt.format(label, *(_cell(row[key]) for key in first if key != "frequency_hz")))
     if csv_path:
         print(f"Saved {count} rows to {file_label(csv_path)}")
     elif count > _PREVIEW:
@@ -392,9 +395,12 @@ def _spectrum(args):
     for name, i in (("Maximum", order[rms[order].argmax()]),
                     ("Minimum", order[rms[order].argmin()])):
         print(f"{name} on the sampled grid: {rms[i]:.6g} at {axis_value(hz[i])} Hz")
-    print("          Hz        RMS    Level (dB)")
-    for i in order[:_PREVIEW]:
-        print(f"{hz[i]:12.7g} {rms[i]:10.6g} {levels[i]:13.5f}")
+    preview = order[:_PREVIEW]
+    labels = [axis_value(hz[i]) for i in preview]
+    width = max(12, *map(len, labels))
+    print(f"{'Hz':>{width}}        RMS    Level (dB)")
+    for label, i in zip(labels, preview):
+        print(f"{label:>{width}} {rms[i]:10.6g} {levels[i]:13.5f}")
     if args.csv:
         print(f"Saved {len(hz)} rows to {file_label(args.csv)}")
     elif len(hz) > _PREVIEW:
