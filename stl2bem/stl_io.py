@@ -173,7 +173,7 @@ def _directed_edges(tris):
     return np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
 
 
-def _edge_report(tris):
+def _edge_report(tris, *, vertices=None):
     """Count defective edges, check winding and label edge-connected closed shells."""
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import connected_components
@@ -184,9 +184,24 @@ def _edge_report(tris):
     defects = int((cnt != 2).sum())
     labels = None
     if not defects and len(tris):
-        i, j = (np.argsort(inv.ravel()) % len(tris)).reshape(-1, 2).T
+        pairs = np.argsort(inv.ravel()).reshape(-1, 2)
+        i, j = (pairs % len(tris)).T
         graph = csr_matrix((np.ones(len(i), bool), (i, j)), shape=(len(tris), len(tris)))
         _, labels = connected_components(graph, directed=False)
+        if vertices is not None and (dcnt == 1).all():
+            # Turn across each edge to the next triangle at the same vertex.
+            # A point contact has two or more rings even if every edge is paired.
+            rows = pairs.ravel()
+            cols = (pairs[:, ::-1].ravel() + len(tris)) % len(de)
+            links = csr_matrix((np.ones(len(de), bool), (rows, cols)), shape=(len(de), len(de)))
+            count, rings = connected_components(links, directed=False)
+            first = de[:, 0]
+            if count > len(np.unique(first)):
+                ids = np.empty(len(vertices), dtype=np.intp)
+                ids[first] = rings
+                point = first[(ids[first] != rings).argmax()]
+                raise ValueError(f"Non-manifold vertex at {_xyz(vertices[point])} m. "
+                                 "Separate surfaces that touch at a point.")
     return defects, bool((dcnt == 1).all()), labels
 
 
@@ -447,14 +462,14 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
     if n_degen:
         used = surface_vertices(verts, tris)
     fn = None if file_normals is None else np.asarray(file_normals)[keep]
-    open_edges, consistent, labels = _edge_report(tris)
+    open_edges, consistent, labels = _edge_report(tris, vertices=verts)
 
     cen, cr, nrm = _geom(verts, tris)
     if not consistent and fn is not None and np.linalg.norm(fn, axis=1).max() > 0:
         flip = np.einsum("ij,ij->i", cr, fn) < 0  # per-facet fix from the stored normals
         tris[flip] = tris[flip][:, ::-1]
         cen, cr, nrm = _geom(verts, tris)
-        open_edges, consistent, labels = _edge_report(tris)
+        open_edges, consistent, labels = _edge_report(tris, vertices=verts)
     if exterior_only and (labels is None or not consistent):
         detail = _edge_example(verts, tris, source_indices, open_edges)
         raise ValueError(f"exterior_only requires closed shells with consistent winding. {detail}")
