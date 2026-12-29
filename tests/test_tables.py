@@ -993,6 +993,41 @@ def test_pressure_storage(tmp_path, r, d, n):
             assert p.id.get_storage_size() == p.nbytes
 
 
+@pytest.mark.parametrize("point", [False, True])
+def test_free_field_blocks(point, tmp_path, monkeypatch):
+    from stl2bem import bem_core
+    from stl2bem.kernels import point_sources
+
+    d = 16385
+    directions = bem.direction_grid(np.arange(d) * (360. / d), [0.])
+    microphones = np.array([[0., 0., 0.], [.01, .01, 0.], [.05, 0., .02], [0., .01, 0.]])
+    sources = directions * np.geomspace(.1, 1e6, d)[:, None] if point else None
+    frequencies = np.r_[0., 31.25, np.linspace(90., 24000., 15)]
+    path = tmp_path / "field.h5"
+    block_size = []
+    fill = bem_core._free_field_spectrum
+
+    def measure(block, *args):
+        block_size.append(block.nbytes)
+        fill(block, *args)
+
+    monkeypatch.setattr(bem_core, "_free_field_spectrum", measure)
+    bem.write_free_field(microphones, directions, frequencies, path, verbose=False,
+                         freq_chunk=100, sources=sources)
+    assert max(block_size) <= 8 * 1024 ** 2
+    assert sum(block_size) == d * len(microphones) * len(frequencies) * 16
+    stored = load_table(path)
+    result = free_field(stored)
+    for i, f in enumerate(frequencies):
+        k = 2 * np.pi * f / 343.
+        if point:
+            exact = point_sources(k, sources, microphones, np.complex128, np)
+        else:
+            exact = np.exp(1j * k * (microphones @ directions.T))
+        np.testing.assert_allclose(stored.p[:, :, i], exact, atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(result.p[:, :, i], exact, atol=1e-12, rtol=1e-12)
+
+
 def test_frequency_chunks_resume(tmp_path):
     """A large direction grid can be read by receiver and resumed by frequency."""
     import h5py
