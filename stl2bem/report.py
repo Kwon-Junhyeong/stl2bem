@@ -507,12 +507,14 @@ def _export_csv(table, path, angles, *, original_microphones=False, ring=False):
                 raise ValueError("original microphone numbers are unavailable for this table")
         indices = slice(None)
         if ring:
-            indices = _ring_indices(grid, sources, angles.elevation, angles.distance)
+            indices = _ring_indices(grid, sources, angles.elevation, angles.distance,
+                                    explicit=f.attrs.get("explicit_ranges", False))
             grid = grid[indices]
             if sources is not None:
                 sources = sources[indices]
 
-        attrs = {"normalized_directions": f.attrs.get("normalized_directions", False)}
+        attrs = {key: f.attrs[key] for key in ("normalized_directions", "explicit_ranges")
+                 if key in f.attrs}
 
         def columns():
             for i in np.argsort(hz):

@@ -191,7 +191,8 @@ class Table:
                 gap = angle_between(self.doa[d], direction)
                 if np.all(gap <= np.degrees(_DIRECTION_ATOL)):
                     direction = None
-            d = _source_indices(self.sources, d, distance, direction=direction)
+            d = _source_indices(self.sources, d, distance, direction=direction,
+                                explicit=self.attrs.get("explicit_ranges", False))
         elif distance is not None:
             raise ValueError("distance applies only to point sources")
         return d
@@ -255,7 +256,7 @@ class Table:
                 _rational_estimate(f, p, missing, order, result, ~stored)
 
         keys = ("c_sound", "origin_shift", "convention", "incidence", "azimuth_step_deg",
-                "normalized_directions")
+                "normalized_directions", "explicit_ranges")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -440,7 +441,8 @@ class Table:
         ValueError
             If the requested elevation or distance is absent or ambiguous.
         """
-        indices = _ring_indices(self.doa, self.sources, elevation, distance)
+        indices = _ring_indices(self.doa, self.sources, elevation, distance,
+                                explicit=self.attrs.get("explicit_ranges", False))
         return _rms_magnitude(self.p[:, indices, :])
 
     def interpolate_azimuths(self, azimuths, elevation=0, *, distance=None,
@@ -479,7 +481,8 @@ class Table:
         """
         if not isinstance(normalize, (bool, np.bool_)):
             raise ValueError("normalize must be a boolean")
-        ids = _ring_indices(self.doa, self.sources, elevation, distance)
+        ids = _ring_indices(self.doa, self.sources, elevation, distance,
+                            explicit=self.attrs.get("explicit_ranges", False))
         grid = direction_grid(azimuths, elevation)
         if len(ids) < 4 or abs(elevation) == 90:
             raise ValueError("interpolation requires at least four directions away from the poles")
@@ -497,7 +500,8 @@ class Table:
     def _direction_attrs(self):
         """Keep the acoustic reference and frequency provenance on a new direction grid."""
         keys = ("c_sound", "origin_shift", "convention", "incidence", "normalized_directions",
-                "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated")
+                "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated",
+                "explicit_ranges")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -546,7 +550,8 @@ class Table:
         el = np.atleast_1d(elevations).astype(float)
         table = self
         if self.sources is not None:
-            ids = _source_indices(self.sources, np.arange(len(self.doa)), distance)
+            ids = _source_indices(self.sources, np.arange(len(self.doa)), distance,
+                                  explicit=self.attrs.get("explicit_ranges", False))
             table = self.select(doa=ids)
         elif distance is not None:
             raise ValueError("distance applies only to point sources")
@@ -905,7 +910,7 @@ def _scalar(value, name):
     return float(x)
 
 
-def _ring_indices(grid, sources, elevation, distance):
+def _ring_indices(grid, sources, elevation, distance, *, explicit=False):
     """Select one stored elevation and, for point sources, one range."""
     el = _scalar(elevation, "elevation")
     if not -90 <= el <= 90:
@@ -922,7 +927,7 @@ def _ring_indices(grid, sources, elevation, distance):
         raise ValueError(f"multiple elevations match {el:g} deg")
     indices = np.flatnonzero(groups == match[0])
     if sources is not None:
-        return _source_indices(sources, indices, distance)
+        return _source_indices(sources, indices, distance, explicit=explicit)
     if distance is not None:
         raise ValueError("distance applies only to point sources")
     return indices
@@ -1031,7 +1036,7 @@ def _rounded_on_ray(points, direction, target):
     ])
 
 
-def _source_indices(sources, indices, distance, *, direction=None):
+def _source_indices(sources, indices, distance, *, direction=None, explicit=False):
     """Select point sources by range after matching the direction."""
     if distance is not None:
         distance = _scalar(distance, "distance")
@@ -1039,10 +1044,15 @@ def _source_indices(sources, indices, distance, *, direction=None):
             raise ValueError("distance must be positive")
     points = np.asarray(sources[indices], dtype=np.float64)
     radii = np.linalg.norm(points, axis=1)
-    target = _source_radius(points, distance, radii)
+    # An explicit radius scales a unit vector in double precision. A coordinate
+    # on an axis can look like a rounded float32 position by coincidence.
+    if explicit and distance is None:
+        target = radii.mean()
+    else:
+        target = _source_radius(points, distance, radii)
     same = np.isclose(radii, target, rtol=_RANGE_TOL, atol=0)
     rounded = ~same & np.isclose(radii, target, rtol=_ROUND_TOL, atol=0)
-    if rounded.any():
+    if not explicit and rounded.any():
         rounded[rounded] = _rounded_ranges(points[rounded], target)
         if same.any() and rounded.any():
             from scipy.spatial import cKDTree
@@ -1209,6 +1219,7 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
     source_distance : float or array_like, shape (D,), optional
         Point source distance from the phase origin in metres. Supply one
         positive value for the grid or one per direction, in direction order.
+        Use the same precision for the distance when selecting a response.
 
     Returns
     -------
@@ -1230,8 +1241,8 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
                 or not np.isfinite(distance).all() or np.any(distance <= 0)):
             raise ValueError("source_distance must be positive and finite, "
                              "with one value for the grid or one per direction")
-        wave = unit_directions(directions(d, stored=doa is None))
-        s = wave * distance[..., None]
+        wave = directions(d, stored=doa is None)
+        s = (wave / np.linalg.norm(wave, axis=1, keepdims=True)) * distance[..., None]
     elif doa is not None and t.sources is not None:
         warnings.warn("Specifying doa switches point sources to plane waves. "
                       "Set source_distance in metres to use point sources on the new grid.",
@@ -1243,6 +1254,8 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
         attrs["convention"] = t.attrs["convention"]
     k = 2 * np.pi * t.freqs.astype(np.float64) / c
     if s is not None:
+        if source_distance is not None or t.attrs.get("explicit_ranges"):
+            attrs["explicit_ranges"] = True
         r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
         r0 = np.linalg.norm(s, axis=1)[None]
         check_separation(r, r0)
