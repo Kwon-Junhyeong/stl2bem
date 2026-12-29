@@ -6,7 +6,7 @@ import pytest
 
 import stl2bem as bem
 from stl2bem import mesh_from_arrays, solve_table
-from stl2bem.analysis import _music, angle_between, doa_error, free_field, load_table
+from stl2bem.analysis import _music, angle_between, doa_error, free_field, load_table, summarize
 from stl2bem.shapes import box, icosphere
 
 
@@ -202,12 +202,12 @@ def test_srp_tied_directions(table):
     np.testing.assert_array_equal(result["estimate"], model.doa[[0, 1, 0]])
     np.testing.assert_array_equal(result["ambiguous"], [True, False, True])
     np.testing.assert_allclose(result["angle_bounds"], [[0, 150], [0, 0], [0, 150]], atol=1e-5)
+    assert "mean signed" in summarize(result)
+    assert "signed" not in summarize(result, "angle")
 
 
 @pytest.mark.parametrize("method", ["srp-phat", "music"])
 def test_mirror_directions(table, method):
-    from stl2bem.analysis import summarize
-
     source = load_table(table)
     source.positions[:, 2] = .036
     grid = bem.direction_grid([0., 90., 180.], [-45., 0., 45.])
@@ -222,7 +222,10 @@ def test_mirror_directions(table, method):
                                    atol=1e-9)
         expected = [0, 0, -90] if order == 1 else [90, 0, 0]
         np.testing.assert_allclose(result["elevation_error"], expected, atol=1e-9)
-        assert "2 of 3 with tied directions" in summarize(result)
+        summary = summarize(result)
+        assert "mean great-circle error 30.00 deg" in summary and "signed" not in summary
+        assert "2 of 3 with tied directions" in summary
+        assert f"mean signed {np.mean(expected):+.2f}" in summarize(result, "elevation_error")
     other = free_field(source, doa=grid)
     other.p[0] *= np.exp(1j * np.linspace(0., .001, len(grid)))[:, None]
     result = doa_error(other, other, method=method, search="full")
