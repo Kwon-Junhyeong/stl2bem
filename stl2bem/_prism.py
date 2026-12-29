@@ -49,10 +49,12 @@ def _microphones(mesh, points, top, outer, port, tol):
         from .panels import _stl_edges
         native = (points + shift) / scale
         with np.errstate(over="ignore"):
-            rounded = native.astype(np.float32).astype(float) * scale - shift
+            stl = native.astype(np.float32)
+            rounded = stl.astype(float) * scale - shift
         valid &= np.isfinite(rounded).all(axis=1)
         valid[valid] &= on_face(rounded[valid, :2])
-        valid &= rounded[:, 2] == top
+        top_stl = np.float32((top + shift[2]) / scale)
+        valid &= stl[:, 2] == top_stl
         # Rounding the two ends of an oblique edge can move it past the microphone.
         for hull in (outer, port):
             corners = (hull.points[hull.vertices] + shift[:2]) / scale
@@ -60,7 +62,8 @@ def _microphones(mesh, points, top, outer, port, tol):
                 if _stl_edges(native[i, :2], corners).any():
                     valid[i] = False
     else:
-        valid &= abs(points[:, 2] - top) <= tol
+        height = abs(mesh.info["origin_shift"][2])
+        valid &= abs(points[:, 2] - top) <= max(tol, 2 * np.spacing(height))
     if not valid.all():
         raise ReceiverError(np.flatnonzero(~valid)[0],
                             "must lie on the top face away from the port and outer rim")

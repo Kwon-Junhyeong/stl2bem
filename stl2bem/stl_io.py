@@ -578,6 +578,12 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
         `exterior_only` is requested with an open surface, inconsistent winding or
         contact between shells or between triangles with no common vertex.
     """
+    return _load_stl(path, units, scale, recenter, c, f_max, verbose, allow_open, exterior_only)
+
+
+def _load_stl(path, units, scale=None, recenter="bbox", c=343., f_max=8000.,
+              verbose=False, allow_open=False, exterior_only=False, *, local_base=False):
+    """Load a mesh, optionally subtracting a housing base in the input units."""
     (tv, fn), binary = _stl_data(path)
     if not np.isfinite(tv).all():
         raise ValueError(f"{file_label(path)}: STL vertex coordinates must be finite")
@@ -587,6 +593,17 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
               f"part in mm can be taken for cm.")
     if scale is not None:
         s, uname = scale, f"custom({scale})"
+    if local_base:
+        # Subtract the housing base in file units. Rounding translated vertices
+        # in metres first can change the diagonals of a regular section mesh.
+        normal = np.cross(tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0])
+        points = tv[np.any(normal != 0., axis=1)].reshape(-1, 3)
+        if not len(points):
+            raise ValueError("mesh contains no nondegenerate triangles after filtering")
+        low, high = points.min(0), points.max(0)
+        base = (low + high) * .5
+        base[2] = low[2]
+        tv = tv - base
     tv = tv * s
     diag = float(np.linalg.norm(tv.reshape(-1, 3).max(0) - tv.reshape(-1, 3).min(0)))
     verts, tris = _weld(tv, tol=max(1e-9, 1e-7 * diag))
@@ -594,6 +611,8 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
                          exterior_only=exterior_only)
     m.info["units"], m.info["scale_to_m"] = uname, s
     m.info["binary_stl"] = binary
+    if local_base:
+        m.info["origin_shift"] += base * s
     if verbose:
         print_report(m, c=c, f_max=f_max)
     if m.info["open_edges"] and not allow_open:

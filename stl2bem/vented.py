@@ -6,11 +6,11 @@ import warnings
 
 import h5py
 import numpy as np
-from scipy import linalg
 from scipy.spatial.distance import cdist
 
-from ._duct import _junction, port_modes
-from ._inputs import frequencies, positive_count
+from ._duct import _intervals, port_modes
+from ._inputs import frequencies, positive_count, surface_vertices
+from ._port_coupling import _receiver_map, _solve_rows
 from ._prism import sections
 from ._table_io import CONVENTION, create_table, new_output, table_axes, write_frequency
 from .analysis import load_table
@@ -20,23 +20,25 @@ from .chief import _interior_bound
 from .kernels import Elements, _near_blocks, add_single_layer, double_layer
 from .prep import refine_mesh
 from .simulation import mesh_metadata, microphone_errors, microphone_positions
-from .stl_io import build_mesh
+from .stl_io import _load_stl
 
 
 def _check_rim(points, port, spacing):
     """Compare each microphone's distance to the rim with the nearest segment length."""
     edge = np.roll(port, -1, axis=0) - port
     length = np.linalg.norm(edge, axis=1)
-    segment = length / np.ceil(length / spacing)
+    segment = length / _intervals(length, spacing)
     for i, point in enumerate(points):
         relative = point[:2] - port
         along = np.sum(relative * edge, axis=1) / length**2
         delta = relative - np.clip(along, 0., 1.)[:, None] * edge
         distance = np.linalg.norm(delta, axis=1)
-        j = np.argmin(distance)
-        if distance[j] < segment[j]:
-            warnings.warn(f"Microphone {i + 1} is {distance[j]:.4g} m from the port rim. "
-                          f"The nearest segment is {segment[j]:.4g} m long. "
+        nearest = distance.min()
+        tied = distance <= nearest + 128 * np.finfo(float).eps * length.max()
+        size = segment[tied].max()
+        if nearest < size:
+            warnings.warn(f"Microphone {i + 1} is {nearest:.4g} m from the port rim. "
+                          f"The nearest segment is {size:.4g} m long. "
                           "Check convergence with smaller section_edge and more port_layers.",
                           RuntimeWarning, stacklevel=3)
 
@@ -90,52 +92,47 @@ def _double(k, targets, panels, out=None):
                         exclude_self=out is not None)
 
 
-def _transfer(k, wall, patch, points, grid, trace, single, *, admittance=False):
-    """Solve for the adjoint rows of the coupled pressure and aperture flux system."""
-    n, m = wall.n, patch.n
-    matrix = np.empty((n + m, n + m), dtype=np.complex128, order="F")
-    _double(k, wall.centroids, wall, matrix[:n, :n])
-    matrix[np.arange(n), np.arange(n)] = .5
-    wall_v, opening_v, point_v = single
-    pressure = _double(k, wall.centroids, patch)
-    matrix[n:, :n] = 0
-    matrix[n:, n:] = 0. if admittance else .5 * trace
-    top = (wall.v0[:, 2] == points[0, 2]) & (wall.v1[:, 2] == points[0, 2])
-    top &= wall.v2[:, 2] == points[0, 2]
-    pressure[top] = 0
-    matrix[:n, n:] = wall_v(k)
-    for q, weight, potential in zip(patch.qp, patch.qw, opening_v):
-        matrix[n:, :n] += weight * _double(k, q, wall)
-        matrix[n:, n:] += weight * potential(k)
-    # The double layer vanishes between coplanar points in the principal value integral.
-    matrix[n:, :n][:, top] = 0
-    receiver = point_v(k)
-    if admittance:
-        matrix[:, n:] = matrix[:, n:] @ trace
-        matrix[:n, n:] += pressure
-        matrix[n + np.arange(m), n + np.arange(m)] += .5
-        receiver = receiver @ trace
-    else:
-        matrix[:n, n:] += pressure @ trace
-    rows = np.column_stack([_double(k, points, wall), receiver])
-    rows[:, :n][:, top] = 0
-    lu, piv = linalg.lu_factor(matrix)
-    adj = linalg.lu_solve((lu, piv), rows.T, trans=1).T
-    error = np.linalg.norm(adj @ matrix - rows, axis=1)
-    if not np.all(error <= 1e-8 * np.linalg.norm(rows, axis=1)):
-        raise ArithmeticError("the coupled system failed the receiver row check")
+def _transfer(k, wall, roof, patch, points, grid, single, room, neck, depth, length, limit):
+    """Eliminate the lid pressure, then couple the aperture to the loaded exterior."""
+    n, t, m = wall.n, roof.n, patch.n
+    targets, wall_v, top_v = single
+    x = wall.centroids
 
-    def wave(x, directions):
-        return np.exp(1j * k * (x @ directions.T))
+    def average(values):
+        q = values[t:t + len(patch.qw) * m].reshape(len(patch.qw), m, -1)
+        mean = sum(w * a for w, a in zip(patch.qw, q))
+        return np.vstack((values[:t], mean, values[-len(points):]))
 
-    result = np.empty((len(points), len(grid)), np.complex128)
+    matrix = np.empty((n, n), complex, order="F")
+    _double(k, x, wall, matrix)
+    np.fill_diagonal(matrix, .5)
+    # The double layer vanishes within the top plane. Its surface limit gives
+    # p_top = 2 (incident - M_wall p_wall - V g) at the roof and the aperture.
+    lid = np.column_stack((_double(k, x, roof), _double(k, x, patch)))
+    lid *= 2
+    top = average(_double(k, targets, wall))
+    for i in range(0, n, 256):
+        block = slice(i, i + 256)
+        matrix[block] -= lid[block] @ top[:t + m]
+    rows = 2 * top[t:]
+    del top
+    adj = _solve_rows(matrix, rows, "exterior")
+    del matrix, rows
+
+    v = average(top_v(k))
+    load = 2 * v[t:] - adj @ (wall_v(k) - lid @ v[:t + m])
+    response = _receiver_map(k, room, neck, depth, length, load[:m], load[m:], limit)
+    # Combine the aperture and receiver rows before applying plane waves.
+    wall_row = adj[m:] - response @ adj[:m]
+    top_row = wall_row @ lid
+    top_row[:, t:] -= 2 * response
+    result = np.empty((len(points), len(grid)), complex)
     for start in range(0, len(grid), 256):
         block = slice(start, start + 256)
-        directions = grid[block]
-        incident = wave(wall.centroids, directions)
-        mean = sum(w * wave(q, directions) for w, q in zip(patch.qw, patch.qp))
-        result[:, block] = 2 * (wave(points, directions) - adj[:, :n] @ incident
-                                - adj[:, n:] @ mean)
+        directions = grid[block].T
+        inc = average(np.exp(1j * k * (targets @ directions)))
+        result[:, block] = (2 * inc[t + m:] + top_row @ inc[:t + m]
+                            - wall_row @ np.exp(1j * k * (x @ directions)))
     return result
 
 
@@ -167,9 +164,9 @@ def simulate_vented(model, mics, *, units, freqs, azimuths, max_edge, section_ed
     out : path-like, optional
         New HDF5 file. An existing file is preserved.
     max_order : int, optional
-        Maximum matrix dimension for each transverse eigenproblem and the
-        coupled exterior solve. The surface refinement stops at eight times
-        this many triangles including the internal walls.
+        Maximum matrix dimension for each transverse eigenproblem, the exterior
+        solve and the interface between the two sections. Surface refinement
+        stops at eight times this many triangles including the internal walls.
 
     Returns
     -------
@@ -201,14 +198,14 @@ def simulate_vented(model, mics, *, units, freqs, azimuths, max_edge, section_ed
             raise ValueError(f"{label} must be positive and finite")
     if out is not None and Path(out).exists():
         raise FileExistsError(f"{Path(out).name} already exists")
-    mesh = build_mesh(model, units=units, f_max=hz.max(), c=c, verbose=False)
+    mesh = _load_stl(model, units, local_base=True)
     points, inputs = microphone_positions(mesh, mics, units)
     with microphone_errors(inputs):
         levels, cavity, port, outside = sections(mesh, points)
     _, floor, ceiling, roof = levels
     points = points.copy()
     points[:, 2] = roof
-    bound = _interior_bound(mesh.verts, c)
+    bound = _interior_bound(surface_vertices(mesh.verts, mesh.tris), c)
     if bound is None or hz.max() >= bound:
         raise ValueError("frequencies must be below the first interior mode of the bounding box")
     scale = mesh.info["scale_to_m"]
@@ -220,18 +217,21 @@ def simulate_vented(model, mics, *, units, freqs, azimuths, max_edge, section_ed
     _check_rim(points, port, float(section_edge) * scale)
     triangles = np.dstack([cap, np.full(cap.shape[:2], roof)])
     patch = _elements(triangles)
-    wall = _elements(refined.verts[refined.tris[mask]])
+    exterior = refined.verts[refined.tris[mask]]
+    top = np.all(exterior[:, :, 2] == roof, axis=1)
+    wall = _elements(exterior[~top])
+    lid = _elements(exterior[top])
     metadata = mesh_metadata(mesh, model, Path(model).stem, "bbox", np.size(azimuths),
                              np.size(elevations), None)
     attrs = dict(c_sound=c, use_chief=False, n_full_mesh=len(mesh.tris), receiver_mode="surface",
                  integration="near", dyn_quad=3, precision="double", backend="numpy",
                  convention=CONVENTION, incidence="plane", formulation="vented", adjoint=True,
                  solver="direct",
-                 exterior_panels=wall.n, aperture_panels=patch.n, cavity_modes=len(room[0]),
+                 exterior_panels=len(exterior), aperture_panels=patch.n, cavity_modes=len(room[0]),
                  port_modes=len(neck[0]), port_layers=layers, section_edge_m=section_edge * scale,
                  exterior_edge_m=max_edge * scale)
-    single = (_single(wall.centroids, patch), [_single(q, patch) for q in patch.qp],
-              _single(points, patch))
+    targets = np.vstack((lid.centroids, patch.qp.reshape(-1, 3), points))
+    single = (targets, _single(wall.centroids, patch), _single(targets, patch))
     destination = new_output(out) if out is not None else nullcontext(BytesIO())
     with destination as path:
         with h5py.File(path, "w") as table:
@@ -242,12 +242,8 @@ def simulate_vented(model, mics, *, units, freqs, azimuths, max_edge, section_ed
                     continue
                 k = 2 * np.pi * (f / float(c))
                 depth, length = ceiling - floor, roof - ceiling
-                # At coincident axial poles the two uniform modes impose the same
-                # flux constraint. Prescribe the aperture pressure instead.
-                admittance = (k * max(depth, length) < 1e-3 or
-                              max(abs(np.sin(k * depth)), abs(np.sin(k * length))) < 5e-4)
-                trace = _junction(k, room, neck, depth, length, admittance=admittance, limit=limit)
-                p = _transfer(k, wall, patch, points, grid, trace, single, admittance=admittance)
+                p = _transfer(k, wall, lid, patch, points, grid, single, room, neck,
+                              depth, length, limit)
                 write_frequency(table, i, p.astype(np.complex64))
         if out is None:
             return load_table(path)
