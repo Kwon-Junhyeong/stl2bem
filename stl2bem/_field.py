@@ -116,7 +116,7 @@ def check_field_points(points, verts, tris, *, use_gpu=True, name="receiver"):
         if mask.any():
             if name == "receiver":
                 raise ReceiverError(mask.argmax(), reason)
-            raise ValueError(f"{name} {mask.argmax()} {reason}")
+            raise ValueError(f"{name} {mask.argmax() + 1} {reason}")
     if name == "point source":
         _warn_source_resolution(points, np.asarray(verts, np.float64), np.asarray(tris))
 
