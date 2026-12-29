@@ -548,7 +548,8 @@ class Table:
         """Keep the acoustic reference and frequency provenance on a new direction grid."""
         keys = ("c_sound", "origin_shift", "convention", "incidence", "normalized_directions",
                 "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated",
-                "explicit_ranges", "rigid_plane_z", "interpolation_spacing_hz")
+                "frequency_spline_residual", "explicit_ranges", "rigid_plane_z",
+                "interpolation_spacing_hz")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"

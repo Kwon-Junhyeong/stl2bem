@@ -553,6 +553,16 @@ def test_rational_spline_continuity(monkeypatch):
     assert "frequency_spline_residual" not in fit.attrs
 
 
+def test_frequency_fit_after_azimuth_interpolation():
+    grid = direction_grid(np.arange(0., 360., 45.))
+    base = Table(None, grid, np.arange(10) * 100., np.array([[.05, .02, 0.]]))
+    fit = free_field(base).interpolate_frequencies([50., 150.], rational_order=2,
+                                                   spline_residual=True)
+    result = fit.interpolate_azimuths([10., 80.])
+    assert result.attrs["frequency_spline_residual"]
+    assert result.attrs["frequency_rational_order"] == 2
+
+
 def test_rational_comparison_options():
     f = np.arange(8.)
     table = Table((1 / (f - 4.5))[None, None], direction_grid(0), f, np.zeros((1, 3)))
