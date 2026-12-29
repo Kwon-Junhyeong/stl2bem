@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from stl2bem import direction_grid, load_table, simulate_vented
-from stl2bem._duct import _junction, port_modes
+from stl2bem._duct import port_modes
+from stl2bem._port_coupling import _receiver_map
 from stl2bem.vented import _elements, _single
 
 
@@ -23,6 +24,12 @@ def housing(**options):
     return simulate_vented(model, mics, **settings)
 
 
+def admittance(k, cavity, port, depth, length):
+    size = len(port[2])
+    load = np.zeros((size, size), dtype=complex)
+    return _receiver_map(k, cavity, port, depth, length, load, np.eye(size), 4096)
+
+
 @pytest.mark.parametrize("depth,length,k", [
     (.012, .004, 80.), (.012, .030, np.pi / .030),
     (.012, .030, np.pi / .030 + 1e-12), (.012, .007, np.pi / .012),
@@ -31,7 +38,7 @@ def housing(**options):
 def test_uniform_column(depth, length, k):
     # For equal sections, the plane mode sees a single duct closed at the bottom.
     mode = (np.array([0.]), np.ones((1, 1)), np.ones(1))
-    actual = _junction(k, mode, mode, depth, length)
+    actual = 1 / admittance(k, mode, mode, depth, length)
     expected = -1 / (k * np.tan(k * (length + depth)))
     np.testing.assert_allclose(actual, [[expected]], rtol=2e-10, atol=1e-13)
 
@@ -39,7 +46,7 @@ def test_uniform_column(depth, length, k):
 def test_pressure_driven_column():
     mode = (np.zeros(1), np.ones((1, 1)), np.ones(1))
     for k in (1e-6, 1e-3, .02):
-        flux = _junction(k, mode, mode, .012, .004, admittance=True)
+        flux = admittance(k, mode, mode, .012, .004)
         expected = -k * np.tan(k * .016)
         np.testing.assert_allclose(flux, [[expected]], rtol=2e-10, atol=1e-24)
 
@@ -48,7 +55,7 @@ def test_pressure_driven_column():
 def test_pressure_driven_resonance(depth, length):
     mode = (np.zeros(1), np.ones((1, 1)), np.ones(1))
     for k in np.pi / .032 + np.array([-.001, 0., .001]):
-        flux = _junction(k, mode, mode, depth, length, admittance=True)
+        flux = admittance(k, mode, mode, depth, length)
         expected = -k * np.tan(k * (depth + length))
         np.testing.assert_allclose(flux, [[expected]], rtol=2e-10, atol=1e-12)
 
@@ -61,6 +68,39 @@ def test_low_frequency_limit():
     np.testing.assert_allclose(slopes[..., 0], slopes[..., 2], atol=1e-9)
 
 
+def test_radiation_loaded_column():
+    # A matched end load gives p(z) = exp(-ikH) cos(kz) for a unit incident term.
+    mode = np.zeros(1), np.ones((1, 1)) / .003, np.array([.003**2])
+    depth, length = .012, .006
+    total = depth + length
+    for k in (1e-11, .01, np.pi / total, np.pi / depth, np.pi / length):
+        load = np.array([[-1j / k]])
+        h = _receiver_map(k, mode, mode, depth, length, load, load, 6)
+        expected = np.exp(-1j * k * total) * np.cos(k * total)
+        np.testing.assert_allclose(1 - h, [[expected]], atol=1e-12)
+
+
+def test_thin_section_below_cutoff():
+    # For one decaying mode the combined column has impedance coth(q H) / q.
+    k, q, depth, length = 2., 3., .01, .02
+    mode = np.array([q**2 + k**2]), np.ones((1, 1)), np.ones(1)
+    load = np.array([[.5j]])
+    h = _receiver_map(k, mode, mode, depth, length, load, np.eye(1), 2)
+    expected = 1 / (1 / (q * np.tanh(q * (depth + length))) + load)
+    np.testing.assert_allclose(h, expected, rtol=1e-12)
+    with pytest.raises(ValueError, match="4 rows.*max_order=2"):
+        _receiver_map(k, mode, mode, depth / 10, length / 10, load, np.eye(1), 2)
+
+
+def test_closed_cavity_and_port_mode():
+    # The isolated two-column problem has a pole near this frequency.
+    samples = 2702.870395659443 + np.array([-1e-8, 0., 1e-8])
+    p = housing(freqs=samples).p
+    assert np.isfinite(p).all()
+    np.testing.assert_allclose(p[:, :, 0], p[:, :, 1], rtol=2e-6, atol=2e-6)
+    np.testing.assert_allclose(p[:, :, 2], p[:, :, 1], rtol=2e-6, atol=2e-6)
+
+
 def test_rectangular_modes():
     square = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
     cap, room, neck = port_modes(square * .012, square * .006, .003, 4, 1024)
@@ -69,7 +109,7 @@ def test_rectangular_modes():
     np.testing.assert_allclose(abs(room[1][:, 0]), 1 / .024, rtol=1e-9)
     np.testing.assert_allclose(abs(neck[1][:, 0]), 1 / .012, rtol=1e-9)
     np.testing.assert_allclose(neck[0][1:3], (np.pi / .012)**2, rtol=.005)
-    trace = _junction(np.pi / .030, room, neck, .012, .030)
+    trace = admittance(np.pi / .030, room, neck, .012, .030)
     assert trace.shape == (len(cap), len(cap))
     weighted = neck[2][:, None] * trace
     np.testing.assert_allclose(weighted, weighted.T, atol=1e-16)
@@ -105,6 +145,18 @@ def test_single_layer_at_quadrature_points():
 def test_microphone_near_rim():
     with pytest.warns(RuntimeWarning, match="Microphone 2.*port rim"):
         housing(mics=[[23., 11., 20.], [17.2, 0., 20.]], freqs=[1000.])
+
+
+def test_discarded_triangle_does_not_limit_frequency(tmp_path):
+    from stl2bem.stl_io import read_stl, write_stl
+
+    vertices, _ = read_stl(EXAMPLE / "housing.stl")
+    path = tmp_path / "housing.stl"
+    write_stl(path, np.vstack((vertices, np.full((1, 3, 3), 300.))))
+    expected = housing(freqs=[4000.])
+    actual = housing(model=path, freqs=[4000.])
+    np.testing.assert_array_equal(actual.positions, expected.positions)
+    np.testing.assert_allclose(actual.p, expected.p, rtol=2e-6, atol=2e-6)
 
 
 def test_saved_housing(tmp_path):
@@ -153,7 +205,7 @@ def test_incomplete_calculation(tmp_path, monkeypatch):
     def reject(*args, **kwargs):
         raise ArithmeticError("failed interface solve")
 
-    monkeypatch.setattr(vented, "_junction", reject)
+    monkeypatch.setattr(vented, "_receiver_map", reject)
     path = tmp_path / "unused.h5"
     with pytest.raises(ArithmeticError, match="interface"):
         housing(out=path)
