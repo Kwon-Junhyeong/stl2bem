@@ -156,3 +156,38 @@ def test_cli_and_simulation(device, tmp_path, capsys):
     assert narrow.attrs["integration"] == "near"
     with pytest.raises(SystemExit, match="nonnegative"):
         main(args[:args.index("--n_el")] + ["--dry_run", "--elevations", "-1"])
+
+
+@pytest.mark.parametrize("quad", [1, 3, 7])
+def test_compiled_image_columns(device, quad, monkeypatch):
+    pytest.importorskip("numba")
+    from stl2bem import kernels
+    from stl2bem._plane import image_boundary
+
+    m = device
+    el = kernels.Elements(bem.Backend("numpy"), m.verts, m.tris, m.centroids,
+                          m.normals, m.areas, dyn_quad=quad, real_dtype=np.float64)
+    k, z = 70., -.012
+    reflected = el.centroids.copy()
+    reflected[:, 2] = 2 * z - reflected[:, 2]
+    expected = kernels.double_layer(k, el.centroids, el, complex, exclude_self=True, fused=False)
+    expected += kernels.double_layer(k, reflected, el, complex, fused=False)
+    out = np.full((el.n + 4, el.n), 2j, dtype=complex, order="F")
+    monkeypatch.setattr(kernels, "_compiled_columns", lambda *args: True)
+    assert image_boundary(out[:el.n], k, el, z, 1.)
+    np.testing.assert_allclose(out[:el.n], expected, rtol=2e-12, atol=1e-13)
+    np.testing.assert_array_equal(out[el.n:], 2j)
+    assert not image_boundary(out[:el.n], k, el, -1.e8, 1.)
+
+
+@pytest.mark.skipif(not bem.gpu_available(), reason="requires a CUDA device")
+@pytest.mark.parametrize("rule", ["analytic", "near"])
+def test_plane_on_gpu(device, rule, tmp_path):
+    path = tmp_path / "pressure.h5"
+    grid = bem.direction_grid([0, 37, 81], [0, 37, 90])
+    options = dict(rigid_plane_z=.02, use_chief=True, integration=rule, dyn_quad=3,
+                   receivers=[[.075, .05, .16]], chief_points=[[.01, .02, .12]])
+    solve(device, path, grid, **options)
+    cpu = bem.load_table(path)
+    solve(device, path, grid, **options, backend="cupy")
+    np.testing.assert_allclose(bem.load_table(path).p, cpu.p, rtol=2e-6, atol=2e-6)
