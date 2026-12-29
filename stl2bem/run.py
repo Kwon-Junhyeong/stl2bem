@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import sys
 import time
 from pathlib import Path
@@ -16,7 +16,7 @@ from ._metadata import file_error, file_label
 from .backend import Backend, BackendUnavailable
 from ._cost import krylov_limit
 from ._field import check_field_points, warn_resolution
-from ._inputs import (axis_value, check_source_distance, frequencies, material_table,
+from ._inputs import (axis_value, bm_lengths, check_source_distance, frequencies, material_table,
                       operator_frame, panel_integration, point_solve_precision,
                       surface_vertices, workspace_mb)
 from ._plane import plane_gap, plane_height, plane_options
@@ -431,6 +431,23 @@ def _check_output_paths(outputs, *inputs):
         seen.append(path)
 
 
+@contextmanager
+def _sweep_errors(path, freqs):
+    """Distinguish a precision failure from a pause between solves."""
+    try:
+        yield
+    except (FrequencyLimitReached, TimeLimitReached) as exc:
+        if exc.failed:
+            with h5py.File(path, "r") as table:
+                failed = np.flatnonzero(table["freq_done"][:] != 1)
+                for i in failed[:exc.failed]:
+                    if precision_failure(table, i):
+                        reason = krylov_failure(table, i, cli=True)
+                        raise SystemExit(f"{exc} {axis_value(freqs[i])} Hz failed. "
+                                         f"{reason}") from None
+        raise
+
+
 def _run(args):
     t0 = time.perf_counter()
     budget = _SolveBudget.begin(args.time_limit)
@@ -734,6 +751,23 @@ def _run(args):
             if key in alternate:
                 est[key] = max(est[key], alternate[key])
         print("             The memory estimate includes LSQR if GMRES fails the CHIEF check.")
+    active = (freqs > 0) | (sources is not None)
+    below = (freqs <= cutoff) if cutoff is not None else np.zeros_like(active)
+    uses_gmres = gmres_possible and (krylov == "gmres" or np.any(active & below))
+    tight = contact.tight and uses_gmres and np.any(active)
+    blocked = tight and single
+    if blocked:
+        # With CHIEF, an automatic solve can switch to LSQR after the probe.
+        fixed = active if not n_chief or args.krylov == "gmres" else active & below
+        if fixed.any():
+            first = axis_value(freqs[fixed][0])
+            print(f"  [WARN] Single precision GMRES will skip {fixed.sum()} "
+                  f"of {active.sum()} solves on this grid, starting at {first} Hz. "
+                  "The panels are too close together.")
+        if np.any(active & ~fixed) and krylov == "gmres":
+            print("  [WARN] With CHIEF, only solves that switch to LSQR can proceed "
+                  "in single precision on these closely spaced panels.")
+        print("         Use --precision double with a new --out file.")
     t = est["seconds"] - est.get("source_check_seconds", 0.)
     when = (f"{t:.0f} s" if t < 120 else
             f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
@@ -748,8 +782,9 @@ def _run(args):
     if bk.gpu:
         buf_size = _format_size(est["pressure_buffer_gb"] * 1e9)
         print(f"             pressure buffer in RAM: {buf_size}")
-    print(f"  reference: solve time {when} for the full grid excluding setup and output "
-          f"({'GPU' if bk.gpu else 'CPU'} in docs/validation.md)")
+    if not blocked:
+        print(f"  reference: solve time {when} for the full grid excluding setup and output "
+              f"({'GPU' if bk.gpu else 'CPU'} in docs/validation.md)")
     if args.frequency_workers > 1:
         if args.resume:
             print("             memory estimate assumes a fresh run, time is for one worker")
@@ -762,8 +797,6 @@ def _run(args):
         print("             time and memory estimates exclude the reflected field and image rows")
     if wide and single:
         print("             time estimate excludes the cost of double precision coordinates")
-    uses_gmres = gmres_possible and (
-        krylov == "gmres" or (low is not None and low_method == "gmres"))
     if args.reuse_adjoint:
         forecasts = (low, est) if low is not None else (est,)
         count = max(s.get("history_capacity", 0) for s in forecasts)
@@ -780,13 +813,12 @@ def _run(args):
                                np.count_nonzero(freqs), single,
                                args.formulation == "burton-miller", wide=wide or uses_gmres)
         print(f"  adjoint  : {_format_size(extra)} additional data for new directions")
-    if args.dry_run and len(freqs) > 1:
+    if args.dry_run and len(freqs) > 1 and not blocked and not args.resume:
         print("             use --max_frequencies 1 to time the first solve on this machine")
     if correction is not None:
         print(f"  near     : {correction} candidate pairs before CHIEF rows, "
               "correction time excluded from estimate")
-    tight = contact.tight and uses_gmres and (f_max > 0 or sources is not None)
-    if uses_gmres and not args.check_pressure and not (tight and single):
+    if uses_gmres and not args.check_pressure and not blocked:
         limit = min(args.tol, krylov_limit(working, source_peak))
         print(f"             GMRES residual target at most {limit:g}")
         if single:
@@ -796,9 +828,6 @@ def _run(args):
     if args.solver == "iterative" and uses_lsqr and not single and not args.check_pressure:
         limit = min(args.tol, krylov_limit(working, source_peak))
         print(f"             LSQR residual target at most {limit:g}")
-    if tight and single:
-        print("  [WARN] Closely spaced panels. Single precision GMRES will skip these solves.")
-        print("         Use --precision double or --check_pressure.")
     if precision == "mixed" and args.solver == "iterative":
         if tight:
             print("             closely spaced panels, GMRES and LSQR use double precision")
@@ -837,14 +866,14 @@ def _run(args):
                 print(f"             GMRES divides {len(positions)} receivers into {count} "
                       f"blocks of up to {width} to fit the basis vectors in memory.")
                 break
-        if low is not None:
-            print(f"             up to {cutoff:.6g} Hz: ~{low['iterations']:.0f} "
-                  f"{low_method.upper()} iterations per solve")
-        band = f"above {cutoff:.6g} Hz" if low is not None else "iterative solver"
-        print(f"             {band}: ~{est['iterations']:.0f} {krylov.upper()} "
-              f"iterations per solve on average (an estimate: the real count depends on the body "
-              f"and on interior resonances), {est['columns']} column(s) per solve; "
-              f"near-field matrix: {est['nearfield_nnz']} entries, "
+        if not blocked:
+            if low is not None:
+                print(f"             up to {cutoff:.6g} Hz: ~{low['iterations']:.0f} "
+                      f"{low_method.upper()} iterations per solve")
+            band = f"above {cutoff:.6g} Hz" if low is not None else "iterative solver"
+            print(f"             {band}: ~{est['iterations']:.0f} {krylov.upper()} "
+                  f"iterations per solve on average, {est['columns']} column(s) per solve")
+        print(f"             near-field matrix: {est['nearfield_nnz']} entries, "
               f"preconditioner ~ {size_text} of RAM")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
@@ -885,7 +914,7 @@ def _run(args):
         outputs += [path.with_suffix(".sofa") for path in outputs]
     if args.overwrite or args.resume:
         _check_output_paths(outputs, model, args.mics, args.materials)
-    if not args.overwrite and (args.resume or not args.dry_run):
+    if not args.overwrite:
         for path in outputs:
             if args.resume and path == out_path:
                 continue
@@ -893,10 +922,16 @@ def _run(args):
                 if args.resume:
                     raise SystemExit(f"{file_label(path)} already exists. Move the export or "
                                      "omit its option before resuming.")
-                raise SystemExit(f"{file_label(path)} already exists. Choose a new --out or "
-                                 "use --overwrite to replace existing files.")
+                message = (f"{file_label(path)} already exists. Choose a new --out or "
+                           "use --overwrite to replace existing files.")
+                if args.dry_run:
+                    print(f"  [WARN] {message}")
+                else:
+                    raise SystemExit(message)
 
     if args.dry_run and not (args.resume and out_path.exists()):
+        if args.formulation == "burton-miller":
+            bm_lengths(mesh.verts, mesh.tris, mesh.areas, freqs, args.c_sound)
         if args.rigid_plane_z is not None and narrow:
             plane_gap(mesh.verts, mesh.tris, z_plane)
         if args.receivers == "field":
@@ -936,7 +971,7 @@ def _run(args):
     if args.chief_rule != "depth":
         meta.update(chief_rule=args.chief_rule)
 
-    with microphone_errors(inputs, cli=True):
+    with microphone_errors(inputs, cli=True), _sweep_errors(out_path, freqs):
         result = solve_table(
             mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
             doa_grid if sources is None else None, str(out_path), sources=sources,
@@ -960,6 +995,9 @@ def _run(args):
         if remaining.size:
             i = remaining[0]
             print(f"             next frequency {axis_value(freqs[i])} Hz ({result[i]})")
+            if result[i] == "precision":
+                print("             This frequency failed the precision check. "
+                      "Use --precision double with a new --out file.")
             if args.frequency_workers > 1 and np.any(freqs[remaining]):
                 count = worker_count(freqs[remaining])
                 print(f"             remaining solves use up to {count} "

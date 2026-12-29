@@ -728,6 +728,12 @@ def _resume_settings(table, data, attrs, fingerprint, extra):
     if limit is not None and previous is not None and limit < previous:
         raise ValueError(f"cannot resume: maxiter must be at least {previous}")
     if old != fingerprint(previous):
+        mode = _attribute(table, "adjoint")
+        if mode is not None and mode != attrs["adjoint"]:
+            direction = "receiver" if mode else "direction"
+            raise ValueError(f"cannot resume: the existing table uses solves per {direction}. "
+                             "The memory budget can change the automatic choice. "
+                             f"Restore the original budget or choose solves per {direction}.")
         hint = (" Check the surface microphone correction near triangle edges."
                 if attrs["receiver_mode"] == "surface" else "")
         raise ValueError("cannot resume: the mesh, CHIEF points, receivers, frequencies, "
