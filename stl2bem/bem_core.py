@@ -338,6 +338,15 @@ def _assemble_direct(k, el, interior, weight, coefficient, alpha, integration, b
             extra *= weight
 
 
+def _assemble_band(matrix, k, el, interior, weight, integration, budget_mb, boundary, extra):
+    """Fill one boundary matrix and any CHIEF rows for the same wavenumber."""
+    boundary[:] = matrix
+    if interior is not None:
+        double_layer(k, interior, el, boundary.dtype, integration, budget_mb=budget_mb, out=extra)
+        if weight != 1.:
+            extra *= weight
+
+
 def _frequency_factors(indices, workers, el, interior, weights, c, freqs,
                        integration, budget_mb, plane=None):
     """Factor independent CPU matrices and yield them in the requested order."""
@@ -419,7 +428,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 material_ids=None, rho=None, nearfield=None, check_pressure=False,
                 time_limit=None, chief_band=False, max_frequencies=None,
                 save_adjoint=False, overwrite=True, reuse_adjoint=False, frequency_workers=1,
-                rigid_plane_z=None):
+                rigid_plane_z=None, cpu_band_threads=None):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -575,6 +584,12 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         require double precision, rigid plane waves and direct solves
         without a time limit. Each worker needs its own matrix. Set BLAS to
         one thread per worker before starting Python. The default is one.
+    cpu_band_threads : int or None, optional
+        Use 1 to 64 C++ threads for boundary assembly in a double precision CPU
+        direct solve. Requires rigid plane waves, the conventional boundary integral
+        equation and one or three quadrature points. The cached geometry and
+        matrices together use up to budget_mb MiB in addition to solver workspace.
+        The default uses the Python solver without the extension.
     overwrite : bool, optional
         Allow replacing an existing file when starting a new solve. Set to False
         to require a new path. A resumed solve always validates the existing file.
@@ -752,6 +767,19 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         row_weights = _chief_weights(freqs, cutoff)
         use_chief = bool(row_weights.any())
     frequency_workers = positive_count(frequency_workers, "frequency_workers")
+    if cpu_band_threads is not None:
+        cpu_band_threads = positive_count(cpu_band_threads, "cpu_band_threads")
+        if (cpu_band_threads > 64 or frequency_workers != 1 or budget or iterative or bm
+                or beta or impedance is not None or sources is not None or rigid_plane_z is not None
+                or precision != "double" or backend not in ("numpy", "auto")
+                or integration == "centroid" or dyn_quad not in (1, 3)):
+            raise ValueError("cpu_band_threads requires 1 to 64 threads, one frequency worker, "
+                             "rigid plane waves in free space, a double precision direct CPU "
+                             "solve with 1 or 3 quadrature points, CHIEF or CBIE, analytic or "
+                             "near integration and no time limit.")
+        from ._band import _extension
+        _extension()
+        backend = "numpy"
     if frequency_workers > 1:
         if (backend == "cupy" or precision != "double" or iterative or bm or beta
                 or impedance is not None or sources is not None or budget):
@@ -1440,9 +1468,22 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if check_pressure:
             system.stats["pressure_ratio"] = ratio
 
-    existing = resume and os.path.exists(out_h5_path)
-    fmode = "r+" if existing else ("x" if resume or not overwrite else "w")
+    def start_band(indices):
+        from ._band import Schedule
+
+        selected = freqs[indices]
+        selected = selected[selected != 0][:max_frequencies]
+        if selected.size:
+            return Schedule(el, 2 * np.pi * selected / c, int(budget_mb * 2**20),
+                            threads=cpu_band_threads)
+        return None
+
     t_start = time.perf_counter()
+    existing = resume and os.path.exists(out_h5_path)
+    band = None
+    if cpu_band_threads is not None and not existing:
+        band = start_band(slice(None))
+    fmode = "r+" if existing else ("x" if resume or not overwrite else "w")
     if budget and not existing and budget.expired():
         raise TimeLimitReached(freqs[0], 0, 0, 0, n_freq, budget.elapsed(), opened=False)
     paused = None
@@ -1456,7 +1497,10 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             done = np.zeros(n_freq, dtype=bool)
         previous_seconds = float(f.attrs.get("solve_seconds", 0.))
         work = np.flatnonzero(~done)
-        if not bk.gpu and not iterative and max_frequencies != 1:
+        if cpu_band_threads is not None:
+            if existing:
+                band = start_band(work)
+        elif not bk.gpu and not iterative and max_frequencies != 1:
             count = len(work) if incidence == "point" else np.count_nonzero(freqs[work])
             el._cache_boundary = count > 1
         if work.size and "frequency_seconds" not in f:
@@ -1585,8 +1629,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                     method = "qr_retry"
             # k = 0 (point source, DC): the CBIE is unique
             alpha, bm_normals = _bm_terms(k, lengths, el.normals if bm else None, xp)
-            assemble = partial(_assemble_direct, k, el, chief_g, weight, coefficient,
-                               alpha, integration, budget_mb, fused=fused, plane=rigid_plane_z)
+            if band is None:
+                assemble = partial(_assemble_direct, k, el, chief_g, weight, coefficient,
+                                   alpha, integration, budget_mb, fused=fused, plane=rigid_plane_z)
+            else:
+                # A second assembly for pivoted QR must reuse the current matrix.
+                matrix = band.matrix(k, integration == "near")
+                assemble = partial(_assemble_band, matrix, k, el, chief_g, weight, integration,
+                                   budget_mb)
             if (bk.gpu and adjoint and precision == "double" and coefficient is None
                     and incidence == "plane" and N >= 1024 and 0 < count <= 32 and R <= 16
                     and integration in ("analytic", "near") and dyn_quad <= 3):
