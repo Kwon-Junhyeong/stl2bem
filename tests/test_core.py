@@ -1211,3 +1211,39 @@ def test_sphere_root_counts(bad):
         interior_dirichlet_ka(bad, 1)
     with pytest.raises(ValueError, match="count"):
         interior_dirichlet_ka(1, bad)
+
+
+def test_solid_angle_of_narrow_rectangle():
+    # A rectangle with half-sides a, b subtends 4 atan(ab / (h r)) on its axis.
+    a, b, h = .15, 5.e-7, 7.6e-7
+    v = np.array([[-a, -b, 0.], [a, -b, 0.], [a, b, 0.], [-a, b, 0.]])
+    t = np.array([[0, 1, 2], [2, 3, 0]])
+    el = Elements(BK, v, t, v[t].mean(1), np.array([[0., 0., 1.]] * 2),
+                  np.full(2, 2 * a * b), 1, np.float64)
+    targets = np.array([[0., 0., -h], [0., 0., h]])
+    result = double_layer(0., targets, el, np.complex128, "analytic")
+    angle = np.arctan2(a * b, h * np.sqrt(a * a + b * b + h * h)) / np.pi
+    np.testing.assert_allclose(result.sum(1), [angle, -angle], atol=1.e-13, rtol=0.)
+
+
+def test_slender_triangle_uses_double_coordinates():
+    from stl2bem._inputs import operator_frame
+
+    mesh = mesh_from_arrays(*box(.3, 1.e-4, .15, 1))
+    _, wide, _ = operator_frame(mesh.verts, mesh.tris, mesh.centroids, mesh.areas, 1.)
+    assert wide
+
+
+def test_slender_box_static_operator():
+    from stl2bem.iterative import double_layer_apply, pair_entries
+
+    mesh = mesh_from_arrays(*box(.3, 1.e-6, .76e-6, 1))
+    el = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                  1, np.float64)
+    rows, cols = np.where(~np.eye(el.n, dtype=bool))
+    pairs = pair_entries(0., el, rows, cols, np.complex128)
+    total = np.bincount(rows, weights=pairs.real)
+    np.testing.assert_allclose(total, .5, atol=1.e-12, rtol=0.)
+    x = np.ones((el.n, 1), np.complex128)
+    y = double_layer_apply(0., el.centroids, el, x, np.complex128, n_self=el.n, diag=.5)
+    np.testing.assert_allclose(y, x, atol=1.e-12, rtol=0.)

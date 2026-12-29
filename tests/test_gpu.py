@@ -288,6 +288,31 @@ def test_fused_double_layer_matches_array_path(real, integration, dyn_quad):
                                                        fused=False)).max()) < tol * scale
 
 
+def test_slender_box_gpu():
+    import cupy as cp
+    from stl2bem import mesh_from_arrays
+    from stl2bem.iterative import double_layer_apply
+    from stl2bem.kernels import Elements, double_layer
+    from stl2bem.shapes import box
+
+    mesh = mesh_from_arrays(*box(.3, 1e-6, .76e-6, 2))
+    el = Elements(Backend("cupy"), mesh.verts, mesh.tris, mesh.centroids,
+                  mesh.normals, mesh.areas, dyn_quad=3, real_dtype=np.float64)
+    x = cp.arange(3 * el.n).reshape(el.n, 3).astype(cp.complex128) / el.n
+    x += .2j
+    for k in (0., 22.):
+        a = double_layer(k, mesh.centroids, el, np.complex128,
+                         exclude_self=True, fused=False)
+        b = double_layer(k, mesh.centroids, el, np.complex128, exclude_self=True)
+        cp.testing.assert_allclose(b, a, rtol=0., atol=1e-12)
+        if not k:
+            cp.testing.assert_allclose(b.sum(axis=1), .5, rtol=0., atol=1e-12)
+        for adjoint, ref in ((False, a @ x), (True, a.conj().T @ x)):
+            y = double_layer_apply(k, mesh.centroids, el, x, np.complex128,
+                                   n_self=el.n, adjoint=adjoint)
+            cp.testing.assert_allclose(y, ref, rtol=0., atol=1e-12)
+
+
 def test_in_place_qr_applies_q_in_blocks():
     import cupy as cp
     from stl2bem import backend as B

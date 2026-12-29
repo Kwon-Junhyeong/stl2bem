@@ -991,8 +991,12 @@ def test_mixed_gmres_translated_mesh(tmp_path):
         np.testing.assert_allclose(f["p"][:], g["p"][:], rtol=1e-6, atol=1e-7)
 
 
-def test_mixed_gmres_collapsed_triangles(tmp_path):
-    v, t = box(.1, .1, 1e-5, 1)
+@pytest.mark.parametrize("width, reason", [
+    (.001, "triangle collapses"),
+    (.1, "High aspect ratio"),
+])
+def test_mixed_gmres_thin_boxes(tmp_path, width, reason):
+    v, t = box(width, width, 1e-5, 1)
     shift = np.array([0., 0., 256.])
     mesh = mesh_from_arrays(np.vstack([v - shift, v + shift]), np.vstack([t, t + len(v)]))
     args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
@@ -1000,7 +1004,7 @@ def test_mixed_gmres_collapsed_triangles(tmp_path):
     kw = dict(solver="iterative", panel_indices=[0], backend="numpy", use_chief=False,
               verbose=False, tol=1e-8)
     a, b = tmp_path / "mixed.h5", tmp_path / "double.h5"
-    with pytest.warns(RuntimeWarning, match="triangle collapses") as caught:
+    with pytest.warns(RuntimeWarning, match=reason) as caught:
         solve_table(*args, a, precision="mixed", **kw)
     assert len(caught) == 1
     solve_table(*args, b, precision="double", **kw)
