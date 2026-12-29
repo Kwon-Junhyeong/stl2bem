@@ -975,6 +975,24 @@ def test_resume_continues_an_interrupted_table(tmp_path):
                     [300.0, 500.0, 700.0 * (1 + 1e-7)], doa, cut, resume=True, **kw)
 
 
+@pytest.mark.parametrize("r, d, n", [(3, 32760, 2), (5, 30001, 3), (4, 65000, 1),
+                                   (31, 5, 4), (2, 65537, 3)])
+def test_pressure_storage(tmp_path, r, d, n):
+    from stl2bem._table_io import pressure_bytes
+
+    grid = bem.direction_grid(360 * np.arange(d) / d, [0.])
+    path = tmp_path / "field.h5"
+    bem.write_free_field(np.zeros((r, 3)), grid, np.arange(n), path, verbose=False)
+    with h5py.File(path) as f:
+        p = f["p"]
+        assert p.id.get_storage_size() == pressure_bytes(r, d, n)
+        if p.chunks:
+            assert p.chunks[2] == 1
+            assert np.prod(p.chunks) * p.dtype.itemsize <= 512 * 1024
+        if (r, d) == (3, 32760):
+            assert p.id.get_storage_size() == p.nbytes
+
+
 def test_frequency_chunks_resume(tmp_path):
     """A large direction grid can be read by receiver and resumed by frequency."""
     import h5py
