@@ -21,13 +21,31 @@ def _areas(nodes, cells):
     return np.linalg.det(jac) / 2
 
 
+def _triangulate(nodes):
+    """Triangulate a section, omitting roundoff slivers along straight edges."""
+    cells = Delaunay(nodes).simplices
+    sides = nodes[cells] - nodes[np.roll(cells, 1, axis=1)]
+    length2 = np.einsum("ijk,ijk->ij", sides, sides).max(axis=1)
+    # The element matrices lose precision as the squared aspect ratio grows.
+    return cells[2 * _areas(nodes, cells) > np.sqrt(np.finfo(float).eps) * length2]
+
+
+def _matches_boundary(cells, first, count):
+    """Check that only the consecutive edges of the polygon have one incident face."""
+    pairs = cells[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    boundary = np.arange(first, first + count)
+    loop = np.column_stack((boundary, np.roll(boundary, 1)))
+    edges = np.sort(np.vstack((pairs, loop)), axis=1)
+    return np.all(np.unique(edges, axis=0, return_counts=True)[1] == 2)
+
+
 def _mesh_section(cavity, port, spacing, layers):
     """Build matching triangulations on the cavity floor and the port."""
     center = port.mean(axis=0)
     rim = _boundary(port, spacing) - center
     radial = 1 - (1 - np.arange(1, layers + 1) / layers)**(5 / 3)
     opening = np.vstack([center, *[center + r * rim for r in radial]])
-    patch = Delaunay(opening).simplices
+    patch = _triangulate(opening)
     hull = ConvexHull(cavity)
     lines = hull.equations
     normals, offset = lines[:, :2], lines[:, 2]
@@ -49,10 +67,12 @@ def _mesh_section(cavity, port, spacing, layers):
     # Triangulate outside the opening without the closely spaced radial nodes.
     # Otherwise a diagonal can cross the rim before the two meshes are joined.
     start = len(opening) - len(rim)
-    cells = Delaunay(nodes[start:]).simplices + start
+    cells = _triangulate(nodes[start:]) + start
     cells = np.vstack([patch, cells[cells.max(axis=1) >= len(opening)]])
     area = _areas(nodes, cells)
     if (not len(area) or area.min() <= 0 or np.unique(cells).size != len(nodes)
+            or not _matches_boundary(patch, start, len(rim))
+            or not _matches_boundary(cells, len(opening) + 2 * len(rim), len(edge))
             or abs(area.sum() / hull.volume - 1) > 1e-10
             or abs(area[:len(patch)].sum() / ConvexHull(port).volume - 1) > 1e-10):
         raise ValueError("the triangulations do not match along the opening")
