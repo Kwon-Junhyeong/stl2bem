@@ -381,10 +381,9 @@ def _microphone_report(mesh, positions, distance, dry_run, targets, mode):
         if shift_mm[i] >= 0.001:
             print(f"  placement: microphone {i + 1} moved {shift_mm[i]:.4g} mm. "
                   "Use --dry_run for all positions.")
-    if mode == "surface":
-        return
-    _, groups, counts = np.unique(positions, axis=0,
-                                  return_inverse=True, return_counts=True)
+    # Surface projection already checks distinct inputs that become coincident.
+    coords = targets if mode == "surface" else positions
+    _, groups, counts = np.unique(coords, axis=0, return_inverse=True, return_counts=True)
     if (counts > 1).any():
         ids = np.flatnonzero(groups == counts.argmax()) + 1
         channels = ", ".join(str(i) for i in ids[:8])

@@ -243,10 +243,14 @@ def _projection_tolerance(mesh):
     return max(64 * np.finfo(float).eps * np.max(hi - lo), 2 * spacing)
 
 
-def _warn_shared_projection(points, surface, tol):
+def _warn_shared_projection(points, surface, evaluated, mesh):
     """Report one pair of distinct input positions with a common surface point."""
     from scipy.spatial import cKDTree
 
+    if len(surface) < 2:
+        return
+    points = np.atleast_2d(np.asarray(points, dtype=float))
+    tol = _projection_tolerance(mesh)
     inputs = cKDTree(points)
     seen = np.zeros(len(points), bool)
     rows = []
@@ -256,17 +260,18 @@ def _warn_shared_projection(points, surface, tol):
             seen[inputs.query_ball_point(point, tol)] = True
     if len(rows) < 2:
         return
-    sites = surface[rows]
-    tree = cKDTree(sites)
-    for site in sites:
-        distances, pair = tree.query(site, k=2)
-        if distances[1] <= tol:
-            i, j = sorted(rows[k] for k in pair)
+    for positions, action in ((surface, "project to the same surface point"),
+                              (evaluated, "have the same evaluation point")):
+        sites = positions[rows]
+        distances, pairs = cKDTree(sites).query(sites, k=2)
+        nearest = distances[:, 1].argmin()
+        if distances[nearest, 1] <= tol:
+            i, j = sorted(rows[k] for k in pairs[nearest])
             gap = np.linalg.norm(points[i] - points[j])
-            warnings.warn(f"Microphones {i + 1} and {j + 1} project to the same surface point "
-                          f"(input separation {1000 * gap:.6g} mm, projected separation "
-                          f"{1000 * distances[1]:.6g} mm). Check their coordinates and units.",
-                          stacklevel=3)
+            warnings.warn(f"Microphones {i + 1} and {j + 1} {action} "
+                          f"(input separation {1000 * gap:.6g} mm, final separation "
+                          f"{1000 * distances[nearest, 1]:.6g} mm). Check their coordinates "
+                          "and units.", stacklevel=3)
             return
 
 
@@ -627,7 +632,8 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
 
 def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, projections=None):
     """Keep the nearest surface points on request, before correcting edge contacts."""
-    pts, elem, dist = _project_to_surface(points, mesh, max_dist, offset, verbose, projections)
+    pts, elem, dist, surface = _project_to_surface(points, mesh, max_dist, offset, verbose,
+                                                   projections)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     rows = []
@@ -724,6 +730,7 @@ def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, p
               f"(up to {K} elements shared), {n_body} on an edge or vertex of the body"
               + (f", {n_moved} evaluated along the bisector of a concave edge or vertex"
                  if n_moved else ""))
+    _warn_shared_projection(points, surface, pts, mesh)
     return pts, (idx, wt), dist
 
 
@@ -768,7 +775,9 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
     UserWarning
         If distinct microphone positions project to the same surface point.
     """
-    return _project_to_surface(points, mesh, max_dist, offset, verbose, None)
+    pts, elem, dist, surface = _project_to_surface(points, mesh, max_dist, offset, verbose, None)
+    _warn_shared_projection(points, surface, pts, mesh)
+    return pts, elem, dist
 
 
 def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
@@ -776,7 +785,7 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
     points = coordinates(np.atleast_2d(points), "points")
     if not np.isfinite(offset) or offset <= 0:
         raise ValueError("surface receivers require a positive finite offset")
-    if projections is not None or len(points) > 1:
+    if projections is not None:
         tol = _projection_tolerance(mesh)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
@@ -801,10 +810,8 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
         elem.append(j)
         dist.append(d[j])
     pts, elem, dist = np.asarray(pts), np.asarray(elem, np.int64), np.asarray(dist)
-    if len(points) > 1:
-        _warn_shared_projection(points, surface, tol)
     if verbose:
         print(f"  receivers: {len(pts)} projected onto the surface, "
               f"mean distance {dist.mean() * 1000:.2f} mm, maximum {dist.max() * 1000:.2f} mm "
               f"(evaluated {offset * 1e9:g} nm outside)")
-    return pts, elem, dist
+    return pts, elem, dist, surface
