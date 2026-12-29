@@ -103,11 +103,31 @@ class Elements:
         self._near_extra = []
 
 
+def _dynamic_numpy(k, r):
+    """Evaluate the double precision dynamic term with real sine and cosine arrays."""
+    kr = k * r
+    sine, cosine = np.sin(kr), np.cos(kr)
+    result = np.empty(r.shape, dtype=np.complex128)
+    result.real = 1 - cosine - kr * sine
+    result.imag = sine - kr * cosine
+    small = kr < .1
+    if small.any():
+        u = kr[small]
+        u2 = u * u
+        result.real[small] = -(k * k) * (.5 - u2 * (1 / 8 - u2 / 144))
+        result.imag[small] = (k * k) * u * (1 / 3 - u2 / 30)
+    radius = np.where(small, 1, r)
+    result /= 4 * math.pi * radius * radius
+    return result, np.where(r > 0, r, 1)
+
+
 def _dynamic_factor(xp, k, r, cdtype):
     """D(r) = d/dr[(e^{-jkr} - 1) / (4 pi r)] = ((z - 1) e^z + 1) / (4 pi r^2), z = -jkr.
 
     A series is used for small kr. Returns D and r with its zeros replaced by 1.
     """
+    if xp is np and r.size >= 4096 and cdtype == np.complex128 and r.dtype == np.float64:
+        return _dynamic_numpy(float(k), r)
     kr = (k * r).astype(r.dtype)
     z = (-1j * kr).astype(cdtype)
     num_direct = (z - 1) * xp.exp(z) + 1
