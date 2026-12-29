@@ -1,4 +1,6 @@
 """Reflection from a rigid plane and coupling to the body."""
+import warnings
+
 import h5py
 import numpy as np
 import pytest
@@ -96,6 +98,23 @@ def test_interpolation_at_negative_half_period():
     table = free_field(bem.Table(None, grid, np.arange(5) * 300., pos), c=300.)
     with pytest.warns(UserWarning, match="Interpolation can miss"):
         table.interpolate_frequencies([0, 150, 300])
+
+
+def test_reflected_elevation_sampling(device, tmp_path):
+    path = tmp_path / "coarse.h5"
+    grid = bem.direction_grid(np.arange(0, 360, 45), [0, 30, 60, 90])
+    solve(device, path, grid, rigid_plane_z=-.4, save_adjoint=True)
+    coarse = bem.load_table(path)
+    with pytest.warns(UserWarning, match="evaluate_directions"):
+        coarse.interpolate_directions(0, 15)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        coarse.interpolate_directions(10, 30)
+        coarse.select(freqs=[0, 1]).interpolate_directions(0, 15)
+    direct = tmp_path / "between.h5"
+    solve(device, direct, bem.direction_grid(0, 15), rigid_plane_z=-.4)
+    evaluated = bem.evaluate_directions(path, 0, 15)
+    np.testing.assert_allclose(bem.load_table(direct).p, evaluated.p, atol=1e-7)
 
 
 def test_plane_height_and_interpolation(device, tmp_path):
