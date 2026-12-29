@@ -381,8 +381,19 @@ class Table:
             If the frequencies do not form a uniform grid starting at zero,
             the sampling rate or taper is invalid, or a complex DC or Nyquist
             value would lose its imaginary part.
+
+        Warns
+        -----
+        UserWarning
+            If the table gives a sound speed and a direct arrival or a specular
+            reflection from the rigid plane falls outside the centred period.
+            The check excludes scattering by the body.
         """
         f, p = _pressure_grid(self)
+        if not np.any(f == 0):
+            raise ValueError("impulse responses require equally spaced frequencies starting "
+                             "at 0 Hz. Compute the missing frequencies with the same settings "
+                             "and combine the tables with join_frequencies.")
         if f.size < 2 or f[0] != 0 or (np.diff(f) <= 0).any():
             raise ValueError("expected increasing frequencies starting at 0 Hz")
         spacing = float(f[1])
@@ -414,6 +425,7 @@ class Table:
                 raise ValueError("complex pressure at the Nyquist frequency. Increase "
                                  "sample_rate or set taper_from to end the band at zero")
 
+        _warn_direct_delay(self, spacing)
         time = (np.arange(n) - n // 2) / rate
         response = np.empty((*p.shape[:2], n))
         for i, channel in enumerate(p):
@@ -889,6 +901,44 @@ def _ring_disagreement(alt, ref, scales):
         db, deg = np.percentile([level, phase], 95, axis=2)
         score[valid] = np.maximum.reduce((relative / scales[0], db / scales[1], deg / scales[2]))
     return score
+
+
+def _warn_direct_delay(table, spacing):
+    """Check geometric delays relative to the incident wave at the phase origin."""
+    speed = np.asarray(table.attrs.get("c_sound"))
+    if speed.ndim or speed.dtype.kind not in "iuf" or not np.isfinite(speed) or speed <= 0:
+        return
+    half = 0.5 / spacing
+    # The negative endpoint is included. Allow for rounding at both endpoints.
+    tol = 8 * np.spacing(half)
+    positions = np.asarray(table.positions, dtype=np.float64)
+    paths = [("direct arrival", positions)]
+    if "rigid_plane_z" in table.attrs:
+        image = positions.copy()
+        image[:, 2] = 2 * table.attrs["rigid_plane_z"] - positions[:, 2]
+        paths.append(("plane reflection", image))
+    if table.sources is None:
+        wave = np.asarray(table._wave_directions, dtype=np.float64)
+    else:
+        sources = np.asarray(table.sources, dtype=np.float64)
+        reference = np.linalg.norm(sources, axis=1)
+    for name, receivers in paths:
+        for i, x in enumerate(receivers):
+            if table.sources is None:
+                path = -(wave @ x)
+            else:
+                distance = np.linalg.norm(sources - x, axis=1)
+                # Rationalize the difference for distant sources.
+                path = (x @ x - 2 * (sources @ x)) / (distance + reference)
+            delay = path / speed
+            outside = (delay < -half - tol) | (delay >= half - tol)
+            if outside.any():
+                j = np.argmax(outside)
+                warnings.warn(f"The {name} at microphone {i + 1} from source {j + 1} "
+                              f"({delay[j] * 1000:.6g} ms relative to the origin) falls outside "
+                              f"the centred {2000 * half:.6g} ms period and wraps in time. "
+                              "Use a smaller frequency spacing.", stacklevel=3)
+                return
 
 
 def _pressure_grid(table):
