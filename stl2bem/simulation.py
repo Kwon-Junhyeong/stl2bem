@@ -10,8 +10,9 @@ import warnings
 
 import numpy as np
 
-from ._field import check_field_points
-from ._inputs import ReceiverError, TriangleLimitError, coordinates, frequencies, positive_count
+from ._field import check_field_points, warn_resolution
+from ._inputs import (ReceiverError, TriangleLimitError, check_source_distance, coordinates,
+                      frequencies, positive_count)
 from ._metadata import file_label
 from ._table_io import new_output
 from .analysis import Table, load_table
@@ -97,13 +98,19 @@ def _point_grid(distance, grid):
     return float(d) * grid
 
 
-def _source_mesh(mesh, sources, ratio, max_triangles, verbose):
+def _source_mesh(mesh, sources, ratio, max_triangles, verbose, field_mics):
     if ratio is None:
         return mesh
     if sources is None:
         raise ValueError("source_edge_ratio requires source_distance")
     from .prep import refine_mesh
 
+    if field_mics is not None:
+        points, inputs = microphone_positions(mesh, *field_mics)
+        with microphone_errors(inputs):
+            check_field_points(points, mesh.verts, mesh.tris, use_gpu=False)
+        check_source_distance(sources, points)
+        sources = np.vstack((sources, points))
     result = refine_mesh(mesh, sources=sources, source_edge_ratio=ratio,
                          max_triangles=max_triangles)
     if verbose:
@@ -114,7 +121,8 @@ def _source_mesh(mesh, sources, ratio, max_triangles, verbose):
 
 def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
                scale=None, allow_open=False, min_circle_segments=None, max_edge=None,
-               max_triangles=None, verbose=False, sources=None, source_edge_ratio=None):
+               max_triangles=None, verbose=False, sources=None, source_edge_ratio=None,
+               field_mics=None):
     """Apply the same unit and origin settings to STL and STEP input."""
     if units not in ("mm", "cm", "m", "auto"):
         raise ValueError("units must be 'mm', 'cm' or 'm'")
@@ -132,7 +140,7 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
         mesh = mesh_from_step(path, units=units, target_edge=target_edge,
                               recenter=recenter, exterior_only=exterior_only,
                               min_circle_segments=min_circle_segments, max_triangles=max_triangles)
-        mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose)
+        mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose, field_mics)
         if verbose:
             print_report(mesh, c=c, f_max=f_max)
             if min_circle_segments is not None:
@@ -159,7 +167,7 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
         mesh.info.update(n_input_triangles=count, edge_limit_m=limit)
         if verbose:
             print(f"  STL      : {count} triangles before subdivision")
-    mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose)
+    mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose, field_mics)
     if verbose:
         print_report(mesh, c=c, f_max=f_max)
     return mesh
@@ -266,8 +274,8 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
     ValueError
         If a microphone cannot be placed in the requested mode.
     """
-    if source_edge_ratio is not None and azimuths is None:
-        raise ValueError("source_edge_ratio requires azimuths and source_distance")
+    if (source_distance is not None or source_edge_ratio is not None) and azimuths is None:
+        raise ValueError("provide azimuths when checking point sources")
     if rigid_plane_z is not None and source_distance is not None:
         raise ValueError("rigid_plane_z requires plane waves")
     grid = direction_grid(0 if azimuths is None else azimuths, elevations)
@@ -276,7 +284,8 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
                       c=343., f_max=0., target_edge=target_edge,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
                       max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
-                      sources=sources)
+                      sources=sources,
+                      field_mics=(mics, mic_units) if receivers == "field" else None)
     points, inputs = microphone_positions(mesh, mics, mic_units)
     projections = []
     with microphone_errors(inputs):
@@ -291,6 +300,11 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
         height = plane_height(rigid_plane_z, surface_vertices(mesh.verts, mesh.tris),
                               grid, positions)
         plane_gap(mesh.verts, mesh.tris, height)
+    if sources is not None:
+        check_field_points(sources, mesh.verts, mesh.tris, use_gpu=False, name="point source")
+        check_source_distance(sources, positions)
+        if receivers == "field":
+            warn_resolution(positions, mesh.verts, mesh.tris, receiver=True)
     if receivers == "surface":
         projections = _locate_inputs(points, mesh, projections)
     else:
@@ -359,8 +373,9 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Point source distance from the phase reference in metres. The default is a plane wave.
     source_edge_ratio : float, optional
         Subdivide triangles until the longest edge is at most this multiple of
-        the distance to the nearest source. Requires source_distance. Smaller
-        ratios give finer meshes. Use max_triangles to limit the mesh size.
+        the distance to the nearest point source or field microphone. Requires
+        source_distance. Smaller ratios give finer meshes. Use max_triangles
+        to limit the mesh size.
     rigid_plane_z : float, optional
         Height of a rigid reflecting plane in metres after recentering. Leave an
         air gap below the body and all microphones. Requires nonnegative elevations,
@@ -445,7 +460,8 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
                       c=c, f_max=freqs.max(), target_edge=target_edge,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
                       max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
-                      sources=sources)
+                      sources=sources,
+                      field_mics=(mics, mic_units) if receivers == "field" else None)
     return _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist,
                        freqs, grid, np.size(azimuths), np.size(elevations), recenter,
                        source_distance, out=out, budget=budget, resume=resume,

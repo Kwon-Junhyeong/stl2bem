@@ -15,7 +15,7 @@ from .kernels import count_correction_pairs
 from ._metadata import file_error, file_label
 from .backend import Backend, BackendUnavailable
 from ._cost import krylov_limit
-from ._field import check_field_points
+from ._field import check_field_points, warn_resolution
 from ._inputs import (axis_value, check_source_distance, frequencies, material_table,
                       operator_frame, panel_integration, point_solve_precision,
                       surface_vertices, workspace_mb)
@@ -148,7 +148,8 @@ def build_parser():
                         "without it: plane waves (far field)")
     g.add_argument("--source_edge_ratio", type=float, metavar="R",
                    help="limit each triangle edge to R times the distance from the triangle "
-                        "to the nearest point source (requires --source_distance)")
+                        "to the nearest point source or field microphone "
+                        "(requires --source_distance)")
     g.add_argument("--rigid_plane_z", type=float, metavar="M",
                    help="height in metres of a rigid reflecting plane after recentering "
                         "(rigid body, plane waves from above, double precision)")
@@ -526,7 +527,9 @@ def _run(args):
                           exterior_only=args.exterior_only, target_edge=args.target_edge,
                           min_circle_segments=args.min_circle_segments, max_edge=args.max_edge,
                           max_triangles=args.max_triangles, verbose=True, sources=sources,
-                          source_edge_ratio=args.source_edge_ratio)
+                          source_edge_ratio=args.source_edge_ratio,
+                          field_mics=(args.mics, args.mic_units)
+                          if args.receivers == "field" else None)
     except (ImportError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from exc
     if mesh.info["edge_mean_m"] <= 0:
@@ -895,6 +898,8 @@ def _run(args):
                 check_field_points(sources, mesh.verts, mesh.tris, use_gpu=bk.gpu,
                                    name="point source")
                 check_source_distance(sources, positions)
+                if args.receivers == "field":
+                    warn_resolution(positions, mesh.verts, mesh.tris, receiver=True)
                 if args.solver != "iterative":
                     check_source_distance(sources, mesh.centroids, "centroids")
                 if use_chief:

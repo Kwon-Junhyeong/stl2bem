@@ -20,7 +20,7 @@ from .adjoint import _apply_rows, _prepare_rows, _restore_phase, _store_rows
 from ._cost import (PLANE_FIELD_BYTES, POINT_FIELD_BYTES, adjoint_capacity, estimate_cost,
                     forward_columns, gmres_tolerance, incident_columns, iterations_estimate,
                     krylov_limit, use_adjoint)
-from ._field import check_field_points, interior_coordinates
+from ._field import check_field_points, interior_coordinates, warn_resolution
 from ._inputs import (axis_value, bm_lengths, check_source_distance, coordinates, directions,
                       element_arrays, frequencies, material_table, operator_frame,
                       panel_integration, point_solve_precision, positive_count,
@@ -865,6 +865,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     source_peak = 0.
     if incidence == "point":
         check_source_distance(sources, positions)
+        if mode == "representation":
+            warn_resolution(positions, np.asarray(verts, np.float64), np.asarray(tris),
+                            receiver=True)
         edge = float(np.sqrt(2 * np.mean(areas)))
         peaks = check_source_distance(sources, centroids, "centroids", within=2 * edge, peaks=True)
         source_peak = float(peaks.max())

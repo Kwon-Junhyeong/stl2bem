@@ -49,8 +49,8 @@ def _near_surface(points, triangles, tol, clearance):
     return near
 
 
-def _warn_source_resolution(points, vertices, faces):
-    """Find the smallest source clearance relative to a local triangle edge."""
+def warn_resolution(points, vertices, faces, *, receiver=False):
+    """Find the smallest point clearance relative to a local triangle edge."""
     triangles = vertices[faces]
     edge = longest_edges(vertices, faces)
     limit = 1.
@@ -59,12 +59,12 @@ def _warn_source_resolution(points, vertices, faces):
         j = ratio.argmin()
         if ratio[j] < limit:
             limit = ratio[j]
-            source, gap, length = rows[j], distance[j], edge[cols[j]]
+            index, gap, length = rows[j], distance[j], edge[cols[j]]
     if limit < 1.:
-        warnings.warn(f"Point source {source + 1} is {1000 * gap:.4g} mm from a triangle "
-                      f"with a {1000 * length:.4g} mm edge. The incident pressure can vary "
-                      "sharply across the triangle. Refine the mesh near the source and "
-                      "check convergence.", RuntimeWarning, stacklevel=3)
+        label = "Field microphone" if receiver else "Point source"
+        warnings.warn(f"{label} {index + 1} is {1000 * gap:.4g} mm from a triangle "
+                      f"with a {1000 * length:.4g} mm edge. Refine the mesh near this point "
+                      "and check convergence.", RuntimeWarning, stacklevel=3)
 
 
 def _enclosed(points, verts, tris, use_gpu):
@@ -118,7 +118,7 @@ def check_field_points(points, verts, tris, *, use_gpu=True, name="receiver"):
                 raise ReceiverError(mask.argmax(), reason)
             raise ValueError(f"{name} {mask.argmax() + 1} {reason}")
     if name == "point source":
-        _warn_source_resolution(points, np.asarray(verts, np.float64), np.asarray(tris))
+        warn_resolution(points, np.asarray(verts, np.float64), np.asarray(tris))
 
 
 def interior_coordinates(points, verts, tris, dtype, *, use_gpu=True, origin=None):
