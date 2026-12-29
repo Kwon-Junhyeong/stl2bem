@@ -315,6 +315,23 @@ def test_ambiguous_rounded_ranges(tmp_path, elevations):
         t.response(1000, 2, distance=2.1)
 
 
+@pytest.mark.parametrize("first", [False, True])
+def test_join_keeps_requested_point_source_ranges(first):
+    grid = direction_grid(np.arange(0, 360, 45))
+    base = Table(None, grid, np.arange(4) * 500., np.array([[.05, 0., 0.]]))
+    radius = float(np.float32(.1))
+    model = free_field(base, source_distance=radius)
+    lo = model.select(freqs=slice(2))
+    hi = model.select(freqs=slice(2, None))
+    (hi if first else lo).attrs.pop("explicit_ranges")
+    joined = join_frequencies(lo, hi)
+    for table in (model, joined, joined.select(doa=[0, 1])):
+        with pytest.raises(ValueError, match="absent"):
+            table.azimuth_rms(distance=.1)
+    np.testing.assert_allclose(joined.azimuth_rms(distance=radius),
+                               model.azimuth_rms(distance=radius))
+
+
 def test_level_and_duplicate_frequencies():
     p = np.array([[[0, 1j, 1j]], [[1j, 3+4j, 3+4j]]])
     t = Table(p, direction_grid(0), np.array([0, 500, 500]), np.zeros((2, 3)))

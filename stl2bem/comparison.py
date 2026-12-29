@@ -369,6 +369,8 @@ def join_frequencies(*tables):
                 "rigid_plane_z")
         attrs = {k: first.attrs[k] for k in keys if k in first.attrs}
         attrs["incidence"] = incidence
+        if incidence == "point" and any(t.attrs.get("explicit_ranges") for t, _ in opened):
+            attrs["explicit_ranges"] = True
         if any(table._frequency_interpolated for table, _ in opened):
             attrs["frequency_interpolated"] = True
             gap = max(table.attrs.get("interpolation_spacing_hz", 0.) for table, _ in opened)
