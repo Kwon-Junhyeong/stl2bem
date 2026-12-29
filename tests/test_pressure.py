@@ -886,6 +886,33 @@ def test_nearfield(tmp_path, mesh, monkeypatch):
         solve(mesh, path, nearfield=field)
 
 
+def test_nearfield_preview(mesh, tmp_path, monkeypatch):
+    path = tmp_path / "p.h5"
+    solve(mesh, path)
+    stored = iterative.NearField(mesh)
+    with monkeypatch.context() as check:
+        check.setattr(iterative, "nearfield_pairs", lambda *a: pytest.fail("stored pair list"))
+        summary = iterative.NearField(mesh, store_pairs=False)
+        assert summary.nnz == stored.nnz
+        assert summary.thin_fraction == stored.thin_fraction
+        solve(mesh, path, resume="check")
+        solve(mesh, path, resume="check", nearfield=summary)
+        solve(mesh, path, resume=True, nearfield=summary)
+    new = tmp_path / "new.h5"
+    solve(mesh, new, nearfield=summary)
+    np.testing.assert_array_equal(load_table(path).p, load_table(new).p)
+
+
+def test_nearfield_count_repeated_points():
+    centers = np.array([[0., 0., 0.], [0., 0., 0.], [1., 0., 0.], [2., 0., 0.]])
+    normals = np.array([[-1., 0., 0.], [0., 1., 0.], [1., 0., 0.], [1., 0., 0.]])
+    for radius in (0., np.nextafter(1., 0.), 1., 2.):
+        pairs = iterative.nearfield_pairs(centers, radius)
+        nnz, thin = iterative._nearfield_stats(centers, normals, radius)
+        assert nnz == len(centers) + len(pairs[0])
+        assert thin == iterative.thin_fraction(normals, centers, pairs)
+
+
 def test_estimate():
     args = (1000, 3, 32, 2, 4, 32)
     kw = dict(solver="iterative", itemsize=16)
@@ -947,3 +974,4 @@ def test_thin_wall_blocks():
     behind = ((centers[cols] - centers[rows]) * normals[rows]).sum(1) < 0
     expected = len(np.unique(rows[opposite & behind])) / len(centers)
     assert iterative.thin_fraction(normals, centers, (rows, cols)) == expected
+    assert iterative._nearfield_stats(centers, normals, .8) == (len(centers) + len(rows), expected)
