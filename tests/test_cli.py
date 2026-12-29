@@ -246,3 +246,20 @@ def test_mixed_preview_matches_actual_constraints(tmp_path, capsys):
             assert list(f["direct_method"]) == expected
         main([*args, "--solve_per", "direction", "--dry_run"])
         assert "LU refinement 0, QR refinement 0, double precision 2" in capsys.readouterr().out
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_source_clearance(tmp_path, dry):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    from stl2bem.shapes import box
+
+    v, t = box(.2, .2, .2, 2)
+    model = tmp_path / "cube.stl"
+    write_stl(model, v[t])
+    args = ["--stl", str(model), "--units", "m", "--backend", "numpy", "--no_chief",
+            "--source_distance", ".101", "--azimuths", "0", "--frequencies", "100", "300",
+            "--out", str(tmp_path)]
+    with pytest.warns(RuntimeWarning, match="Point source 1 is 1 mm") as notices:
+        main(args + (["--dry_run"] if dry else []))
+    assert len(notices) == 1
+    assert bool(list(tmp_path.glob("*.h5"))) != dry

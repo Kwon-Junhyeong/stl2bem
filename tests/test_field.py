@@ -33,6 +33,19 @@ def test_field_point_rejected_before_writing(cube, point, reason, source, tmp_pa
     assert not path.exists()
 
 
+@pytest.mark.parametrize("axis", [[1, 0, 0], [1, 1, 0], [1, 1, 1]])
+def test_source_clearance_at_faces_edges_and_vertices(cube, axis, tmp_path):
+    m = cube
+    u = np.asarray(axis)
+    source = .1 * u + .001 * u / np.linalg.norm(u)
+    message = r"Point source 2 is 1 mm from a triangle with a 282.8 mm edge"
+    with pytest.warns(RuntimeWarning, match=message) as notices:
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [0., 300.], None,
+                    tmp_path / "sources.h5", sources=[[1., 0, 0], source],
+                    receivers=[[.4, .3, .2]], backend="numpy", use_chief=False, verbose=False)
+    assert len(notices) == 1
+
+
 def test_sealed_cavity(cube):
     verts = np.vstack((cube.verts, 0.8 * cube.verts))
     tris = np.vstack((cube.tris, cube.tris[:, ::-1] + len(cube.verts)))
