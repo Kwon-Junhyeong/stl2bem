@@ -8,7 +8,7 @@ import warnings
 import h5py
 import numpy as np
 
-from ._inputs import coordinates, positive_count
+from ._inputs import axis_value, coordinates, positive_count
 from ._table_io import (krylov_failure, pressure_axes, previous_precision_notice,
                         warn_unverified_solve)
 from .backend import Backend
@@ -270,7 +270,7 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
             detail = krylov_failure(f, index)
             message = "the selected band contains incomplete frequencies"
             if detail:
-                message += f" at {hz[index]:g} Hz. {detail}"
+                message += f" at {axis_value(hz[index])} Hz. {detail}"
             raise ValueError(message)
         warn_unverified_solve(f, ids)
         try:
@@ -318,7 +318,7 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
                 continue
             a = rows[index]
             if not np.isfinite(a).all():
-                raise ValueError(f"invalid adjoint rows at {hz[index]:g} Hz")
+                raise ValueError(f"invalid adjoint rows at {axis_value(hz[index])} Hz")
             w = bk.asarray(a, dtype=dtype)
             k = 2 * np.pi * hz[index] / c
             _, bm_normals = _bm_terms(k, lengths, normals, xp)
@@ -336,5 +336,6 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
             if origin is not None:
                 _restore_phase(p[:, :, 0], k, grid, origin)
             if not np.isfinite(p).all():
-                raise ValueError(f"non-finite pressure from saved adjoint rows at {hz[index]:g} Hz")
+                raise ValueError("non-finite pressure from saved adjoint rows at "
+                                 f"{axis_value(hz[index])} Hz")
             yield selected, table

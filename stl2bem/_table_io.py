@@ -11,7 +11,7 @@ import warnings
 import numpy as np
 
 from .backend import REFINEMENT_STEPS, REFINEMENT_TOL
-from ._inputs import coordinates, directions, frequencies, source_positions
+from ._inputs import axis_value, coordinates, directions, frequencies, source_positions
 from ._metadata import file_label, table_attribute
 
 ROW_TOL = 1e-5
@@ -897,7 +897,7 @@ def write_frequency(table, index, pressure, stats=None):
     """Store one frequency, including convergence and pressure checks when applicable."""
     complete = np.isfinite(pressure).all()
     if stats is None and not complete:
-        raise FloatingPointError(f"non-finite pressure at {table['freqs'][index]:g} Hz")
+        raise FloatingPointError(f"non-finite pressure at {axis_value(table['freqs'][index])} Hz")
     table["p"][:, :, index] = pressure
     if stats is not None:
         for key in ("iterations", "residual", "products", "converged", "krylov", "chief_residual"):

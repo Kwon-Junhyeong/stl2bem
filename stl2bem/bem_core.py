@@ -21,10 +21,10 @@ from ._cost import (PLANE_FIELD_BYTES, POINT_FIELD_BYTES, adjoint_capacity, esti
                     forward_columns, gmres_tolerance, incident_columns, iterations_estimate,
                     krylov_limit, use_adjoint)
 from ._field import check_field_points, interior_coordinates
-from ._inputs import (bm_lengths, check_source_distance, coordinates, directions, element_arrays,
-                      frequencies, material_table, operator_frame, panel_integration,
-                      point_solve_precision, positive_count, source_positions, surface_vertices,
-                      unit_directions, workspace_mb)
+from ._inputs import (axis_value, bm_lengths, check_source_distance, coordinates, directions,
+                      element_arrays, frequencies, material_table, operator_frame,
+                      panel_integration, point_solve_precision, positive_count,
+                      source_positions, surface_vertices, unit_directions, workspace_mb)
 from ._metadata import file_label
 from ._table_io import (CONVENTION, NORMAL_TOL, ROW_TOL, check_previous_solve, create_table,
                         krylov_failure, rebuilt_matrices, resume_table, setup_fingerprint,
@@ -79,7 +79,7 @@ class TimeLimitReached(TimeoutError):
         self.elapsed = float(elapsed)
         message = (f"Time limit reached after {elapsed:.3g} s. "
                    f"{completed} complete ({reused} reused), {failed} failed, "
-                   f"{pending} pending. Paused before {freq:g} Hz.")
+                   f"{pending} pending. Paused before {axis_value(freq)} Hz.")
         if completed == reused and not failed:
             message += " Preparation used the entire time allowance. Increase the time limit."
         if not opened:
@@ -106,7 +106,8 @@ class FrequencyLimitReached(RuntimeError):
         self.pending = int(pending)
         self.next_frequency = float(freq)
         super().__init__(f"Frequency limit reached. {completed} complete ({reused} reused), "
-                         f"{failed} failed, {pending} pending. Paused before {freq:g} Hz.")
+                         f"{failed} failed, {pending} pending. "
+                         f"Paused before {axis_value(freq)} Hz.")
 
 
 class _SolveBudget:
@@ -1493,22 +1494,23 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 failure = "" if stats["converged"] else krylov_failure(f, i)
                 if (not warned_precision and failure and precision == "single"
                         and stats["iterations"] == 0):
-                    warnings.warn(f"{freq:g} Hz. {failure}", RuntimeWarning, stacklevel=2)
+                    warnings.warn(f"{axis_value(freq)} Hz. {failure}", RuntimeWarning, stacklevel=2)
                     warned_precision = True
                 if check_pressure and verbose and stats["pressure_ratio"] > 1:
-                    tqdm.write(f"          {freq:.1f} Hz failed the pressure check "
+                    tqdm.write(f"          {axis_value(freq)} Hz failed the pressure check "
                                f"(maximum ratio {stats['pressure_ratio']:.3g})")
                 if verbose and stats.get("row_residual", 0.) > ROW_TOL:
-                    tqdm.write(f"          {freq:.1f} Hz failed the receiver row check "
+                    tqdm.write(f"          {axis_value(freq)} Hz failed the receiver row check "
                                f"(relative residual {stats['row_residual']:.3g})")
                 bk.free()
                 if verbose:
                     it.set_postfix(krylov=stats["krylov"], iterations=stats["iterations"],
                                    residual=f"{stats['residual']:.1e}")
                     if failure:
-                        tqdm.write(f"          {freq:.1f} Hz. {failure}")
+                        tqdm.write(f"          {axis_value(freq)} Hz. {failure}")
                     elif not stats["converged"]:
-                        tqdm.write(f"          warning: {freq:.1f} Hz did not reach tol={tol:g} in "
+                        tqdm.write(f"          warning: {axis_value(freq)} Hz "
+                                   f"did not reach tol={tol:g} in "
                                    f"{maxiter} iterations (residual {stats['residual']:.1e})")
                 continue
             method, steps, ratio = "double", -1, np.nan

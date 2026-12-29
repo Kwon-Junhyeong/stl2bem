@@ -7,8 +7,9 @@ import warnings
 import h5py
 import numpy as np
 
-from ._inputs import (check_separation, check_source_distance, coordinates, directions,
-                      elevation_groups, frequencies, positive_count, unit_directions)
+from ._inputs import (axis_value, check_separation, check_source_distance, coordinates,
+                      directions, elevation_groups, frequencies, positive_count,
+                      unit_directions)
 from ._table_io import (frequency_status, krylov_failure, precision_failure, pressure_axes,
                         previous_precision_notice, read_pressure, warn_unverified_solve)
 from .bem_core import direction_grid
@@ -109,8 +110,8 @@ class Table:
         f = np.flatnonzero(_band_mask(self.freqs, (hz, hz)))
         if not f.size:
             nearest = self.freqs[np.argmin(abs(self.freqs.astype(np.float64) - hz))]
-            raise ValueError(f"{_lookup_value(hz)} Hz is absent. "
-                             f"Nearest frequency: {_lookup_value(nearest)} Hz")
+            raise ValueError(f"{axis_value(hz)} Hz is absent. "
+                             f"Nearest frequency: {axis_value(nearest)} Hz")
         result = self.p[:, d[0], f[0]]
         if d.size > 1 or f.size > 1:
             _check_duplicates(self.p[:, d[:, None], f], result[:, None, None])
@@ -182,8 +183,8 @@ class Table:
         if not d.size:
             nearest = np.argmin(angle_between(self.doa, direction))
             a, e = self.az_el
-            requested = f"({_lookup_value(az)}, {_lookup_value(el)})"
-            closest = f"({_lookup_value(a[nearest])}, {_lookup_value(e[nearest])})"
+            requested = f"({axis_value(az)}, {axis_value(el)})"
+            closest = f"({axis_value(a[nearest])}, {axis_value(e[nearest])})"
             raise ValueError(f"{requested} deg is absent. Nearest direction: {closest} deg")
         if self.sources is not None:
             if distance is not None:
@@ -237,7 +238,8 @@ class Table:
             raise ValueError("interpolation requires at least four increasing frequencies")
         target = frequencies(np.atleast_1d(freqs))
         if target.min() < f[0] or target.max() > f[-1]:
-            raise ValueError(f"requested frequencies must be within {f[0]:g} to {f[-1]:g} Hz")
+            raise ValueError("requested frequencies must be within "
+                             f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
 
         result = np.empty((*p.shape[:2], target.size), dtype=np.complex128)
         index = np.searchsorted(f, target)
@@ -334,7 +336,8 @@ class Table:
             raise ValueError(f"frequency checks require at least {minimum} increasing samples")
         candidates = np.unique(frequencies(np.atleast_1d(freqs)))
         if candidates[0] < f[0] or candidates[-1] > f[-1]:
-            raise ValueError(f"requested frequencies must be within {f[0]:g} to {f[-1]:g} Hz")
+            raise ValueError("requested frequencies must be within "
+                             f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
         candidates = np.setdiff1d(candidates, f, assume_unique=True)
         if not candidates.size:
             return candidates
@@ -898,11 +901,6 @@ def _pressure_grid(table):
     return f, p
 
 
-def _lookup_value(value):
-    """Keep distinct coordinates distinguishable in a failed lookup."""
-    return str(float(value)).removesuffix(".0")
-
-
 def _scalar(value, name):
     x = np.asarray(value)
     if x.ndim or x.dtype.kind not in "iuf" or not np.isfinite(x):
@@ -921,8 +919,8 @@ def _ring_indices(grid, sources, elevation, distance, *, explicit=False):
     match = np.flatnonzero(abs(levels - el) <= np.degrees(np.finfo(np.float32).eps))
     if not match.size:
         nearest = levels[np.argmin(abs(levels - el))]
-        raise ValueError(f"{_lookup_value(el)} deg is absent. "
-                         f"Nearest elevation: {_lookup_value(nearest)} deg")
+        raise ValueError(f"{axis_value(el)} deg is absent. "
+                         f"Nearest elevation: {axis_value(nearest)} deg")
     if match.size != 1:
         raise ValueError(f"multiple elevations match {el:g} deg")
     indices = np.flatnonzero(groups == match[0])
@@ -1074,8 +1072,8 @@ def _source_indices(sources, indices, distance, *, direction=None, explicit=Fals
         return indices
     if not same.any():
         nearest = radii[np.argmin(abs(radii - distance))]
-        raise ValueError(f"{_lookup_value(distance)} m is absent. "
-                         f"Nearest distance: {_lookup_value(nearest)} m")
+        raise ValueError(f"{axis_value(distance)} m is absent. "
+                         f"Nearest distance: {axis_value(nearest)} m")
     return indices[same]
 
 
@@ -1171,19 +1169,21 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
             if failed[f_idx].any():
                 hz = freqs[f_idx[failed[f_idx]][0]]
                 if "direct_method" in f:
-                    raise ValueError(f"invalid refinement record at {hz:g} Hz. "
+                    raise ValueError(f"invalid refinement record at {axis_value(hz)} Hz. "
                                      "Resume the calculation or select a completed band.")
                 index = f_idx[failed[f_idx]][0]
                 detail = krylov_failure(f, index)
                 if precision_failure(f, index):
-                    raise ValueError(f"incomplete iterative result at {hz:g} Hz. {detail}")
+                    raise ValueError(f"incomplete iterative result at {axis_value(hz)} Hz. "
+                                     f"{detail}")
                 detail = detail or "Increase the iteration limit or select a converged band."
-                raise ValueError(f"iterative solver did not converge at {hz:g} Hz. {detail}")
+                raise ValueError(f"iterative solver did not converge at {axis_value(hz)} Hz. "
+                                 f"{detail}")
             if mismatch[f_idx].any():
                 hz = freqs[f_idx[mismatch[f_idx]][0]]
-                raise ValueError(f"pressure check incomplete or failed at {hz:g} Hz")
+                raise ValueError(f"pressure check incomplete or failed at {axis_value(hz)} Hz")
             hz = freqs[f_idx[~done[f_idx]][0]]
-            raise ValueError(f"incomplete table at {hz:g} Hz. Resume the calculation "
+            raise ValueError(f"incomplete table at {axis_value(hz)} Hz. Resume the calculation "
                              "or select a completed band.")
         warn_unverified_solve(f, f_idx)
         p = read_pressure(f["p"], r_idx, d_idx, f_idx)

@@ -16,8 +16,9 @@ from ._metadata import file_error, file_label
 from .backend import Backend, BackendUnavailable
 from ._cost import krylov_limit
 from ._field import check_field_points
-from ._inputs import (check_source_distance, frequencies, material_table, operator_frame,
-                      panel_integration, point_solve_precision, surface_vertices, workspace_mb)
+from ._inputs import (axis_value, check_source_distance, frequencies, material_table,
+                      operator_frame, panel_integration, point_solve_precision,
+                      surface_vertices, workspace_mb)
 from ._table_io import frequency_status, krylov_failure, new_output, precision_failure
 from .bem_core import (_SolveBudget, _format_size, FrequencyLimitReached, TimeLimitReached,
                        direction_grid, estimate_cost, solve_table, write_free_field)
@@ -536,9 +537,10 @@ def _run(args):
           + (f", point sources at {args.source_distance:g} m" if sources is not None
              else ", plane waves"))
     if args.frequencies is not None and len(freqs) <= 8:
-        print("  freq     : " + ", ".join(f"{f:g}" for f in freqs) + " Hz")
+        print("  freq     : " + ", ".join(axis_value(f) for f in freqs) + " Hz")
     else:
-        print(f"  freq     : {len(freqs)} frequencies ({freqs[0]:g} to {f_max:g} Hz)")
+        print(f"  freq     : {len(freqs)} frequencies "
+              f"({axis_value(freqs[0])} to {axis_value(f_max)} Hz)")
     print(f"  lambda/6 : ~{valid_up_to_hz(mesh, args.c_sound):.0f} Hz "
           f"(guideline based on the longest edge)")
     used = surface_vertices(mesh.verts, mesh.tris)
@@ -566,7 +568,7 @@ def _run(args):
               "single precision products")
     if f_max:
         d_far = 2 * size ** 2 * f_max / args.c_sound
-        print(f"  far field: 2D^2/lambda = {d_far:.2f} m at {f_max:g} Hz "
+        print(f"  far field: 2D^2/lambda = {d_far:.2f} m at {axis_value(f_max)} Hz "
               f"(D = {size * 100:.1f} cm, largest dimension)")
 
     cutoff = None
@@ -904,7 +906,7 @@ def _run(args):
         remaining = np.flatnonzero(result != "complete")
         if remaining.size:
             i = remaining[0]
-            print(f"             next frequency {freqs[i]:g} Hz ({result[i]})")
+            print(f"             next frequency {axis_value(freqs[i])} Hz ({result[i]})")
         if "recheck" in labels:
             print("             repeat frequencies missing solver checks")
         print("\n[dry_run] Settings match. Pressure values are checked on resume.")
@@ -917,14 +919,15 @@ def _run(args):
             if args.check_pressure and failed.size:
                 mismatch = np.flatnonzero(bad_ratio & ~unconverged)
                 if mismatch.size:
-                    raise SystemExit(f"Pressure check failed at {freqs[mismatch[0]]:g} Hz. "
+                    raise SystemExit("Pressure check failed at "
+                                     f"{axis_value(freqs[mismatch[0]])} Hz. "
                                      "Check the result with the direct solver in a new file.")
             if failed.size:
                 detail = krylov_failure(f, failed[0], cli=True)
                 message = ("Incomplete iterative result" if precision_failure(f, failed[0])
                            else "Iterative solver did not converge")
                 detail = detail or "Retry with --resume and a higher --maxiter."
-                raise SystemExit(f"{message} at {freqs[failed[0]]:g} Hz "
+                raise SystemExit(f"{message} at {axis_value(freqs[failed[0]])} Hz "
                                  f"({failed.size} of {len(freqs)} frequencies incomplete). "
                                  f"{detail}")
 
@@ -947,7 +950,7 @@ def _run(args):
     print(f"done ({time.perf_counter() - t0:.1f} s)")
     if args.frequencies is not None:
         print(f'  From the output directory, run stl2bem inspect "{file_label(out_path)}" '
-              f'--frequency {freqs[-1]:g}')
+              f'--frequency {axis_value(freqs[-1])}')
     return 0
 
 

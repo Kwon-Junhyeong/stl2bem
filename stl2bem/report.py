@@ -12,7 +12,7 @@ from typing import NamedTuple
 import h5py
 import numpy as np
 
-from ._inputs import coordinates, directions, frequencies
+from ._inputs import axis_value, coordinates, directions, frequencies
 from ._metadata import file_error, file_label
 from ._table_io import (frequency_labels, frequency_status, new_output, pressure_axes,
                         previous_precision_notice, previous_solves, read_pressure,
@@ -24,9 +24,11 @@ from .bem_core import _format_size, _frequency_times, direction_grid
 _PREVIEW = 12
 
 
-def _span(values):
+def _span(values, *, exact=False):
     """Format a single coordinate or an axis range."""
     lo, hi = values.min(), values.max()
+    if exact:
+        return axis_value(lo) if lo == hi else f"{axis_value(lo)} to {axis_value(hi)}"
     return f"{lo:g}" if lo == hi else f"{lo:g} to {hi:g}"
 
 
@@ -105,10 +107,10 @@ def _solve_time(f, hz, selected, *, estimate=False):
     values = seconds[measured]
     slowest = hz[measured][values.argmax()]
     if values.size == 1:
-        print(f"Solve time: {values[0]:.3g} s at {slowest:g} Hz")
+        print(f"Solve time: {values[0]:.3g} s at {axis_value(slowest)} Hz")
     else:
         print(f"Solve times ({values.size} frequencies): median {np.median(values):.3g} s, "
-              f"slowest {slowest:g} Hz ({values.max():.3g} s)")
+              f"slowest {axis_value(slowest)} Hz ({values.max():.3g} s)")
     if estimate and (remaining := _remaining_seconds(f, hz, selected, seconds)) is not None:
         note = ". Retries can add time" if "direct_method" in f else ""
         scope = "excluding setup and file writes"
@@ -189,7 +191,7 @@ def _summary(path):
         print(f"File size: {_format_size(path.stat().st_size)}")
         if f.attrs.get("save_adjoint") and "adjoint/rows" in f:
             print("Adjoint rows saved for additional plane-wave directions")
-        print(f"Frequencies: {_span(hz)} Hz, {done.sum()}/{len(hz)} complete")
+        print(f"Frequencies: {_span(hz, exact=True)} Hz, {done.sum()}/{len(hz)} complete")
         if notice := _interior_notice(f.attrs.get("interior_bound_hz"), hz):
             print(notice)
         if attempts.any():
@@ -198,7 +200,8 @@ def _summary(path):
             first = remaining[0]
             label = "First on resume" if "setup_sha256" in f.attrs else "First incomplete"
             retry = " (retry)" if attempts[first] else ""
-            print(f"Pending: {remaining.size - attempts.sum()}. {label}: {hz[first]:g} Hz{retry}")
+            print(f"Pending: {remaining.size - attempts.sum()}. "
+                  f"{label}: {axis_value(hz[first])} Hz{retry}")
         _solve_time(f, hz, done, estimate=remaining.size and not attempts.any())
     x, y, z = grid.T
     az = _azimuths(np.degrees(np.arctan2(y, x)) % 360)
@@ -354,7 +357,8 @@ def _spectrum(args):
         if not 1 <= mic <= len(pos):
             raise ValueError(f"choose a microphone number from 1 to {len(pos)}")
         if not done.all():
-            raise ValueError(f"incomplete table at {hz[~done][0]:g} Hz. Resume the calculation "
+            raise ValueError(f"incomplete table at {axis_value(hz[~done][0])} Hz. "
+                             "Resume the calculation "
                              "before requesting a spectrum.")
         indices = _ring_indices(grid, sources, args.elevation, args.distance)
         _warn_previous(f, hz, pos[mic - 1:mic], None if sources is None else sources[indices])
@@ -387,7 +391,7 @@ def _spectrum(args):
     print("RMS over azimuth relative to the incident pressure at the origin.")
     for name, i in (("Maximum", order[rms[order].argmax()]),
                     ("Minimum", order[rms[order].argmin()])):
-        print(f"{name} on the sampled grid: {rms[i]:.6g} at {hz[i]:g} Hz")
+        print(f"{name} on the sampled grid: {rms[i]:.6g} at {axis_value(hz[i])} Hz")
     print("          Hz        RMS    Level (dB)")
     for i in order[:_PREVIEW]:
         print(f"{hz[i]:12.7g} {rms[i]:10.6g} {levels[i]:13.5f}")
@@ -494,8 +498,9 @@ def _export_csv(table, path, angles, *, original_microphones=False, ring=False):
             hz, grid, pos, sources, done = pressure_axes(f)
             if not done.all():
                 missing = hz[~done].min()
-                raise ValueError(f"incomplete table at {missing:g} Hz. Resume the calculation "
-                                 "or use --frequency to export a completed frequency.")
+                raise ValueError(f"incomplete table at {axis_value(missing)} Hz. "
+                                 "Resume the calculation or use --frequency "
+                                 "to export a completed frequency.")
             pressure = f["p"]
             _warn_previous(f, hz, pos, sources)
 
@@ -548,7 +553,7 @@ def _write_tables(path, tables, angles, original=None):
         for table in tables:
             freq = table.freqs[0]
             if not np.isfinite(table.p).all():
-                raise ValueError(f"non-finite pressure at {freq:g} Hz")
+                raise ValueError(f"non-finite pressure at {axis_value(freq)} Hz")
             if previous is not None and previous.freqs[0] == freq:
                 if not np.array_equal(previous.p, table.p):
                     raise ValueError("duplicate frequency entries disagree")
@@ -577,7 +582,7 @@ def _show(args):
     with output as writer:
         if writer is None:
             selected = islice(selected, _PREVIEW)
-        print(f"{file_label(args.table)}: {table.freqs[0]:g} Hz")
+        print(f"{file_label(args.table)}: {axis_value(table.freqs[0])} Hz")
         with h5py.File(args.table, "r") as f:
             hz = f["freqs"][:]
             selected_hz = hz == table.freqs[0]
@@ -597,7 +602,7 @@ def _show(args):
                 writer.writerow(row)
             if index < _PREVIEW:
                 mic, _, az, el, distance, magnitude, level, phase, real, imag = row
-                radius = "-" if distance is None else f"{distance:.6g}"
+                radius = "-" if distance is None else f"{distance:g}"
                 angle = "-" if phase is None else f"{phase:.3f}"
                 print(f"{mic:5d} {az:8.3f} {el:8.3f} {radius:>10} {magnitude:11.6g}"
                       f" {level:11.4f} {angle:>9} {real:12.6g} {imag:12.6g}")

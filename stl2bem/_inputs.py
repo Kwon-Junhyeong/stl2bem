@@ -348,6 +348,11 @@ def check_separation(distances, radii, name="receivers"):
         raise ValueError(f"point sources must not coincide with {name}")
 
 
+def axis_value(value):
+    """Format an axis value without rounding it to an adjacent sample."""
+    return str(float(value)).removesuffix(".0")
+
+
 def frequencies(freqs, c=343.0):
     """Validate the real frequency grid and wave speed before opening the output."""
     f = np.asarray(freqs)
