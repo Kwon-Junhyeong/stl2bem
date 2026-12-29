@@ -10,11 +10,18 @@
   positions for STL and STEP models before a solve.
 - `Table.spectrum` returns complex responses at all stored frequencies
   for one source direction.
+- `free_field` accepts source distances for a new direction grid.
+- `write_sofa` can export impulse responses in GeneralFIR format.
+- `frequency_workers` sets the number of concurrent CPU factorizations
+  for rigid plane waves in double precision.
 
 ### Changed
 
 - The NumPy direct solver can reuse boundary geometry across frequencies.
   See [complete table timings](docs/validation.md#complete-microphone-tables).
+- The GPU can solve for receiver rows with a small number of CHIEF
+  points using LU and a row correction. It retries with QR if checks fail.
+- The SOFA conversion command requires `--overwrite` to replace a file.
 - `simulate` warns about ties between distinct surface projections.
   `doa_error` warns when microphone positions match in a different order.
 - The array example compares two meshes and two sets of frequencies.
