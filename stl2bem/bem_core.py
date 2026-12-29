@@ -834,7 +834,6 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         peaks = check_source_distance(sources, centroids, "centroids", within=2 * edge, peaks=True)
         source_peak = float(peaks.max())
         close_sources = peaks > 0
-        near_sources = np.count_nonzero(close_sources)
         if use_chief:
             check_source_distance(sources, chief_points, "CHIEF points")
         if iterative:
@@ -1031,9 +1030,6 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         lengths = bk.asarray(lengths, dtype=np.float64)
     doa_g = bk.asarray(doa_grid, dtype=rdt) if incidence == "plane" else None
     src_g = bk.asarray(sources, dtype=np.float64) if incidence == "point" else None
-    if incidence == "point" and verbose and near_sources:
-        print(f"          warning: {near_sources} point source(s) within {2 * edge:g} m "
-              "of an element centroid. Check mesh resolution near these sources.")
 
     receiver_doa = doa_g
     if incidence == "plane" and (mode == "representation" or wide_phase) and rdt == np.float32:

@@ -63,9 +63,14 @@ def _affected_shell(tris, affected):
     return bool(np.any(100 * np.bincount(labels[affected], minlength=len(total)) >= total))
 
 
-def _triangle_sizes(verts, tris, areas):
-    longest = np.maximum.reduce([
+def longest_edges(verts, tris):
+    """Length of the longest edge of each triangle."""
+    return np.maximum.reduce([
         np.linalg.norm(verts[tris[:, i]] - verts[tris[:, i - 1]], axis=1) for i in range(3)])
+
+
+def _triangle_sizes(verts, tris, areas):
+    longest = longest_edges(verts, tris)
     # The centroid rule can supply three copies of the same point.
     heights = np.divide(2 * areas, longest, out=np.full_like(longest, np.inf), where=longest > 0)
     return longest, heights
