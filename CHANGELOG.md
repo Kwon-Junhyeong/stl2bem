@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-30
+
+### Added
+
+- `rigid_plane_z` includes reflections between a rigid body and a plane
+  below it. The body and microphones must be clear of the plane.
+- `source_edge_ratio` refines triangles near point sources and, in field
+  mode, near the microphones.
+- `fuse_touching=True` joins STEP solids that share a face.
+- `compare_recordings` compares synchronized spectra with a response
+  table, allowing for channel order and an unknown source spectrum.
+- `doa_error` can report the best alternative direction at least
+  `min_separation` degrees from the estimate.
+- `interpolate_frequencies` can correct a rational fit with a spline.
+  `suggest_frequency_checks` accepts a second fit order for comparison.
+- `cpu_band_threads` enables C++ assembly across frequencies for rigid
+  bodies in free space. It requires a source build with `STL2BEM_BUILD_BAND=1`.
+
+### Changed
+
+- `simulate_vented` solves for cavity and port flow with the exterior
+  radiation load. Pressures can change near resonances for the same input.
+- `simulate` and `inspect_microphones` warn when microphones project to
+  the same point. They reject microphones on sealed inner walls.
+- `Table.impulse_response` warns when a direct or reflected arrival
+  falls outside the time window.
+- `write_sofa` exports spectra and impulse responses in blocks.
+  Pressure tables use less HDF5 padding on large direction grids.
+
+### Fixed
+
+- Corrected solid angles on thin triangles and near edges. This can
+  change pressures from the same mesh.
+- Fixed changes in the port mesh when translating a housing.
+- `doa_error` accounts for directions that become indistinguishable
+  at the precision of the stored table.
+- `join_frequencies` preserves explicit point source distances.
+- Fixed memory estimates for partial sweeps and solver checks when
+  resuming a pressure table.
+
 ## 0.10.0 - 2026-12-29
 
 ### Added

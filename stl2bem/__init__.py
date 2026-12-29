@@ -18,7 +18,7 @@ from .step import mesh_from_step
 from .stl_io import Mesh, build_mesh, mesh_from_arrays, read_stl, write_stl
 from .vented import simulate_vented
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
     "refine_frequencies", "RefinementResult",
