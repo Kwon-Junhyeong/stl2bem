@@ -514,7 +514,51 @@ def test_rational_fit_guards():
         table.interpolate_frequencies(4., rational_order=2)
 
 
-def test_frequency_checks(monkeypatch):
+def test_rational_spline_continuity(monkeypatch):
+    from stl2bem import analysis
+
+    f = np.array([300., 310., 322., 340., 353., 360., 375., 390.])
+    phase = np.arange(1, 7).reshape(2, 3, 1)
+    p = np.exp(.013j * phase * f) + phase / (f - 347 - 4j)
+    table = Table(p, direction_grid([0, 30, 60]), f, np.zeros((2, 3)))
+    targets = np.r_[f, np.nextafter(f[1:], -np.inf), np.nextafter(f[:-1], np.inf)]
+    fit = table.interpolate_frequencies(targets, rational_order=2)
+    assert np.max(abs(fit.p[:, :, -7:] - p[:, :, :-1])) > .01
+    options = dict(rational_order=2, spline_residual=True)
+    full = table.interpolate_frequencies(targets, **options)
+    monkeypatch.setattr(analysis, "_FIT_BLOCK_BYTES", 1)
+    split = table.interpolate_frequencies(targets, **options)
+    for result in (full, split):
+        np.testing.assert_array_equal(result.p[:, :, :8], p)
+        np.testing.assert_allclose(result.p[:, :, 8:15], p[:, :, 1:], atol=1e-11, rtol=0)
+        np.testing.assert_allclose(result.p[:, :, 15:], p[:, :, :-1], atol=1e-11, rtol=0)
+        assert result.attrs["frequency_spline_residual"]
+    assert "frequency_spline_residual" not in fit.attrs
+
+
+def test_rational_comparison_options():
+    f = np.arange(8.)
+    table = Table((1 / (f - 4.5))[None, None], direction_grid(0), f, np.zeros((1, 3)))
+    for bad in (1, "yes", None):
+        with pytest.raises(ValueError, match="spline_residual"):
+            table.interpolate_frequencies(2.5, rational_order=1, spline_residual=bad)
+        with pytest.raises(ValueError, match="spline_residual"):
+            table.suggest_frequency_checks(2.5, count=1, spline_residual=bad)
+    with pytest.raises(ValueError, match="vanishes"):
+        table.interpolate_frequencies(4.5, rational_order=1, spline_residual=True)
+    with pytest.raises(ValueError, match="rational_order"):
+        table.interpolate_frequencies(2.5, spline_residual=True)
+    with pytest.raises(ValueError, match="rational_order"):
+        table.suggest_frequency_checks(2.5, count=1, compare_order=2)
+    for bad in (0, True, 1, 1.5):
+        with pytest.raises(ValueError, match="compare_order"):
+            table.suggest_frequency_checks(2.5, count=1, rational_order=1, compare_order=bad)
+    with pytest.raises(ValueError, match="at least 9"):
+        table.suggest_frequency_checks(2.5, count=1, rational_order=2, compare_order=5)
+
+
+@pytest.mark.parametrize("order, other, correct", [(3, None, False), (2, 3, True), (1, 2, False)])
+def test_frequency_checks(monkeypatch, order, other, correct):
     import stl2bem.analysis as analysis
 
     rng = np.random.default_rng(7)
@@ -524,19 +568,21 @@ def test_frequency_checks(monkeypatch):
     table = Table(p[..., 0] + 1j * p[..., 1], doa, f, np.zeros((2, 3)))
     choices = np.arange(0., 201., 5.)
     targets = np.setdiff1d(choices, f)
-    high = table.interpolate_frequencies(targets, rational_order=3)
-    low = table.interpolate_frequencies(targets, rational_order=2)
+    ref = table.interpolate_frequencies(targets, rational_order=order, spline_residual=correct)
+    alt = table.interpolate_frequencies(targets, rational_order=other or order - 1,
+                                        spline_residual=correct)
     for scales in [(1., .1, 1.), (1., 10., .1), (.1, 20., 30.)]:
         scores = dict.fromkeys(targets, 0.)
-        for row in compare_tables(low, high):
+        for row in compare_tables(alt, ref):
             hz = row["frequency_hz"]
             scores[hz] = max(scores[hz], row["relative_pct"] / scales[0],
                              row["level_db_p95"] / scales[1], row["phase_deg_p95"] / scales[2])
         expected = []
         for hz in sorted(scores, key=scores.get, reverse=True):
-            if all(abs(hz - other) >= 25 for other in expected):
+            if all(abs(hz - kept) >= 25 for kept in expected):
                 expected.append(hz)
-        kwargs = dict(rational_order=3, count=4, min_spacing=25, scales=scales)
+        kwargs = dict(rational_order=order, compare_order=other, spline_residual=correct,
+                      count=4, min_spacing=25, scales=scales)
         result = table.suggest_frequency_checks(np.r_[choices[::-1], choices], **kwargs)
         np.testing.assert_array_equal(result, expected[:4])
     monkeypatch.setattr(analysis, "_FIT_BLOCK_BYTES", 1)
@@ -544,7 +590,7 @@ def test_frequency_checks(monkeypatch):
     assert table.suggest_frequency_checks(f, **kwargs).size == 0
     np.testing.assert_array_equal(table.suggest_frequency_checks(95, **kwargs), [95.])
     with pytest.raises(ValueError, match="original samples"):
-        high.suggest_frequency_checks(targets, **kwargs)
+        ref.suggest_frequency_checks(targets, **kwargs)
 
 
 def test_spline_frequency_checks():
