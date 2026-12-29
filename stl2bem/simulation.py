@@ -88,6 +88,15 @@ def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=T
     raise ValueError("receivers must be 'surface', 'field' or 'snap'")
 
 
+def _point_grid(distance, grid):
+    if distance is None:
+        return None
+    d = np.asarray(distance)
+    if d.ndim or d.dtype.kind not in "iuf" or not np.isfinite(d) or d <= 0:
+        raise ValueError("source_distance must be positive and finite")
+    return float(d) * grid
+
+
 def _source_mesh(mesh, sources, ratio, max_triangles, verbose):
     if ratio is None:
         return mesh
@@ -205,8 +214,9 @@ class MicrophonePlacement(NamedTuple):
 
 def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segments=None,
                         max_edge=None, max_triangles=None, receivers="surface", mic_units=None,
-                        max_receiver_dist=0.05, recenter="bbox", exterior_only=False
-                        ) -> list[MicrophonePlacement]:
+                        max_receiver_dist=0.05, recenter="bbox", exterior_only=False,
+                        source_edge_ratio=None, source_distance=None, azimuths=None,
+                        elevations=0, rigid_plane_z=None) -> list[MicrophonePlacement]:
     """Check microphone placement for `simulate` without solving for pressure.
 
     Parameters
@@ -225,6 +235,13 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
         Subdivide STL triangles to this edge length limit in `units`.
     max_triangles : int, optional
         Maximum triangle count for the mesh.
+    source_edge_ratio, source_distance : float, optional
+        Apply the same local subdivision as in `simulate`. Give the distance
+        from the origin in metres and the same source directions.
+    azimuths, elevations : float or array_like, optional
+        Source angles in degrees. Azimuths are required for local source refinement.
+    rigid_plane_z : float, optional
+        Verify the clearance above a rigid plane in metres after recentering.
     receivers : {"surface", "field", "snap"}
         Project to the surface, retain a point in exterior air, or use the
         nearest unused triangle centroid in channel order. Surface placement
@@ -249,10 +266,17 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
     ValueError
         If a microphone cannot be placed in the requested mode.
     """
+    if source_edge_ratio is not None and azimuths is None:
+        raise ValueError("source_edge_ratio requires azimuths and source_distance")
+    if rigid_plane_z is not None and source_distance is not None:
+        raise ValueError("rigid_plane_z requires plane waves")
+    grid = direction_grid(0 if azimuths is None else azimuths, elevations)
+    sources = _point_grid(source_distance, grid)
     mesh = model_mesh(model, units=units, recenter=recenter, exterior_only=exterior_only,
                       c=343., f_max=0., target_edge=target_edge,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
-                      max_triangles=max_triangles)
+                      max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
+                      sources=sources)
     points, inputs = microphone_positions(mesh, mics, mic_units)
     projections = []
     with microphone_errors(inputs):
@@ -260,6 +284,13 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
                                                  projections=projections)
         if receivers == "field":
             check_field_points(points, mesh.verts, mesh.tris, use_gpu=False)
+    if rigid_plane_z is not None:
+        from ._inputs import surface_vertices
+        from ._plane import plane_gap, plane_height
+
+        height = plane_height(rigid_plane_z, surface_vertices(mesh.verts, mesh.tris),
+                              grid, positions)
+        plane_gap(mesh.verts, mesh.tris, height)
     if receivers == "surface":
         projections = _locate_inputs(points, mesh, projections)
     else:
@@ -407,18 +438,14 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     if np.any(np.diff(freqs) <= 0):
         raise ValueError("freqs must be in increasing order without duplicates")
     grid = direction_grid(azimuths, elevations)
-    if source_distance is not None:
-        distance = np.asarray(source_distance)
-        if (distance.ndim or distance.dtype.kind not in "iuf"
-                or not np.isfinite(distance) or distance <= 0):
-            raise ValueError("source_distance must be positive and finite")
+    sources = _point_grid(source_distance, grid)
     if not resume and out is not None and Path(out).exists():
         raise FileExistsError(f"{file_label(out)} already exists")
     mesh = model_mesh(model, units=units, recenter=recenter, exterior_only=exterior_only,
                       c=c, f_max=freqs.max(), target_edge=target_edge,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
                       max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
-                      sources=None if source_distance is None else source_distance * grid)
+                      sources=sources)
     return _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist,
                        freqs, grid, np.size(azimuths), np.size(elevations), recenter,
                        source_distance, out=out, budget=budget, resume=resume,
