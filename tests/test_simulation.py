@@ -125,6 +125,40 @@ def test_inspect_snap_uses_distinct_centroids(device):
         assert np.linalg.norm(r.evaluated - r.requested) == pytest.approx(r.distance_m * 1000)
 
 
+def test_shared_surface_projection():
+    body = Path(__file__).parents[1] / "examples" / "array" / "housing.stl"
+    mics = [[23, 11, 20], [23, 11, 20], [-23, -11, 20], [23, 11, 24]]
+    message = r"Microphones 1 and 4 project to the same surface point .*4 mm"
+    with pytest.warns(UserWarning, match=message) as notices:
+        rows = bem.inspect_microphones(body, mics, units="mm")
+    assert len(notices) == 1 and not any(r.ambiguous for r in rows)
+    with pytest.warns(UserWarning, match=message) as notices:
+        table = bem.simulate(body, mics, units="mm", freqs=1000, azimuths=0, backend="numpy")
+    assert len(notices) == 1
+    np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
+    np.testing.assert_allclose(table.p[0], table.p[3], atol=1e-12)
+    repeated = np.repeat(np.array(mics, float)[[0, 3]], 2, axis=0)
+    repeated[2:, 0] += 5e-13
+    repeated[1::2, 0] = np.nextafter(repeated[1::2, 0], 24.)
+    with pytest.warns(UserWarning, match="Microphones 1 and 3"):
+        bem.inspect_microphones(body, repeated, units="mm")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        bem.inspect_microphones(body, mics[:3] + [[23.000001, 11, 24]], units="mm")
+        bem.inspect_microphones(body, [mics[0], [np.nextafter(23., 24.), 11, 20]], units="mm")
+        bem.inspect_microphones(body, [[23, 11, 22], [23, 11, 24]], units="mm", receivers="field")
+
+
+def test_preview_shared_surface_projection(device, capsys):
+    body, mics = device
+    mics.write_text("-23,-11,20\n-23,-11,22\n23,-11,20\n23,-11,22\n", encoding="utf8")
+    with pytest.warns(UserWarning, match="same surface point") as notices:
+        main(["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+              "--frequencies", "500", "--azimuths", "0", "--dry_run"])
+    assert len(notices) == 1
+    assert "identical stored coordinates" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("settings, reason", [
     (dict(units="inch"), "units"), (dict(mic_units="inch"), "mic_units"),
     (dict(recenter="center"), "recenter"), (dict(max_receiver_dist=True), "max_receiver_dist"),
