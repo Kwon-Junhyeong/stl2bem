@@ -193,14 +193,14 @@ def build_parser():
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
                    help="points per triangle for the dynamic term (default 1)")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
-                   help="auto: CPU for impedance or parallel frequencies, "
+                   help="auto: CPU for impedance, parallel frequencies or --cpu_band_threads, "
                         "otherwise GPU if available")
     g.add_argument("--precision", default=None, choices=["single", "double", "mixed"],
                    help="mixed uses single precision LU or GPU QR factors for direct "
                         "refinement or single precision GMRES products with double precision "
                         "residuals for rigid bodies "
-                        "(default: double for impedance, --check_pressure, --reuse_adjoint "
-                        "or parallel frequencies, "
+                        "(default: double for impedance, --check_pressure, --reuse_adjoint, "
+                        "parallel frequencies or --cpu_band_threads, "
                         "single otherwise)")
     g.add_argument("--dtype", default=None, choices=["c64", "c128"],
                    help="older name of --precision")
@@ -213,6 +213,10 @@ def build_parser():
     g.add_argument("--frequency_workers", type=_positive_int, default=1, metavar="N",
                    help="concurrent CPU factorizations for rigid plane waves "
                         "(direct, double precision, default: 1)")
+    g.add_argument("--cpu_band_threads", type=_positive_int, metavar="N",
+                   help="1 to 64 threads for the optional C++ band extension "
+                        "(direct CPU, double precision, rigid plane waves in free space, "
+                        "one frequency worker, --dyn_quad 1 or 3, no time limit)")
     g.add_argument("--reuse_adjoint", action="store_true",
                    help="start from previous receiver solutions at equally spaced "
                         "frequencies (iterative solver, double or mixed precision)")
@@ -496,14 +500,28 @@ def _run(args):
     if args.resolve_seams is not None and args.receivers != "surface":
         raise SystemExit("--resolve_seams and --no_resolve_seams require --receivers surface")
     precision = args.precision or {"c64": "single", "c128": "double"}.get(args.dtype)
-    if args.frequency_workers > 1:
+    cpu_band = args.cpu_band_threads is not None
+    if cpu_band and (args.cpu_band_threads > 64 or args.frequency_workers != 1
+                     or args.integration == "centroid" or args.dyn_quad not in (1, 3)
+                     or args.rigid_plane_z is not None):
+        raise SystemExit("--cpu_band_threads requires 1 to 64 threads, --frequency_workers 1, "
+                         "--integration auto, analytic or near, --dyn_quad 1 or 3 "
+                         "and no reflecting plane")
+    if args.frequency_workers > 1 or cpu_band:
         if (args.backend == "cupy" or args.solver != "direct" or coated
                 or args.formulation != "chief" or precision not in (None, "double")
                 or args.source_distance is not None or budget):
-            raise SystemExit("--frequency_workers above 1 requires direct CPU solves for "
+            option = "--cpu_band_threads" if cpu_band else "--frequency_workers above 1"
+            raise SystemExit(f"{option} requires direct CPU solves for "
                              "rigid plane waves in double precision without --time_limit")
         args.backend = "numpy"
         precision = "double"
+    if cpu_band:
+        from ._band import _extension
+        try:
+            _extension()
+        except (ImportError, RuntimeError) as exc:
+            raise SystemExit(str(exc)) from None
     precise = coated or args.check_pressure or args.reuse_adjoint or args.rigid_plane_z is not None
     precision = precision or ("double" if precise else "single")
     if args.rigid_plane_z is not None:
@@ -726,7 +744,8 @@ def _run(args):
             nearfield_nnz=nearfield.nnz if nearfield is not None else None,
             check_pressure=args.check_pressure, mixed=precision == "mixed",
             correction_nnz=correction, reuse_adjoint=args.reuse_adjoint,
-            frequency_workers=workers)
+            frequency_workers=workers, cpu_band_threads=args.cpu_band_threads,
+            max_frequencies=args.max_frequencies)
 
     low = None
     if cutoff is not None and n_chief and freqs[0] <= cutoff:
@@ -740,11 +759,12 @@ def _run(args):
                                           for s in (low, est))
         for key in ("memory_gb", "gpu_gb"):
             est[key] = max(est[key], low[key])
-        if workers > 1:
-            # Workers can span the cutoff. Only the first factor of the
-            # entire sweep is computed before the pool starts.
+        if workers > 1 or cpu_band:
+            # Simultaneous factorizations or cached matrices can span the cutoff.
             combined = estimate(freqs, n_chief, krylov)
             est["memory_gb"] = max(est["memory_gb"], combined["memory_gb"])
+            if cpu_band:
+                est.update(band_slots=combined["band_slots"], band_bytes=combined["band_bytes"])
     else:
         est = estimate(freqs, n_chief, krylov)
     if (args.solver == "iterative" and args.krylov == "auto"
@@ -799,6 +819,13 @@ def _run(args):
                   "time estimate for one worker")
         else:
             print("             too few solves for concurrent factorizations")
+    if cpu_band:
+        print(f"  CPU band : {args.cpu_band_threads} assembly thread(s), "
+              f"{est['band_slots']} matrix slot(s), {_format_size(est['band_bytes'])} "
+              "including geometry")
+        print("             time estimate assumes default CPU assembly")
+        if args.resume:
+            print("             memory estimate assumes a fresh run")
     if args.rigid_plane_z is not None:
         print("             time and memory estimates exclude the reflected field and image rows")
     if wide and single:
@@ -936,6 +963,13 @@ def _run(args):
                     raise SystemExit(message)
 
     if args.dry_run and not (args.resume and out_path.exists()):
+        if cpu_band and f_max:
+            from ._band import _check_amplification
+            from .kernels import Elements
+            selected = freqs[freqs != 0][:args.max_frequencies]
+            el = Elements(bk, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                          dyn_quad=args.dyn_quad, real_dtype=np.float64)
+            _check_amplification(el, 2 * np.pi * selected.max() / args.c_sound)
         if args.formulation == "burton-miller":
             bm_lengths(mesh.verts, mesh.tris, mesh.areas, freqs, args.c_sound)
         if args.rigid_plane_z is not None and narrow:
@@ -992,7 +1026,7 @@ def _run(args):
             nearfield=nearfield, check_pressure=args.check_pressure, time_limit=budget,
             max_frequencies=args.max_frequencies, save_adjoint=args.save_adjoint,
             reuse_adjoint=args.reuse_adjoint, frequency_workers=args.frequency_workers,
-            rigid_plane_z=args.rigid_plane_z,
+            rigid_plane_z=args.rigid_plane_z, cpu_band_threads=args.cpu_band_threads,
             **receiver_args, **material)
     if args.dry_run:
         labels, counts = np.unique(result, return_counts=True)

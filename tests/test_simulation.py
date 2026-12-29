@@ -1,5 +1,6 @@
 """Pressure tables from microphone coordinates in the CAD frame."""
 from pathlib import Path
+import sys
 import warnings
 
 import h5py
@@ -748,6 +749,107 @@ def test_cli_frequency_workers(device, tmp_path, capsys):
                              backend="numpy")
     assert result.attrs["precision"] == "double"
     np.testing.assert_allclose(result.p, reference.p, atol=1e-7, rtol=1e-6)
+
+
+def test_cpu_band_options(device, tmp_path):
+    model, mics = device
+    path = tmp_path / "existing.h5"
+    path.write_bytes(b"keep")
+    args = ["--stl", str(model), "--units", "mm", "--mics", str(mics), "--out", str(path),
+            "--frequencies", "100", "--azimuths", "0", "--cpu_band_threads", "1", "--overwrite"]
+    for extra in (["--cpu_band_threads", "65"], ["--frequency_workers", "2"],
+                  ["--precision", "single"], ["--dtype", "c64"], ["--backend", "cupy"],
+                  ["--solver", "iterative"], ["--formulation", "burton-miller"],
+                  ["--dyn_quad", "7"], ["--rigid_plane_z", "-1"], ["--source_distance", "2"],
+                  ["--time_limit", "1"], ["--impedance", "400", "--rho", "1.2"]):
+        with pytest.raises(SystemExit, match="cpu_band_threads"):
+            main(args + extra)
+        assert path.read_bytes() == b"keep"
+    for threads in (False, -1, 1.5, 65):
+        with pytest.raises(ValueError, match="cpu_band_threads"):
+            bem.simulate(*device, units="mm", freqs=100, azimuths=0, cpu_band_threads=threads)
+    with pytest.raises(ValueError, match="cpu_band_threads"):
+        bem.simulate(*device, units="mm", freqs=100, azimuths=0, cpu_band_threads=1,
+                     frequency_workers=2)
+
+
+def test_missing_cpu_band_extension(device, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "stl2bem._native_band", None)
+    model, mics = device
+    path = tmp_path / "table.h5"
+    opts = dict(units="mm", freqs=0, azimuths=0, out=path, backend="numpy")
+    bem.simulate(*device, **opts)
+    saved = path.read_bytes()
+    with pytest.raises(RuntimeError, match="extension"):
+        bem.simulate(*device, **opts, cpu_band_threads=1, resume=True)
+    args = ["--stl", str(model), "--units", "mm", "--mics", str(mics), "--out", str(path),
+            "--frequencies", "0", "--azimuths", "0", "--cpu_band_threads", "1"]
+    for extra in (["--dry_run"], ["--overwrite"], ["--resume"]):
+        with pytest.raises(SystemExit, match="extension"):
+            main(args + extra)
+        assert path.read_bytes() == saved
+
+
+def test_cpu_band_resume(device, tmp_path, monkeypatch, capsys):
+    native = pytest.importorskip("stl2bem._native_band")
+    calls = []
+    fill = native.fill
+
+    def record(state, k, near, out, threads):
+        calls.append((len(k), threads))
+        return fill(state, k, near, out, threads)
+
+    monkeypatch.setattr(native, "fill", record)
+    model, mics = device
+    path = tmp_path / "band.h5"
+    freqs = [0, 200, 500, 1200, 2100, 5400, 7300]
+    opts = dict(units="mm", freqs=freqs, azimuths=[0, 45, 90], dyn_quad=3,
+                chief_band=True, integration="near", save_adjoint=True)
+    ref = tmp_path / "reference.h5"
+    reference = bem.simulate(*device, out=ref, backend="numpy", **opts)
+    assert not calls
+    args = ["--stl", str(model), "--units", "mm", "--mics", str(mics), "--out", str(path),
+            "--frequencies", *map(str, freqs), "--azimuths", "0", "45", "90", "--dyn_quad", "3",
+            "--chief_band", "--integration", "near", "--save_adjoint", "--cpu_band_threads", "1"]
+    main(args + ["--dry_run", "--max_frequencies", "1"])
+    assert "1 matrix slot" in capsys.readouterr().out
+    assert not path.exists() and not calls
+    with pytest.raises(bem.FrequencyLimitReached):
+        bem.simulate(*device, out=path, cpu_band_threads=1, max_frequencies=2, **opts)
+    assert calls == [(2, 1)]
+    before = path.read_bytes()
+    main(args + ["--dry_run", "--resume"])
+    assert path.read_bytes() == before and calls == [(2, 1)]
+    main(args + ["--resume"])
+    assert calls == [(2, 1), (4, 1)]
+    result = bem.load_table(path)
+    assert result.attrs["precision"] == "double"
+    np.testing.assert_allclose(result.p, reference.p, atol=1e-7, rtol=1e-6)
+    with h5py.File(path) as h, h5py.File(ref) as r:
+        np.testing.assert_allclose(h["adjoint/rows"][1:], r["adjoint/rows"][1:], atol=1e-12)
+    again = bem.simulate(*device, out=path, resume=True, backend="numpy", **opts)
+    np.testing.assert_array_equal(again.p, result.p)
+
+
+def test_cpu_band_limits(tmp_path):
+    native = pytest.importorskip("stl2bem._native_band")
+    verts, tris = box(60, 40, .15, 1)
+    model = bem.write_stl(tmp_path / "plate.stl", verts[tris])
+    path = tmp_path / "plate.h5"
+    path.write_bytes(b"keep")
+    args = ["--stl", str(model), "--units", "mm", "--out", str(path), "--overwrite",
+            "--n_receivers", "1", "--receivers", "snap", "--no_chief", "--azimuths", "0",
+            "--frequencies", "0", "100", "24000", "--cpu_band_threads", "1"]
+    n = len(tris)
+    minimum = native.required(n, 1) + 16 * n * n
+    for flags in ([], ["--dry_run"]):
+        with pytest.raises(SystemExit, match="budget_mb"):
+            main(args + flags + ["--budget_mb", str((minimum - 1) / 2**20)])
+        with pytest.raises(SystemExit, match="precision limit"):
+            main(args + flags)
+        assert path.read_bytes() == b"keep"
+    main(args + ["--dry_run", "--max_frequencies", "1", "--budget_mb", str(minimum / 2**20)])
+    assert path.read_bytes() == b"keep"
 
 
 def test_refine_near_point_sources(device, tmp_path, capsys):

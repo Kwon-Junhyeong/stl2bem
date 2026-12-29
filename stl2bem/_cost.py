@@ -149,13 +149,36 @@ def incident_columns(n, rows, receivers, itemsize, budget_mb, limit, incidence, 
     return int(max(1, min(limit, budget // per_direction)))
 
 
+def _band_workspace(n, quad, budget_mb, solves):
+    """Return the matrix count and total bytes for cached CPU band assembly."""
+    from importlib.util import find_spec
+
+    n = positive_count(n, "n_elem")
+    if n > 1_000_000:
+        raise ValueError("cpu_band_threads supports up to 1000000 elements")
+    if find_spec(__package__ + "._native_band") is None:
+        # Two static terms and two values per point, in blocks of 32 rows.
+        # Allow one cache line for the header when planning without the extension.
+        geometry = 64 + 16 * (1 + quad) * n * 32 * ((n + 31) // 32)
+    else:
+        from ._band import _extension
+        geometry = _extension().required(n, quad)
+    matrix = 16 * n * n
+    slots = min(4, solves, (int(budget_mb * 2**20) - geometry) // matrix)
+    if not geometry or slots < 1:
+        minimum = math.ceil((geometry + matrix) / 2**20)
+        raise ValueError("Insufficient budget_mb for the band geometry and one matrix. "
+                         f"Try {minimum} MiB or omit cpu_band_threads.")
+    return slots, geometry + slots * matrix
+
+
 def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024,
                   gpu=True, adjoint=None, formulation="chief", budget_mb=256.0, n_free=0,
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
                   krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1, *,
                   nearfield_nnz=None, check_pressure=False, mixed=False, correction_nnz=None,
                   gpu_multiprocessors=None, double_coordinates=False, reuse_adjoint=False,
-                  frequency_workers=1):
+                  frequency_workers=1, cpu_band_threads=None, max_frequencies=None):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -223,6 +246,13 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     frequency_workers : int, optional
         Maximum simultaneous CPU factorizations. Memory includes the extra
         matrices. Times refer to one worker.
+    cpu_band_threads : int or None, optional
+        Estimate C++ assembly with 1 to 64 threads for a direct solve with
+        ``gpu=False``, ``itemsize=16`` and one frequency worker. The time estimate
+        assumes the default CPU assembly.
+    max_frequencies : int, optional
+        Limit the number of solves when estimating CPU matrix storage.
+        Time and file size refer to the full grid.
     reuse_adjoint : bool, optional
         Include previous receiver solutions. Times assume independent solves.
     check_pressure : bool
@@ -252,6 +282,9 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         for possible corrections. The time estimate excludes these extra products.
         With ``reuse_adjoint``, ``history_capacity`` gives the maximum number of
         past frequencies retained and ``history_bytes`` includes prediction workspace.
+        With ``cpu_band_threads``, ``band_slots`` gives the matrix count and
+        ``band_bytes`` includes these matrices and the cached geometry. Without
+        the extension, the estimate allows 64 bytes for the geometry header.
 
     Notes
     -----
@@ -295,6 +328,17 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     (N, R, D, n_chief, n_freq, n_free, doa_chunk, dyn_quad, itemsize, correction_nnz) = (
         int(v) if isinstance(v, np.integer) else v for v in counts)
     frequency_workers = positive_count(frequency_workers, "frequency_workers")
+    solves = n_freq - n_free
+    if max_frequencies is not None:
+        solves = min(solves, positive_count(max_frequencies, "max_frequencies"))
+    if cpu_band_threads is not None:
+        threads = positive_count(cpu_band_threads, "cpu_band_threads")
+        if (threads > 64 or frequency_workers != 1 or gpu or itemsize != 16 or mixed
+                or solver != "direct" or formulation != "chief" or incidence != "plane"
+                or integration == "centroid" or dyn_quad not in (1, 3)):
+            raise ValueError("cpu_band_threads requires 1 to 64 threads, one frequency worker, "
+                             "a direct CPU solve in double precision for rigid plane waves, "
+                             "CHIEF or CBIE and analytic or near integration with 1 or 3 points.")
     if frequency_workers > 1 and (gpu or itemsize != 16 or mixed or solver != "direct"
                                   or formulation != "chief" or incidence != "plane"):
         raise ValueError("frequency_workers > 1 requires direct CPU solves for "
@@ -506,11 +550,16 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
             peak = max(setup, mat + rhs + scale * rec + 32 * fields)
         # The first factorization initializes the shared geometry. Each
         # outstanding solve holds a separate matrix and factor workspace.
-        concurrent = max(1, min(frequency_workers, n_freq - n_free - 1))
+        concurrent = max(1, min(frequency_workers, solves - 1))
         peak += (concurrent - 1) * max(setup, mat)
         mem = 0.5e9 + peak + 8 * R * D
         per_freq = 4.9e-11 * N ** 2.89 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
-    if not gpu and n_freq - n_free > 1 and integration == "analytic":
+    if cpu_band_threads is not None:
+        slots, band_bytes = 0, 0
+        if solves > 0:
+            slots, band_bytes = _band_workspace(N, int(dyn_quad), budget_mb, solves)
+            extra += band_bytes
+    elif not gpu and solves > 1 and integration == "analytic":
         from .kernels import _boundary_bytes
 
         extra += _boundary_bytes(N, dyn_quad, 8 if wide else itemsize // 2, budget_mb)
@@ -530,6 +579,8 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
             "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint)}
     if incidence == "point":
         cost["source_check_seconds"] = once
+    if cpu_band_threads is not None:
+        cost.update(band_slots=slots, band_bytes=band_bytes)
     if cost["memory_gb"] > double_memory:
         cost["double_memory_gb"] = double_memory
     return cost

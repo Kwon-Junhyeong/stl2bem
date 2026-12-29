@@ -335,7 +335,8 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
              chief_band=False, integration="auto", dyn_quad=1, max_frequencies=None,
              save_adjoint=False, check_pressure=False,
              reuse_adjoint=False, frequency_workers=1, rigid_plane_z=None,
-             source_edge_ratio=None, fuse_touching=False) -> Table | np.ndarray:
+             source_edge_ratio=None, fuse_touching=False, cpu_band_threads=None,
+             budget_mb=256.) -> Table | np.ndarray:
     """Compute microphone transfer functions for selected frequencies and angles.
 
     Parameters
@@ -439,6 +440,15 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         above one require direct solves for rigid plane waves in
         double precision and require a separate matrix per worker. Use
         single-threaded BLAS and omit `time_limit`. Default is one.
+    cpu_band_threads : int or None, optional
+        Use 1 to 64 threads in the optional C++ extension to assemble boundary
+        matrices. Requires a direct CPU solve in double precision, a rigid body
+        in free space, plane waves, one frequency worker, analytic or near
+        integration with one or three quadrature points and no time limit.
+        The default leaves the extension disabled.
+    budget_mb : float
+        Workspace budget in MiB, as in `solve_table`. With `cpu_band_threads`,
+        the cached geometry and matrices use up to this much additional memory.
     resume : bool or "check"
         True continues a sweep saved in out. "check" compares the settings
         with the existing file without solving or changing the file.
@@ -480,6 +490,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
                        max_frequencies=max_frequencies, save_adjoint=save_adjoint,
                        check_pressure=check_pressure, reuse_adjoint=reuse_adjoint, c=c,
                        frequency_workers=frequency_workers, rigid_plane_z=rigid_plane_z,
+                       cpu_band_threads=cpu_band_threads, budget_mb=budget_mb,
                        backend=backend, precision=precision, solver=solver, tol=tol,
                        maxiter=maxiter, impedance=impedance, rho=rho, chief_band=chief_band,
                        integration=integration, dyn_quad=dyn_quad)
