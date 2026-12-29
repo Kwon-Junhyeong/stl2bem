@@ -766,3 +766,17 @@ def test_refine_near_point_sources(device, tmp_path, capsys):
     opts.pop("source_distance")
     with pytest.raises(ValueError, match="requires source_distance"):
         bem.simulate(body, mics, **opts)
+
+
+def test_preview_of_refined_microphones(device):
+    body, mics = device
+    opts = dict(units="mm", receivers="snap", azimuths=[0., 180.],
+                source_edge_ratio=1., source_distance=.041, max_triangles=700)
+    rows = bem.inspect_microphones(body, mics, **opts)
+    table = bem.simulate(body, mics, freqs=[500, 1000], backend="numpy", **opts)
+    np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
+    opts.pop("azimuths")
+    with pytest.raises(ValueError, match="requires azimuths"):
+        bem.inspect_microphones(body, mics, **opts)
+    with pytest.raises(ValueError, match="strictly above"):
+        bem.inspect_microphones(body, mics, units="mm", rigid_plane_z=0.)
