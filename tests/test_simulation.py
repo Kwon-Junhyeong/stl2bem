@@ -730,8 +730,19 @@ def test_cli_frequency_workers(device, tmp_path, capsys):
             main(args + extra)
     main(args + ["--dry_run"])
     assert "2 simultaneous factorizations" in capsys.readouterr().out
+    main(args + ["--dry_run", "--max_frequencies", "1"])
+    text = capsys.readouterr().out
+    assert "simultaneous factorizations" not in text
+    assert "too few solves" in text
     assert not path.exists()
-    main(args)
+    with pytest.raises(SystemExit, match="--resume"):
+        main(args + ["--max_frequencies", "2"])
+    capsys.readouterr()
+    main(args + ["--dry_run", "--resume"])
+    text = capsys.readouterr().out
+    assert "simultaneous factorizations" not in text
+    assert "remaining solves use up to 1 worker" in text
+    main(args + ["--resume"])
     result = bem.load_table(path)
     reference = bem.simulate(model, mics, units="mm", freqs=result.freqs, azimuths=[0, 45, 90],
                              backend="numpy")
