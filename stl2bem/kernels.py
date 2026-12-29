@@ -13,7 +13,7 @@ import time
 import numpy as np
 
 from ._solid_angle import correct
-from ._inputs import SLENDER_RATIO, check_separation, element_arrays
+from ._inputs import SLENDER_RATIO, _close_edge, check_separation, element_arrays
 
 # symmetric triangle rules (barycentric coordinates, weights summing to 1); Dunavant (1985)
 _A7, _B7 = 0.059715871789770, 0.470142064105115
@@ -107,6 +107,7 @@ class Elements:
                 if np.any((2 * SLENDER_RATIO) * areas < np.einsum("ij,ij->i", edge, edge)):
                     self._slender = True
                     break
+        self._guard_angles = self._slender or (not centroid_rule and _close_edge(v, centroids))
         self._near_self = None
         self._cache_boundary = False
         self._frequency_workers = 1
@@ -154,7 +155,7 @@ def _dynamic_factor(xp, k, r, cdtype):
 
 def _compiled_columns(el, out, budget_mb, hyper=False):
     """Use contiguous target columns when CPU geometry and output precision match."""
-    if (el.bk.gpu or el.n < 1024 or (el._slender and el.real_dtype != np.float64 and not hyper)
+    if (el.bk.gpu or el.n < 1024 or (el._guard_angles and el.real_dtype != np.float64 and not hyper)
             or out.strides[0] != out.itemsize or out.strides[1] < el.n * out.itemsize):
         return False
     single = el.real_dtype == np.float32
@@ -246,7 +247,7 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
     M = xp.empty((T, N), dtype=cdtype) if out is None else out
     if not isinstance(M, xp.ndarray) or M.shape != (T, N) or M.dtype != np.dtype(cdtype):
         raise ValueError(f"out must be a ({T}, {N}) {xp.__name__} array of {np.dtype(cdtype)}")
-    if bk.gpu and fused and (not el._slender or el.real_dtype == np.float64):
+    if bk.gpu and fused and (not el._guard_angles or el.real_dtype == np.float64):
         from .cuda_kernels import double_layer_gpu, supported
         if supported(el, M):
             return double_layer_gpu(k, x_all, el, M, integration, exclude_self)
@@ -324,7 +325,7 @@ def _fill_rows(k, x_all, el, M, t0, t1, cdtype, integration, cache=None, reuse=F
                    + (a * c).sum(-1) * lb + (b * c).sum(-1) * la)
             del a, b, c
             angle = _static_angle(xp, trip, den, la, lb, lc)
-            if el._slender:
+            if el._guard_angles:
                 correct(xp, angle, trip, den, la, lb, lc, x[:, 0, :], (el.v0, el.v1, el.v2))
             del la, lb, lc
             del trip, den

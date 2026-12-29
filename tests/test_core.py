@@ -1226,6 +1226,22 @@ def test_solid_angle_of_narrow_rectangle():
     np.testing.assert_allclose(result.sum(1), [angle, -angle], atol=1.e-13, rtol=0.)
 
 
+def test_centroid_over_edge_of_another_body():
+    from scipy.spatial.transform import Rotation
+    from stl2bem.kernels import double_layer
+
+    lower = np.array([[0., 0., 0.], [.08, 0., 0.], [0., .08, 0.], [0., 0., -.06]])
+    upper = np.array([[-.01, -.012, 0.], [.01, -.01, 0.], [0., .022, 0.], [0., 0., .033]])
+    upper += [.033, .047, 1e-9]
+    tris = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+    vertices = Rotation.from_rotvec([.41, -.53, .89]).apply(np.vstack((lower, upper)))
+    el = _elements(mesh_from_arrays(vertices, np.vstack((tris, 4 + tris[:, ::-1]))))
+    a = double_layer(0., el.centroids, el, np.complex128, exclude_self=True)
+    # The total solid angle of a closed body vanishes at exterior points.
+    np.testing.assert_allclose(a[4:, :4].sum(axis=1), 0., atol=1e-13)
+    np.testing.assert_allclose(a[:4, 4:].sum(axis=1), 0., atol=1e-13)
+
+
 def test_slender_triangle_uses_double_coordinates():
     from stl2bem._inputs import operator_frame
 

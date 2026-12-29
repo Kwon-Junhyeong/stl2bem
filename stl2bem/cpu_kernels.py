@@ -30,7 +30,7 @@ def available() -> bool:
 def supported(el, integration: str) -> bool:
     """True if the compiled products apply: Numba installed, NumPy arrays, analytic integration."""
     return (available() and not el.bk.gpu and integration == "analytic"
-            and (not el._slender or el.real_dtype == np.float64))
+            and (not el._guard_angles or el.real_dtype == np.float64))
 
 
 def phase_in_range(k, x, el) -> bool:
@@ -612,7 +612,7 @@ def _geometry(el):
         qp = np.ascontiguousarray(np.asarray(el.qp).transpose(0, 2, 1), dtype=rdt)
         # A tuple of coordinate arrays selects the compensated kernel at compile time.
         n2 = t(el.n2)
-        if el._slender and rdt == np.float64:
+        if el._guard_angles and rdt == np.float64:
             n2 = tuple(n2)
         g = (t(el.v0), t(el.v1), t(el.v2), n2, t(el.normals), qp, wq)
         el._cpu_geometry = g

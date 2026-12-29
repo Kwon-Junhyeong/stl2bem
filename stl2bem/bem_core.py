@@ -1277,8 +1277,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if method == "gmres":
             if prepare_inner:
                 prepare_inner = False
-                if el._slender:
-                    warnings.warn("High aspect ratio triangles require double precision in GMRES.",
+                if el._guard_angles:
+                    warnings.warn("High aspect ratios or closely spaced edges require "
+                                  "double precision in GMRES.",
                                   RuntimeWarning, stacklevel=2)
                 else:
                     try:

@@ -94,7 +94,7 @@ def mean_edge(verts, tris) -> float:
 
 def product_kernels(el, integration: str = "analytic") -> str:
     """Implementation of `double_layer_apply` for these elements."""
-    if el.bk.gpu and el._slender and el.real_dtype != np.float64:
+    if el.bk.gpu and el._guard_angles and el.real_dtype != np.float64:
         return "cupy"
     if el.bk.gpu:
         return "cuda"
@@ -228,7 +228,7 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
             coefficient = None
     if not T or not N or not m:
         return xp.zeros((N if adjoint else T, m), dtype=cdtype)
-    if bk.gpu and fused and (not el._slender or el.real_dtype == np.float64):
+    if bk.gpu and fused and (not el._guard_angles or el.real_dtype == np.float64):
         from .cuda_kernels import double_layer_apply_gpu, supported
         if supported(el, X):
             return double_layer_apply_gpu(k, x, el, X, integration, n_self=n_self, diag=diag,
@@ -378,7 +378,7 @@ def pair_entries(k: float, el, rows, cols, cdtype, integration: str = "analytic"
             trip = (a * el.n2[j]).sum(-1)
             den = la * lb * lc + (a * b).sum(-1) * lc + (a * c).sum(-1) * lb + (b * c).sum(-1) * la
             angle = _static_angle(xp, trip, den, la, lb, lc)
-            if el._slender:
+            if el._guard_angles:
                 correct(xp, angle, trip, den, la, lb, lc, x, (el.v0, el.v1, el.v2), j)
             val = (angle / two_pi).astype(cdtype)
             nrm = el.normals[j]

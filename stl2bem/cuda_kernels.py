@@ -304,7 +304,7 @@ def double_layer_gpu(k: float, x, el, out, integration: str, exclude_self: bool)
     if not supported(el, out):
         raise ValueError("unsupported coordinate and matrix types for the GPU")
     storage = "float" if out.dtype == np.complex64 else "double"
-    slender = el._slender and integration != "centroid"
+    slender = el._guard_angles and integration != "centroid"
     _kernel("float" if rdt == np.float32 else "double", storage, slender)(
         (blocks,), (threads,),
         (x, el.v0, el.v1, el.v2, el.n2, el.normals, el.centroids, el.areas, el.qp, qw,
@@ -1092,7 +1092,7 @@ def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0
     splits, per = product_splits(rows_in, rows_out, _sm_count(cp.cuda.runtime.getDevice()))
     real = "float" if rdt == np.float32 else "double"
     centroid = integration == "centroid"
-    slender = el._slender and not centroid
+    slender = el._guard_angles and not centroid
     material = () if coefficient is None else (_cutoff2(el), _device_coefficients(el, coefficient))
     c0 = 0
     for kc, fixed in _product_blocks(m, cdt.itemsize, integration, nq):

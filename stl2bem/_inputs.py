@@ -195,6 +195,44 @@ def _loses_height(verts, tris, centers, heights, longest):
                            | (longest > 32 * heights))
 
 
+def _close_edge(vertices, centers):
+    """Check for a centroid almost on an edge of another panel."""
+    from scipy.spatial import cKDTree
+
+    if len(centers) < 2:
+        return False
+    # A face can be well shaped yet nearly touch another body. The sphere
+    # around its centroid covers its three edges and a narrow margin.
+    radii = np.linalg.norm(vertices - centers[:, None], axis=2).max(axis=1)
+    tree = cKDTree(centers)
+    radii *= 1.0001
+    counts = tree.query_ball_point(centers, radii, return_length=True)
+    rows = np.flatnonzero(counts > 1)
+    ends = counts[rows].cumsum()
+    start = 0
+    while start < len(rows):
+        previous = ends[start - 1] if start else 0
+        stop = max(start + 1, int(ends.searchsorted(previous + 32768, side="right")))
+        source = rows[start:stop]
+        start = stop
+        hits = tree.query_ball_point(centers[source], radii[source], return_sorted=False)
+        i = np.repeat(source, counts[source])
+        j = np.concatenate(hits).astype(np.intp, copy=False)
+        different = i != j
+        source = vertices[i[different]]
+        target = centers[j[different]]
+        for a in range(3):
+            edge = source[:, a - 1] - source[:, a]
+            ray = target - source[:, a]
+            length2 = np.einsum("ij,ij->i", edge, edge)
+            along = np.einsum("ij,ij->i", ray, edge)
+            delta = np.clip(along, 0., length2) / np.where(length2 == 0., 1., length2)
+            ray -= delta[:, None] * edge
+            if np.any(np.einsum("ij,ij->i", ray, ray) < 1.e-10 * length2):
+                return True
+    return False
+
+
 def operator_frame(verts, tris, centers, areas, k_max, opposing=None, tight_pair=False):
     """Choose an origin, coordinate precision and matrix precision.
 
@@ -217,7 +255,8 @@ def operator_frame(verts, tris, centers, areas, k_max, opposing=None, tight_pair
         sensitive = (longest > 32 * heights) | opposing
         if tight_pair or _affected_shell(tris, sensitive):
             return (center if move else None), True, True
-    if centered > limit or np.any(longest > SLENDER_RATIO * heights):
+    if (centered > limit or np.any(longest > SLENDER_RATIO * heights)
+            or _close_edge(verts[tris], centers)):
         return (center if move else None), True, False
     if not move and extent <= limit and not _loses_height(verts, tris, centers, heights, longest):
         return None, False, False
