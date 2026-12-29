@@ -75,6 +75,21 @@ def test_rectangular_modes():
     np.testing.assert_allclose(weighted, weighted.T, atol=1e-16)
 
 
+@pytest.mark.parametrize("angle", [0., .25])
+def test_subdivided_port_edges(angle):
+    cavity = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]]) * .012
+    theta = np.arange(8) * (2 * np.pi / 8) + angle
+    port = .005 * np.column_stack((np.cos(theta), np.sin(theta))) + [.004, .001]
+    cap, room, neck = port_modes(cavity, port, .003, 2, 1024)
+    area = 4 * .005**2 * np.sin(np.pi / 4)
+    np.testing.assert_allclose(neck[2].sum(), area)
+    np.testing.assert_array_equal(neck[2], room[2])
+    np.testing.assert_allclose(abs(neck[1][:, 0]), 1 / np.sqrt(area), rtol=1e-9)
+    np.testing.assert_allclose(abs(room[1][:, 0]), 1 / .024, rtol=1e-9)
+    assert len(cap) == 48
+    assert neck[2].min() > 0
+
+
 def test_single_layer_at_quadrature_points():
     from stl2bem.kernels import add_single_layer
 
