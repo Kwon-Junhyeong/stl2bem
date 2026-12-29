@@ -1182,7 +1182,8 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
     return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src, _input_rows=rows)
 
 
-def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Table:
+def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
+               source_distance=None) -> Table:
     """Compute free-field pressures at the receiver positions.
 
     Parameters
@@ -1192,9 +1193,13 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Ta
     positions : array_like, shape (R, 3), optional
         Receiver positions [m]. By default, use the positions in `t`.
     doa : array_like, shape (D, 3), optional
-        Plane-wave directions. By default, use the sources of `t`.
+        Unit vectors towards the sources. A new grid specifies plane waves
+        unless `source_distance` is given. Omit both to keep the sources of `t`.
     c : float, optional
         Speed of sound [m/s]. Defaults to the table's sound speed, or 343 if absent.
+    source_distance : float or array_like, shape (D,), optional
+        Point source distance from the phase origin in metres. Supply one
+        positive value for the grid or one per direction, in direction order.
 
     Returns
     -------
@@ -1205,17 +1210,30 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Ta
     rows = t._input_rows if positions is None else None
     if c is None:
         c = t.attrs.get("c_sound", 343.0)
-    if not np.isfinite(c) or c <= 0:
+    c = _scalar(c, "c")
+    if c <= 0:
         raise ValueError("c must be positive and finite")
-    point = t.sources is not None and doa is None
-    attrs = dict(mesh_type="free_field", c_sound=c, incidence="point" if point else "plane")
+    d = t.doa if doa is None else directions(doa)
+    s = t.sources if doa is None else None
+    if source_distance is not None:
+        distance = np.asarray(source_distance)
+        if (distance.shape not in ((), (len(d),)) or distance.dtype.kind not in "iuf"
+                or not np.isfinite(distance).all() or np.any(distance <= 0)):
+            raise ValueError("source_distance must be positive and finite, "
+                             "with one value for the grid or one per direction")
+        wave = unit_directions(directions(d, stored=doa is None))
+        s = wave * distance[..., None]
+    elif doa is not None and t.sources is not None:
+        warnings.warn("Specifying doa switches point sources to plane waves. "
+                      "Set source_distance in metres to use point sources on the new grid.",
+                      UserWarning, stacklevel=2)
+    attrs = dict(mesh_type="free_field", c_sound=c, incidence="point" if s is not None else "plane")
     if "origin_shift" in t.attrs:
         attrs["origin_shift"] = np.array(t.attrs["origin_shift"], copy=True)
     if "convention" in t.attrs:
         attrs["convention"] = t.attrs["convention"]
     k = 2 * np.pi * t.freqs.astype(np.float64) / c
-    if point:
-        s = t.sources
+    if s is not None:
         r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
         r0 = np.linalg.norm(s, axis=1)[None]
         check_separation(r, r0)
@@ -1223,8 +1241,7 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None) -> Ta
             raise ValueError("a point source at the origin cannot be normalized")
         dr = ((pos * pos).sum(1)[:, None] - 2 * pos @ s.T) / (r + r0)
         p = (r0 / r)[:, :, None] * np.exp(-1j * dr[:, :, None] * k[None, None, :])
-        return Table(p, t.doa.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
-    d = t.doa if doa is None else directions(doa)
+        return Table(p, d.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
     wave = t._wave_directions if doa is None else unit_directions(d)
     if wave is not d:
         attrs["normalized_directions"] = True
