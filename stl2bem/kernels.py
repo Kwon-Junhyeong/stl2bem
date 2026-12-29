@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from ._inputs import element_arrays
+from ._inputs import check_separation, element_arrays
 
 # symmetric triangle rules (barycentric coordinates, weights summing to 1); Dunavant (1985)
 _A7, _B7 = 0.059715871789770, 0.470142064105115
@@ -402,6 +402,28 @@ def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None, parallel=
         gain += 1
         out *= gain
     return out
+
+
+def _free_field_spectrum(out, k, positions, grid, sources):
+    """Fill a complex128 block for all its frequencies using one set of distances."""
+    x = np.asarray(positions, dtype=np.float64)
+    if sources is None:
+        path = x @ grid.T
+    else:
+        s = np.asarray(sources, dtype=np.float64)
+        r = np.linalg.norm(x[:, None] - s[None], axis=2)
+        r0 = np.linalg.norm(s, axis=1)[None]
+        check_separation(r, r0)
+        if (r0 == 0).any():
+            raise ValueError("a point source at the origin cannot be normalized")
+        # Rationalize r0 - r for sources far from the receiver array.
+        path = (2 * (x @ s.T) - (x * x).sum(1)[:, None]) / (r + r0)
+
+    out.real.fill(0.)
+    np.multiply(path[:, :, None], k, out=out.imag)
+    np.exp(out, out=out)
+    if sources is not None:
+        out *= (r0 / r)[:, :, None]
 
 
 def point_sources(k: float, sources, points, cdtype, xp, *, bm_normals=None, fused=True):

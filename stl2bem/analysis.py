@@ -7,11 +7,11 @@ import warnings
 import h5py
 import numpy as np
 
-from ._inputs import (axis_value, check_separation, check_source_distance, coordinates,
-                      directions, elevation_groups, frequencies, positive_count,
-                      unit_directions)
+from ._inputs import (axis_value, check_source_distance, coordinates, directions,
+                      elevation_groups, frequencies, positive_count, unit_directions)
+from .kernels import _free_field_spectrum
 from ._table_io import (frequency_status, krylov_failure, plane_wave_dc, precision_failure,
-                        pressure_axes, previous_precision_notice, read_pressure,
+                        pressure_axes, pressure_tile, previous_precision_notice, read_pressure,
                         warn_unverified_solve)
 from .bem_core import direction_grid
 
@@ -1390,18 +1390,21 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
     if s is not None:
         if source_distance is not None or t.attrs.get("explicit_ranges"):
             attrs["explicit_ranges"] = True
-        r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
-        r0 = np.linalg.norm(s, axis=1)[None]
-        check_separation(r, r0)
-        if (r0 == 0).any():
-            raise ValueError("a point source at the origin cannot be normalized")
-        dr = ((pos * pos).sum(1)[:, None] - 2 * pos @ s.T) / (r + r0)
-        p = (r0 / r)[:, :, None] * np.exp(-1j * dr[:, :, None] * k[None, None, :])
+        wave = d
+    else:
+        wave = t._wave_directions if doa is None else unit_directions(d)
+        if wave is not d:
+            attrs["normalized_directions"] = True
+    p = np.empty((len(pos), len(d), len(k)), np.complex128)
+    if p.size:
+        nr, nd, _ = pressure_tile(len(pos), len(d))
+        for r in range(0, len(pos), nr):
+            for j in range(0, len(d), nd):
+                src = None if s is None else s[j:j + nd]
+                _free_field_spectrum(p[r:r + nr, j:j + nd], k, pos[r:r + nr],
+                                     wave[j:j + nd], src)
+    if s is not None:
         return Table(p, d.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
-    wave = t._wave_directions if doa is None else unit_directions(d)
-    if wave is not d:
-        attrs["normalized_directions"] = True
-    p = np.exp(1j * (pos @ wave.T)[:, :, None] * k[None, None, :])
     return Table(p, d, t.freqs.copy(), pos, attrs, _input_rows=rows)
 
 

@@ -27,15 +27,15 @@ from ._inputs import (axis_value, bm_lengths, check_source_distance, coordinates
                       source_positions, surface_vertices, unit_directions, workspace_mb)
 from ._metadata import file_label
 from ._table_io import (CONVENTION, NORMAL_TOL, ROW_TOL, check_previous_solve, create_table,
-                        krylov_failure, rebuilt_matrices, resume_table, setup_fingerprint,
-                        table_axes, write_frequency)
+                        krylov_failure, pressure_tile, rebuilt_matrices, resume_table,
+                        setup_fingerprint, table_axes, write_frequency)
 from ._plane import (add_image, image_boundary, plane_gap, plane_height, plane_options,
                      reflected_wave)
 from .backend import Backend
 from .panels import _contact_angles
 from .kernels import (Elements, _CollapsedTriangle, _assemble_hypersingular, _bm_terms,
-                      _correct_burton_miller, _quadrature_rule, add_single_layer, double_layer,
-                      hypersingular, plane_waves, point_sources)
+                      _correct_burton_miller, _free_field_spectrum, _quadrature_rule,
+                      add_single_layer, double_layer, hypersingular, plane_waves, point_sources)
 
 C_SOUND = 343.0
 
@@ -225,7 +225,7 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
     extra_metadata : dict, optional
         Attributes added to the file. Standard file labels omit directories.
     freq_chunk : int
-        Frequencies computed at once.
+        Upper bound on the number of frequencies per block.
     verbose : bool
         Print the name and size of the file.
     sources : array_like, shape (S, 3), optional
@@ -256,17 +256,21 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
         if wave_grid is not doa_grid:
             attrs["normalized_directions"] = True
         p = create_table(f, data, attrs, extra_metadata)
-        for f0 in range(0, F, freq_chunk):
-            f1 = min(f0 + freq_chunk, F)
-            if sources is None:
-                block = np.exp(1j * (panel_pos @ wave_grid.T)[:, :, None] * kk[None, None, f0:f1])
-            else:
-                block = np.stack([point_sources(k, sources, panel_pos, np.complex128, np)
-                                  for k in kk[f0:f1]], axis=2)
-            block = block.astype(np.complex64)
-            if not np.isfinite(block).all():
-                raise FloatingPointError("non-finite free-field pressure")
-            p[:, :, f0:f1] = block
+        rows, width, _ = pressure_tile(N, G)
+        step = min(freq_chunk, 524288 // (rows * width))
+        for f0 in range(0, F, step):
+            f1 = min(f0 + step, F)
+            for r in range(0, N, rows):
+                receivers = panel_pos[r:r + rows]
+                for d in range(0, G, width):
+                    grid = wave_grid[d:d + width]
+                    src = None if sources is None else sources[d:d + width]
+                    block = np.empty((len(receivers), len(grid), f1 - f0), np.complex128)
+                    _free_field_spectrum(block, kk[f0:f1], receivers, grid, src)
+                    block = block.astype(np.complex64)
+                    if not np.isfinite(block).all():
+                        raise FloatingPointError("non-finite free-field pressure")
+                    p[r:r + rows, d:d + width, f0:f1] = block
             f["freq_done"][f0:f1] = 1
     if verbose:
         print(f"[FF ] saved free-field table: {file_label(out_h5_path)} "
