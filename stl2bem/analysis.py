@@ -1580,11 +1580,15 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
 
 
 def summarize(err: dict, key: str = None) -> str:
-    """Summarize absolute and signed angular errors in degrees."""
-    e = err[key or ("azimuth_error" if "azimuth_error" in err else "angle")]
+    """Summarize angular errors in degrees, including bias for azimuth and elevation."""
+    key = key or ("azimuth_error" if "azimuth_error" in err else "angle")
+    e = err[key]
     a = np.abs(e)
-    summary = (f"mean |err| {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, "
-               f"max {a.max():.2f}, mean signed {e.mean():+.2f}")
+    measure = "great-circle error" if key == "angle" else "|err|"
+    summary = (f"mean {measure} {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, "
+               f"max {a.max():.2f}")
+    if key != "angle":
+        summary += f", mean signed {e.mean():+.2f}"
     count = np.count_nonzero(err.get("ambiguous", False))
     if count:
         summary += f", {count} of {len(a)} with tied directions"
