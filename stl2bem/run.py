@@ -20,7 +20,8 @@ from ._inputs import (axis_value, bm_lengths, check_source_distance, frequencies
                       operator_frame, panel_integration, point_solve_precision,
                       surface_vertices, workspace_mb)
 from ._plane import plane_gap, plane_height, plane_options
-from ._table_io import frequency_status, krylov_failure, new_output, precision_failure
+from ._table_io import (frequency_status, krylov_failure, new_output, precision_failure,
+                        pressure_bytes)
 from .bem_core import (_SolveBudget, _format_size, FrequencyLimitReached, TimeLimitReached,
                        direction_grid, estimate_cost, solve_table, write_free_field)
 from .chief import _chief_cutoff, _interior_bound, _interior_notice, chief_points
@@ -773,7 +774,9 @@ def _run(args):
             f"{t / 60:.0f} min" if t < 7200 else f"{t / 3600:.1f} h")
     if 0 < t < 1:
         when = "<1 s"
-    size = est["file_mb"] * 2**20 * (2 if args.free_field else 1)
+    size = pressure_bytes(len(positions), len(doa_grid), len(freqs))
+    if args.free_field:
+        size *= 2
     arrays = "both pressure arrays" if args.free_field else "pressure array"
     solves = ("forward and adjoint" if args.check_pressure else
               "per receiver" if est["adjoint"] else "per direction")
@@ -874,7 +877,7 @@ def _run(args):
             print(f"             {band}: ~{est['iterations']:.0f} {krylov.upper()} "
                   f"iterations per solve on average, {est['columns']} column(s) per solve")
         print(f"             near-field matrix: {est['nearfield_nnz']} entries, "
-              f"preconditioner ~ {size_text} of RAM")
+              f"preconditioner ~ {size_text} of additional RAM")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
         advice = ("Try a smaller mesh or a smaller --doa_chunk." if args.solver == "iterative"

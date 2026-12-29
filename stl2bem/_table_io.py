@@ -498,17 +498,36 @@ def _correction_storage(table, n):
     table.require_dataset("solver_correction_residual", (n,), dtype="f8", fillvalue=np.nan)
 
 
+def pressure_tile(r, d):
+    """Keep a frequency chunk within 512 KiB and minimize unused edge cells."""
+    def split(a, b):
+        groups = (b + 65535) // 65536
+        width = (b + groups - 1) // groups
+        rows = 65536 // width
+        blocks = (a + rows - 1) // rows
+        height = (a + blocks - 1) // blocks
+        return height, width, height * width * blocks * groups
+
+    rows, width, total = split(r, d)
+    w, h, other = split(d, r)
+    if other < total:
+        return h, w, other
+    return rows, width, total
+
+
+def pressure_bytes(r, d, n):
+    """Storage for complex64 pressures including partial chunks, excluding metadata."""
+    cells = pressure_tile(r, d)[2] if n > 1 and r * d >= 4096 else r * d
+    return 8 * n * cells
+
+
 def create_table(table, data, attrs, extra=None):
     """Create pressure and coordinate arrays before any frequency is marked complete."""
     r, d, n = map(len, (data["positions"], data["doa_grid"], data["freqs"]))
     chunks = None
     if n > 1 and r * d >= 4096:
-        # One frequency per chunk, at most 512 KiB of complex64.
-        groups = (d + 65535) // 65536
-        width = (d + groups - 1) // groups
-        rows = 65536 // width
-        blocks = (r + rows - 1) // rows
-        chunks = ((r + blocks - 1) // blocks, width, 1)
+        rows, width, _ = pressure_tile(r, d)
+        chunks = (rows, width, 1)
     p = table.create_dataset("p", shape=(r, d, n), dtype="complex64", chunks=chunks)
     table.create_dataset("freq_done", data=np.zeros(n, dtype="u1"))
     for key, values in data.items():
