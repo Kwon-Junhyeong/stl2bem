@@ -23,6 +23,24 @@ def table(tmp_path):
     return ["inspect", str(path)]
 
 
+def test_pending_frequency_next_to_completed_sample(table, tmp_path, capsys):
+    with h5py.File(table[1], "r+") as f:
+        f["freqs"][:] = [1371, 1371.00002]
+        f["freq_done"][:] = [1, 0]
+    assert main(table) == 0
+    text = capsys.readouterr().out
+    assert "1371 to 1371.00002 Hz" in text
+    assert "First incomplete: 1371.00002 Hz" in text
+    assert load_table(table[1], band=(1371, 1371)).freqs.tolist() == [1371]
+    message = r"incomplete table at 1371\.00002 Hz"
+    with pytest.raises(ValueError, match=message):
+        load_table(table[1], band=(1371.00002, 1371.00002))
+    output = tmp_path / "pending.csv"
+    with pytest.raises(ValueError, match=message):
+        write_csv(table[1], output, azimuth=0)
+    assert not output.exists()
+
+
 def test_summary_and_frequency_slice(table, monkeypatch, capsys):
     reads = []
     read = h5py.Dataset.__getitem__
