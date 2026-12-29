@@ -30,8 +30,8 @@ gpu = ["cupy-cuda12x"]                      # CUDA 12; for other CUDA versions i
 numba = ["numba>=0.57"]
 prep = ["scikit-image>=0.19"]
 step = ["gmsh>=4.15"]
-sofa = ["sofar>=1.1"]
-dev = ["pytest", "numba>=0.57", "scikit-image>=0.19", "sofar>=1.1", "build", "twine"]
+sofa = ["sofar>=1.1", "netCDF4"]
+dev = ["pytest", "numba>=0.57", "scikit-image>=0.19", "sofar>=1.1", "netCDF4", "build", "twine"]
 
 [project.urls]
 Repository = "https://github.com/Kwon-Junhyeong/stl2bem"

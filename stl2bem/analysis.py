@@ -424,6 +424,16 @@ class Table:
             The check excludes scattering by the body.
         """
         f, p = _pressure_grid(self)
+        rate, n, weight = self._impulse_grid(f, sample_rate, taper_from)
+        _check_impulse_edges(p, n, weight)
+        time = (np.arange(n) - n // 2) / rate
+        response = np.empty((*p.shape[:2], n))
+        for i, channel in enumerate(p):
+            response[i] = _impulse_samples(channel, n, weight)
+        return time, response
+
+    def _impulse_grid(self, f, sample_rate, taper_from):
+        """Check the frequency grid and return the sampling rate, length and window."""
         if not np.any(f == 0):
             raise ValueError("impulse responses require equally spaced frequencies starting "
                              "at 0 Hz. Compute the missing frequencies with the same settings "
@@ -435,15 +445,13 @@ class Table:
             raise ValueError("impulse responses require equally spaced frequencies")
         rate = _scalar(sample_rate, "sample_rate")
         length = rate / spacing
-        if not np.isfinite(length) or length > np.iinfo(np.intp).max:
+        if not np.isfinite(length) or length > np.iinfo(np.intp).max // 8:
             raise ValueError("sample_rate divided by the frequency spacing is too large")
         n = round(length)
         if n < 2 * (f.size - 1):
             raise ValueError("sample_rate must be at least twice the highest frequency")
         if not np.isclose(length, n, rtol=1e-12, atol=0):
             raise ValueError("sample_rate must be an integer multiple of the frequency spacing")
-        if np.any(p[..., 0].imag != 0):
-            raise ValueError("pressure at 0 Hz must be real")
         weight = np.ones_like(f)
         if taper_from is not None:
             start = _scalar(taper_from, "taper_from")
@@ -453,20 +461,9 @@ class Table:
             x = np.maximum(f - start, 0) / (f[-1] - start)
             weight = 0.5 + 0.5 * np.cos(np.pi * x)
             weight[-1] = 0
-        elif n == 2 * (f.size - 1):
-            edge = p[..., -1]
-            if np.any(np.abs(edge.imag) > 1e-12 * np.abs(edge.real)):
-                raise ValueError("complex pressure at the Nyquist frequency. Increase "
-                                 "sample_rate or set taper_from to end the band at zero")
-
         gap = self.attrs.get("interpolation_spacing_hz", 0.)
         _warn_direct_delay(self, max(spacing, gap), interpolating=gap > spacing)
-        time = (np.arange(n) - n // 2) / rate
-        response = np.empty((*p.shape[:2], n))
-        for i, channel in enumerate(p):
-            values = np.fft.irfft(channel * weight, n=n, axis=-1)
-            response[i] = np.fft.fftshift(values, axes=-1)
-        return time, response
+        return rate, n, weight
 
     def azimuth_rms(self, elevation=0, *, distance=None):
         """Compute the root mean square of pressure magnitudes at one elevation.
@@ -1025,6 +1022,23 @@ def _warn_direct_delay(table, spacing, *, interpolating=False):
                 return
 
 
+def _check_impulse_edges(p, n, weight):
+    """Reject complex DC and untapered Nyquist bins before a real inverse FFT."""
+    if np.any(p[..., 0].imag != 0):
+        raise ValueError("pressure at 0 Hz must be real")
+    if n == 2 * (len(weight) - 1) and weight[-1]:
+        edge = p[..., -1]
+        if np.any(np.abs(edge.imag) > 1e-12 * np.abs(edge.real)):
+            raise ValueError("complex pressure at the Nyquist frequency. Increase "
+                             "sample_rate or set taper_from to end the band at zero")
+
+
+def _impulse_samples(p, n, weight):
+    """Return real samples centred at the incident wave's arrival at the origin."""
+    values = np.fft.irfft(p * weight, n=n, axis=-1)
+    return np.fft.fftshift(values, axes=-1)
+
+
 def _pressure_grid(table):
     f = frequencies(table.freqs)
     p = np.asarray(table.p)
@@ -1276,6 +1290,41 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     return _load_table(path, receivers, elevations, band)
 
 
+def _require_complete(f, freqs, done, f_idx):
+    """Check convergence and pressure records for the selected frequency indices."""
+    if not done[f_idx].all():
+        _, failed, mismatch = frequency_status(f, freqs)
+        if failed[f_idx].any():
+            hz = freqs[f_idx[failed[f_idx]][0]]
+            if "direct_method" in f:
+                raise ValueError(f"invalid refinement record at {axis_value(hz)} Hz. "
+                                 "Resume the calculation or select a completed band.")
+            index = f_idx[failed[f_idx]][0]
+            detail = krylov_failure(f, index)
+            if precision_failure(f, index):
+                raise ValueError(f"incomplete iterative result at {axis_value(hz)} Hz. "
+                                 f"{detail}")
+            detail = detail or "Increase the iteration limit or select a converged band."
+            raise ValueError(f"iterative solver did not converge at {axis_value(hz)} Hz. "
+                             f"{detail}")
+        if mismatch[f_idx].any():
+            hz = freqs[f_idx[mismatch[f_idx]][0]]
+            raise ValueError(f"pressure check incomplete or failed at {axis_value(hz)} Hz")
+        hz = freqs[f_idx[~done[f_idx]][0]]
+        raise ValueError(f"incomplete table at {axis_value(hz)} Hz. Resume the calculation "
+                         "or select a completed band.")
+    warn_unverified_solve(f, f_idx)
+
+
+def _validate_pressure(p, hz, attrs):
+    """Check finite pressures and the plane-wave reference at zero frequency."""
+    if not np.isfinite(p).all():
+        raise ValueError("selected pressures contain non-finite values")
+    if ("setup_sha256" in attrs and attrs.get("incidence") == "plane"
+            and not np.all(p[:, :, hz == 0] == plane_wave_dc(attrs))):
+        raise ValueError("inconsistent plane-wave pressure at 0 Hz")
+
+
 def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
     """Read selected samples. A ring requires an exact elevation and a single range."""
     with h5py.File(path, "r") as f:
@@ -1298,34 +1347,9 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
         f_idx = np.flatnonzero(_band_mask(freqs, band))
         if not f_idx.size:
             raise ValueError("no frequencies in the selected band")
-        if not done[f_idx].all():
-            _, failed, mismatch = frequency_status(f, freqs)
-            if failed[f_idx].any():
-                hz = freqs[f_idx[failed[f_idx]][0]]
-                if "direct_method" in f:
-                    raise ValueError(f"invalid refinement record at {axis_value(hz)} Hz. "
-                                     "Resume the calculation or select a completed band.")
-                index = f_idx[failed[f_idx]][0]
-                detail = krylov_failure(f, index)
-                if precision_failure(f, index):
-                    raise ValueError(f"incomplete iterative result at {axis_value(hz)} Hz. "
-                                     f"{detail}")
-                detail = detail or "Increase the iteration limit or select a converged band."
-                raise ValueError(f"iterative solver did not converge at {axis_value(hz)} Hz. "
-                                 f"{detail}")
-            if mismatch[f_idx].any():
-                hz = freqs[f_idx[mismatch[f_idx]][0]]
-                raise ValueError(f"pressure check incomplete or failed at {axis_value(hz)} Hz")
-            hz = freqs[f_idx[~done[f_idx]][0]]
-            raise ValueError(f"incomplete table at {axis_value(hz)} Hz. Resume the calculation "
-                             "or select a completed band.")
-        warn_unverified_solve(f, f_idx)
+        _require_complete(f, freqs, done, f_idx)
         p = read_pressure(f["p"], r_idx, d_idx, f_idx)
-        if not np.isfinite(p).all():
-            raise ValueError("selected pressures contain non-finite values")
-        if ("setup_sha256" in attrs and attrs.get("incidence") == "plane"
-                and not np.all(p[:, :, freqs[f_idx] == 0] == plane_wave_dc(attrs))):
-            raise ValueError("inconsistent plane-wave pressure at 0 Hz")
+        _validate_pressure(p, freqs[f_idx], attrs)
         src = sources[d_idx] if sources is not None else None
         if notice := previous_precision_notice(f, freqs[f_idx], pos[r_idx], src):
             warnings.warn(notice, RuntimeWarning, stacklevel=2)
