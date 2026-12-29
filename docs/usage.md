@@ -162,6 +162,77 @@ Start a new file to apply the 0.9.0 corrections to an earlier sweep.
 For large tables, the command line and `solve_table` write one frequency at a time.
 `simulate` holds the full result in memory, including when saving a copy with `out`.
 
+### Reflection from a rigid plane
+
+Use `rigid_plane_z` for a rigid device suspended above a rigid floor or
+tabletop. The plane extends indefinitely. Its height is in metres along
+the z axis **after recentering**. The [housing](../examples/array)
+is 20 mm tall. With the default bounding box centre at the origin,
+the bottom is at −10 mm. A plane at −80 mm leaves a 70 mm air gap.
+
+```python
+import numpy as np
+import stl2bem as bem
+
+table = bem.simulate(
+    "housing.stl", "mics.csv", units="mm",
+    freqs=np.arange(0, 2100, 100), azimuths=[0, 90, 180, 270],
+    elevations=[0, 30, 60], rigid_plane_z=-0.08,
+)
+above_floor = table.spectrum(90, 30)
+```
+
+Each row of `above_floor` is a microphone spectrum. The pressure includes the
+incident wave, its reflection and repeated scattering between the device
+and the plane. The reference is the **direct** wave at the origin. At 0 Hz
+the ratio is two. `free_field` still gives the direct wave alone.
+
+On the command line use `--rigid_plane_z -0.08`. The default elevation grid
+then runs from 0° to 90°. With explicit azimuths alone the elevation is 0°.
+Use the direct solver in double precision with the CHIEF formulation.
+CHIEF points are optional. Both the device and all microphone evaluation
+points must be strictly above the plane. A device resting on the plane,
+a coated surface and a point source require different models.
+
+In a narrow gap the pressure can change substantially under mesh refinement.
+If the distance to the image of a face can be smaller than its longest edge,
+the default integration switches to `near`. Refine the facing surfaces and
+compare the [complex pressures](#comparing-two-meshes) before relying on
+the result. The CLI time and memory estimates exclude the reflected contributions.
+
+### Refinement near point sources
+
+A point source can be much closer to one triangle than the wavelength.
+The pressure may vary rapidly across that triangle even at low frequencies.
+Use `--dry_run` to check the source clearance. If a source is closer to a
+triangle than its longest edge, the warning reports the pair with the
+smallest ratio of distance to edge length. Source numbers start at one.
+For point sources and `receivers="field"`, the same check applies to
+microphones in air. Surface and snapped microphones use a different
+evaluation rule.
+
+For the same housing, place a point source 38 mm from the origin on each
+side along the x axis. Use `source_edge_ratio=1` to limit the longest edge
+of each triangle to its distance from the nearest source. In field mode,
+the nearest field microphone also sets a limit. The same mesh serves all
+frequencies and source directions.
+
+```python
+import stl2bem as bem
+
+options = dict(units="mm", source_distance=0.038, azimuths=[0, 180],
+               source_edge_ratio=1, max_triangles=2000)
+rows = bem.inspect_microphones("housing.stl", "mics.csv", **options)
+table = bem.simulate("housing.stl", "mics.csv", freqs=[0, 500, 1000, 1500, 2000], **options)
+```
+
+The CLI equivalents are `--source_distance 0.038 --azimuths 0 180`,
+`--source_edge_ratio 1` and `--max_triangles 2000`. Reduce the ratio
+to check convergence. A finer mesh can change the nearest triangle centre
+in `snap` mode. Keep the same refinement options when checking microphone
+positions. The ratio limits mesh size locally. It gives no bound on the
+pressure error, particularly in narrow passages or near a second wall.
+
 ### Interior constraints on a rigid body
 
 Use `--chief_band` to skip the extra equations at low frequencies and increase their
@@ -266,6 +337,42 @@ requires one worker. To resume a parallel run with one worker, specify
 `--backend numpy --precision double --resume`. Times in `frequency_seconds`
 can overlap. Use `solve_seconds` for elapsed solver time.
 
+### Assembling a frequency band in C++
+
+For a rigid body in free space, the optional C++ extension reuses panel
+geometry across frequencies. It can help when assembling the boundary
+matrix takes a large share of the sweep. If factorization dominates,
+compare elapsed time with [parallel frequency solves](#solving-frequencies-in-parallel)
+on the same grid. The extension does not change the factorization.
+
+Build from the source directory with CPython and a C++17 compiler.
+In a POSIX shell, run
+
+```bash
+STL2BEM_BUILD_BAND=1 python -m pip install --no-cache-dir .
+```
+
+In PowerShell, run
+
+```powershell
+$env:STL2BEM_BUILD_BAND = "1"
+python -m pip install --no-cache-dir .
+```
+
+Pass `cpu_band_threads=2` to `simulate` or `solve_table`, or use
+`--cpu_band_threads 2`. This sets the thread count for assembly only
+(1 to 64). Use the direct CPU solver in double precision, plane waves,
+one frequency worker, and one or three quadrature points. The solver
+accepts the conventional boundary integral equation with or without
+CHIEF points. Use automatic, analytic or near integration.
+
+Check `--dry_run` first. The geometry cache and up to four boundary
+matrices must fit within `--budget_mb`. The solver needs additional
+memory for factorization. In Python, `estimate_cost` reports the matrix
+count in `band_slots` and their combined size with the cache in `band_bytes`.
+To pause, set `--max_frequencies` and continue with `--resume`. The C++
+assembly path does not accept a time limit.
+
 ### Reusing receiver solutions across frequencies
 
 For closely spaced frequencies, try `--solver iterative --reuse_adjoint`.
@@ -305,11 +412,18 @@ bound. The attribute `interior_bound_hz` gives the bound itself.
 
 This warning identifies frequencies worth checking. A sharp peak can also
 come from air in an open cavity. Keep the mesh and microphone positions
-fixed and repeat the affected frequencies with CHIEF points or the direct
-Burton-Miller solver. A small residual alone cannot distinguish the two
-effects.
+fixed and repeat the affected frequencies with CHIEF points. In Python,
+check `table.attrs["use_chief"]` to see whether the solver found interior
+points. If it found none, you can supply verified interior coordinates
+to `solve_table` with `chief_points`. In free space you can also use the
+direct Burton-Miller solver. The rigid plane requires the conventional
+equation. A small residual alone cannot distinguish the two effects.
 
 ## Microphone coordinates
+
+Different input positions can project to the same surface point.
+If you see this warning, check the channel coordinates and their units
+before using the table for localization.
 
 ### Head and speaker arrays
 
@@ -566,6 +680,39 @@ stl2bem --stl pad/box.stl --units m --mics pad/mics.csv --materials pad/pad.npz 
 The CLI grid includes elevations −90°, 0° and 90° per azimuth. Compare
 `p[:, 1::3, :]` in `cli.h5` with `p` in `pad.h5`. For the horizontal plane alone, use `--n_el 1`.
 
+## Comparing a table with recordings
+
+Record one source at a time with synchronized channels. Use the same time
+window for every microphone. With an unknown source level and phase,
+`compare_recordings` fits one complex amplitude per source and frequency
+across all microphones. The fit removes any common gain and delay.
+
+Pass the measured spectra in channel, source, frequency order. For plane
+waves, supply the measured directions as unit vectors in `doa`. For point
+sources, pass their coordinates in metres in `sources`. The source and
+frequency axes must match the table. If the recorder channels differ from
+the microphone order, supply their zero-based indices in model order.
+
+For the four microphones in [the grid example](#frequencies-and-source-directions),
+save your spectra, frequencies in Hz and directions as `spectra`, `freqs` and
+`doa` in `recordings.npz`.
+
+```python
+import numpy as np
+from stl2bem import compare_recordings
+
+with np.load("recordings.npz") as data:
+    result = compare_recordings("grid.h5", data["spectra"], freqs=data["freqs"],
+                                doa=data["doa"], channels=[1, 3, 0, 2], reference=0)
+print(np.nanmedian(result["relative_error"], axis=0))
+```
+
+Here microphone 0 uses recording channel 1. The other channels are
+compared with that reference. `level_db` and `phase_deg` give measured
+minus predicted differences. Set `min_amplitude` to the recording noise
+floor and check `valid` before using these ratios. The vector error
+`relative_error` includes weak channels even when the reference is silent.
+
 ## Localization error of a table
 
 ### Comparing two microphone layouts
@@ -598,14 +745,21 @@ from stl2bem.analysis import azimuth_ring, doa_error, free_field, load_table, su
 
 body = load_table("grid.h5", elevations=[0], band=(500, 2000))
 model = free_field(body, doa=azimuth_ring(360))
-errors = doa_error(body, model, method="srp-phat", search="azimuth")
+errors = doa_error(body, model, method="srp-phat", search="azimuth", min_separation=30)
 print(summarize(errors))
+print(errors["separation"], errors["score_gap"])
 ```
 
 The input has 12 horizontal sources spaced 30° apart. The estimator
 searches 360 azimuths at 1° intervals. A 30° search can hide smaller errors.
 `search="azimuth"` adds the signed azimuth error. To test a subset, pass
 zero-based indices in `sources`. The results follow that order.
+
+Here `min_separation=30` also finds the highest scoring direction at least
+30° from each estimate. `alternative` holds those unit vectors and
+`separation` gives the angles in degrees. A small `score_gap` means that
+two distinct directions fit the data almost equally well. Scores depend
+on the estimator and frequency band.
 
 For point sources, `free_field(body)` keeps the stored source positions.
 Passing `doa` alone selects plane waves, even if the input contains point
@@ -631,7 +785,12 @@ among them. `errors["elevation_error"]` is positive when the estimate lies
 above the source. `errors["elevation_bounds"]` gives the minimum and maximum
 signed elevation errors in degrees. The estimate uses the first maximum.
 Scores within `1e-14 + 1e-12 * abs(peak)` of the maximum count as tied.
-The bounds cover only these ties. They do not estimate the effects of noise.
+Rounding a pressure table for storage can break a tie. The bounds also
+include directions whose relative microphone responses match the winner
+to storage precision at every selected frequency. SRP-PHAT compares
+relative phases. MUSIC also compares relative amplitudes. The reported
+scores and `score_gap` retain any rounding differences. These bounds
+do not estimate the effects of noise.
 
 To check interpolation at the same elevation, keep every other direction
 and estimate the pressures at the six omitted azimuths. The input to
@@ -712,6 +871,15 @@ a new solve.
 
 ### Interpolating across elevations
 
+Above a rigid plane the reflected path varies with elevation. If the phase
+difference between the direct and reflected waves changes by half a cycle
+or more between sampled elevations, the solver warns when you interpolate
+inside that interval. Large errors are possible even below this limit.
+Check a few intermediate directions with a direct solve. For many directions,
+use `save_adjoint=True` and
+[`evaluate_directions`](#evaluating-new-directions-from-saved-receiver-rows)
+to evaluate the waves at the new angles without interpolation.
+
 For a pressure table without saved rows, `Table.interpolate_directions`
 estimates pressures between sampled directions. It needs at least four
 elevations. Each ring away from the poles must contain four or more
@@ -759,6 +927,9 @@ winding, fix the orientation in the source model and export the STL again.
 
 If the STL includes a separate inner wall around a sealed pocket, the mesh
 report flags possible enclosed shells. All triangles are retained by default.
+A microphone assigned to a sealed inner wall is rejected in both `surface` and
+`snap` modes. After removing a wall, check where each microphone lands with
+`inspect_microphones`. Set `max_receiver_dist` in metres to limit the move.
 To omit enclosed shells without changing the outer triangles, run
 
 ```bash
@@ -841,6 +1012,8 @@ segment. At those locations, also check the field with finer rim segments.
 The solver uses double precision on the CPU for incident plane waves.
 It assumes rigid walls and lossless air. It rejects frequencies at or
 above the first interior Dirichlet frequency of the bounding box.
+This limit depends on the housing dimensions. A finer mesh does not
+raise it.
 `max_order` limits each dense system and transverse eigenproblem to
 4,096 unknowns by default. Raising it increases memory requirements.
 The output is a complete HDF5 table. This function cannot resume a
@@ -850,19 +1023,19 @@ partial run. See [Vented housings](method.md#vented-housings).
 
 ### STEP solids
 
-With the [STEP extra](#optional-packages), one STEP file can contain a single solid or
-several bodies separated by air. Keep all parts in the same coordinate frame.
-From `examples/array`, mesh the ported housing and calculate four horizontal responses.
+The [STEP extra](#optional-packages) meshes closed solids in the same CAD frame.
+From `examples/array`, calculate the response of the vented housing for four horizontal
+directions at 500, 1000, 1500 and 2000 Hz.
 
 ```bash
-stl2bem --step housing.step --units mm --target_edge 5 --mics mics.csv --frequencies 2000 --azimuths 0 90 180 270 --precision double --out cad.h5
+stl2bem --step housing.step --units mm --target_edge 5 --mics mics.csv --frequencies 500 1000 1500 2000 --azimuths 0 90 180 270 --precision double --out cad.h5
 ```
 
 ```python
 import stl2bem as bem
 
 table = bem.simulate("housing.step", "mics.csv", units="mm", target_edge=5,
-                     freqs=2000, azimuths=[0, 90, 180, 270])
+                     freqs=[500, 1000, 1500, 2000], azimuths=[0, 90, 180, 270])
 ```
 
 STEP stores the unit of the model. Here `mm` specifies the unit of the requested edge
@@ -883,7 +1056,17 @@ stl2bem-prep housing.step --units mm --target_edge 5 --out housing_5mm.stl
 
 Use `--max_triangles` with `stl2bem` or `stl2bem-prep` to reject a mesh whose
 estimated or final triangle count exceeds the limit. Meshing can use more memory than the estimate suggests.
-For touching or overlapping parts, fuse them in CAD or use the STL workflow below.
+
+By default, parts must be separated by air. For a sealed joint, pass
+`--fuse_touching` to either command or `fuse_touching=True` to `mesh_from_step`,
+`inspect_microphones`, `simulate` or `refine_frequencies`. The mesher joins parts
+that share a face and leaves the STEP file unchanged. Compare `n_solids` with
+`n_solids_after_fusion` in the table attributes. Use `--exterior_only` in the
+solver if the joint encloses an air pocket.
+
+Keep a gap open if sound can pass through it. Gaps below the CAD tolerance
+may be indistinguishable from contact. Resolve overlaps and contacts at a
+point or along an edge in CAD before meshing.
 If the CAD has a gap but the triangles intersect, reduce `--target_edge`. A finer
 rim can also help when a shaft fits inside a circular opening.
 
@@ -1131,17 +1314,16 @@ file space. Review custom metadata, filenames and any SOFA contact details separ
 
 Use the [STEP example](#step-solids) to create `cad.h5` with a target edge length
 of 5 mm. In the same folder, reduce the target to 3.5 mm. Keep the microphone
-coordinates, frequency, directions and precision fixed.
+coordinates, frequencies, directions and precision fixed.
 
 ```bash
-stl2bem --step housing.step --units mm --target_edge 3.5 --mics mics.csv --frequencies 2000 --azimuths 0 90 180 270 --precision double --out fine.h5
+stl2bem --step housing.step --units mm --target_edge 3.5 --mics mics.csv --frequencies 500 1000 1500 2000 --azimuths 0 90 180 270 --precision double --out fine.h5
 stl2bem compare cad.h5 fine.h5 --limits 1 0.1 1 --maxima --csv changes.csv
 ```
 
 The second table supplies the reference pressure for relative differences.
-The four rows of `changes.csv` correspond to the four microphones at 2000 Hz
-and zero elevation. To check a band, compute both tables on the same frequency
-grid.
+Each of the four frequencies has one row per microphone at zero elevation
+in `changes.csv`.
 
 To check the second microphone in the horizontal plane, select its row
 in `mics.csv` and the elevation. The command reads only the selected
@@ -1181,7 +1363,8 @@ in both tables for that row.
 import stl2bem as bem
 
 for row in bem.compare_tables("cad.h5", "fine.h5", limits=(1, 0.1, 1), maxima=True):
-    print(row["microphone"], row["status"], row["level_db_max"], row["level_azimuth_deg"])
+    print(row["frequency_hz"], row["microphone"], row["status"],
+          row["level_db_max"], row["level_azimuth_deg"])
 ```
 
 With `--limits`, the report identifies the lowest frequency outside the limits
@@ -1243,7 +1426,7 @@ A small difference from one mesh can be misleading near a resonance. To check
 the reference itself, compute a third table with the same microphones and sources.
 
 ```bash
-stl2bem --step housing.step --units mm --target_edge 3 --mics mics.csv --frequencies 2000 --azimuths 0 90 180 270 --precision double --out check.h5
+stl2bem --step housing.step --units mm --target_edge 3 --mics mics.csv --frequencies 500 1000 1500 2000 --azimuths 0 90 180 270 --precision double --out check.h5
 stl2bem compare cad.h5 fine.h5 --second_reference check.h5 --limits 1 0.1 1 --csv pairs.csv
 ```
 
@@ -1470,6 +1653,12 @@ from full weight at 1500 Hz to zero at 2000 Hz to limit ringing. Higher
 frequencies remain zero. A higher output rate gives more samples in the same
 period. To lengthen the period, compute more closely spaced frequencies.
 
+When the sound speed is known, stl2bem checks the direct arrival and any
+specular reflection from the rigid plane against the centred period.
+Interpolation can hide an arrival that the original frequency grid missed.
+The check excludes paths scattered by the body. Verify intermediate frequencies
+with independent solves even if no warning appears.
+
 The grid must start at 0 Hz and have equal spacing. The output rate must be
 an integer multiple of that spacing. If the last frequency is half the output
 rate, its pressure must be real. For a complex value, use a higher rate or
@@ -1549,9 +1738,19 @@ check if you add these results to the fit.
 
 By default the selection compares a cubic spline with linear interpolation.
 With `rational_order=2`, it compares quadratic and linear denominators.
-Set `min_spacing` in Hz to keep the selected checks apart. Both fits can
-miss the same feature. Agreement at the selected frequencies alone cannot
-establish accuracy across the band.
+To compare the same quadratic fit with a cubic denominator, set
+`compare_order=3`. Set `min_spacing` in Hz to keep the selected checks
+apart. Both fits can miss the same resonance. Include independent
+checks near expected peaks and in each part of the band. Agreement
+at the suggested points alone cannot establish an error bound.
+
+A least-squares curve can miss a stored value even though the table
+returns it at that exact frequency. For a continuous fit, set
+`spline_residual=True` in both
+`interpolate_frequencies` and `suggest_frequency_checks` with a rational
+order. This fits a cubic spline to the numerator error at the samples.
+A small denominator can amplify this correction. Check the result at
+frequencies you left out of the fit.
 
 Near a resonance, small changes in the samples can produce much larger
 changes between them. To check the effect of solver precision, repeat the
@@ -1756,6 +1955,11 @@ A directory alone can select a different filename when the integration changes.
 You can still read completed frequencies when a new solve requires a
 different file. Choose a new output path to keep the original results.
 
+From 0.11.0, the solver evaluates solid angles near edges and vertices
+with higher precision. If the microphone weights have changed, finish a
+partial table with its original version or recompute it in a new file.
+Use the same `rigid_plane_z` for every band when combining tables.
+
 For tables from 0.8.0, start a new file in these cases.
 
 - A microphone near a triangle edge on a flat face uses a different surface
@@ -1819,6 +2023,12 @@ In SOFA, `Data.Real` and `Data.Imag` use the order (source, receiver, frequency)
 `SourcePosition` stores azimuth and elevation in degrees and distance in metres.
 The distance is 1 m by convention for plane waves. For point sources it is
 the distance from the phase origin.
+
+For a large table, pass the HDF5 path to `write_sofa`. With a version of
+`sofar` that supports stream verification, the exporter reads frequency
+blocks for transfer functions and complete spectra in groups for impulse
+responses. It replaces an existing SOFA file only after the new file is ready.
+Leave space for both files during conversion.
 
 To share the [housing impulse responses](#impulse-response), use the
 same sampling rate and taper as in the Python example above.
