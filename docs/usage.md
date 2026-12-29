@@ -612,7 +612,10 @@ Passing `doa` alone selects plane waves, even if the input contains point
 sources. For a search circle 10 cm from the phase origin, use
 `free_field(body, doa=azimuth_ring(360), source_distance=0.1)`.
 To search at several distances, repeat each direction and supply its
-distance in metres in the same order.
+distance in metres in the same order. Pass the same radius to `spectrum`
+or `response` to select a distance. For example, if you stored a radius
+as `np.float32(0.1)`, reuse that value. The Python float `0.1` specifies
+a slightly different distance.
 
 Match the frequency grid and channel order between the observation and
 steering tables. `doa_error` warns if each microphone has a unique match
@@ -1827,7 +1830,8 @@ python -m stl2bem.sofa sweep.h5 sweep.sofa --sample-rate 16000 --taper-from 1500
 This writes a GeneralFIR 1.0 file. In Python, use
 `write_sofa("sweep.h5", "sweep.sofa", sample_rate=16000, taper_from=1500)`.
 The command requires `--overwrite` to replace a file. The Python function
-replaces the destination by default.
+replaces the destination only after the new file has been written.
+Use an integer from 0 to 9 for the Python `compression` argument.
 
 `Data.IR` has axes (source, receiver, sample). Add `Data.Delay` to the
 zero-based sample index before dividing by `Data.SamplingRate` to recover
