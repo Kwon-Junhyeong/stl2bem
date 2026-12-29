@@ -180,12 +180,14 @@ def build_parser():
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
                    help="points per triangle for the dynamic term (default 1)")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
-                   help="auto: CPU for impedance, otherwise GPU if available")
+                   help="auto: CPU for impedance or parallel frequencies, "
+                        "otherwise GPU if available")
     g.add_argument("--precision", default=None, choices=["single", "double", "mixed"],
                    help="mixed uses single precision LU or GPU QR factors for direct "
                         "refinement or single precision GMRES products with double precision "
                         "residuals for rigid bodies "
-                        "(default: double for impedance, --check_pressure or --reuse_adjoint, "
+                        "(default: double for impedance, --check_pressure, --reuse_adjoint "
+                        "or parallel frequencies, "
                         "single otherwise)")
     g.add_argument("--dtype", default=None, choices=["c64", "c128"],
                    help="older name of --precision")
@@ -195,6 +197,9 @@ def build_parser():
                    help="workspace for assembly and iterative solves [MiB]")
     g.add_argument("--save_adjoint", action="store_true",
                    help="save receiver rows for additional plane-wave directions")
+    g.add_argument("--frequency_workers", type=_positive_int, default=1, metavar="N",
+                   help="concurrent CPU factorizations for rigid plane waves "
+                        "(direct, double precision, default: 1)")
     g.add_argument("--reuse_adjoint", action="store_true",
                    help="start from previous receiver solutions at equally spaced "
                         "frequencies (iterative solver, double or mixed precision)")
@@ -455,6 +460,14 @@ def _run(args):
     if args.resolve_seams is not None and args.receivers != "surface":
         raise SystemExit("--resolve_seams and --no_resolve_seams require --receivers surface")
     precision = args.precision or {"c64": "single", "c128": "double"}.get(args.dtype)
+    if args.frequency_workers > 1:
+        if (args.backend == "cupy" or args.solver != "direct" or coated
+                or args.formulation != "chief" or precision not in (None, "double")
+                or args.source_distance is not None or budget):
+            raise SystemExit("--frequency_workers above 1 requires direct CPU solves for "
+                             "rigid plane waves in double precision without --time_limit")
+        args.backend = "numpy"
+        precision = "double"
     precise = coated or args.check_pressure or args.reuse_adjoint
     precision = precision or ("double" if precise else "single")
     if args.reuse_adjoint:
@@ -651,7 +664,8 @@ def _run(args):
             krylov=method, integration=args.integration, dyn_quad=args.dyn_quad,
             nearfield_nnz=nearfield.nnz if nearfield is not None else None,
             check_pressure=args.check_pressure, mixed=precision == "mixed",
-            correction_nnz=correction, reuse_adjoint=args.reuse_adjoint)
+            correction_nnz=correction, reuse_adjoint=args.reuse_adjoint,
+            frequency_workers=args.frequency_workers)
 
     low = None
     if cutoff is not None and n_chief and freqs[0] <= cutoff:
@@ -665,6 +679,11 @@ def _run(args):
                                           for s in (low, est))
         for key in ("memory_gb", "gpu_gb"):
             est[key] = max(est[key], low[key])
+        if args.frequency_workers > 1:
+            # Workers can span the cutoff. Only the first factor of the
+            # entire sweep is computed before the pool starts.
+            combined = estimate(freqs, n_chief, krylov)
+            est["memory_gb"] = max(est["memory_gb"], combined["memory_gb"])
     else:
         est = estimate(freqs, n_chief, krylov)
     if (args.solver == "iterative" and args.krylov == "auto"
@@ -691,6 +710,9 @@ def _run(args):
         print(f"             pressure buffer in RAM: {buf_size}")
     print(f"  reference: solve time {when} for the full grid excluding setup and output "
           f"({'GPU' if bk.gpu else 'CPU'} in docs/validation.md)")
+    if args.frequency_workers > 1:
+        print(f"             up to {args.frequency_workers} simultaneous factorizations, "
+              "time estimate for one worker")
     if wide and single:
         print("             time estimate excludes the cost of double precision coordinates")
     uses_gmres = gmres_possible and (
@@ -874,7 +896,7 @@ def _run(args):
             solver=args.solver, tol=args.tol, maxiter=args.maxiter, krylov=args.krylov,
             nearfield=nearfield, check_pressure=args.check_pressure, time_limit=budget,
             max_frequencies=args.max_frequencies, save_adjoint=args.save_adjoint,
-            reuse_adjoint=args.reuse_adjoint,
+            reuse_adjoint=args.reuse_adjoint, frequency_workers=args.frequency_workers,
             **receiver_args, **material)
     if args.dry_run:
         labels, counts = np.unique(result, return_counts=True)
