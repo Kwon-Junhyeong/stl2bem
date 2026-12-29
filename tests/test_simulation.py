@@ -800,3 +800,21 @@ def test_point_source_and_field_microphone_preview(device):
     with pytest.raises(ValueError, match="inside the body"):
         bem.inspect_microphones(body, mic, units="mm", receivers="field",
                                 azimuths=0, source_distance=.003)
+
+
+def test_coincident_microphones_after_stl_rounding(tmp_path, capsys):
+    center = 1.e4
+    v, t = box(.125, .125, .125, 2, center=(center,) * 3)
+    path = bem.write_stl(tmp_path / "offset.stl", v[t])
+    mics = np.full((2, 3), center + .0625)
+    mics[1, 1] -= .0002
+    with pytest.warns(UserWarning, match="same evaluation point") as notices:
+        rows = bem.inspect_microphones(path, mics, units="m")
+    assert len(notices) == 1
+    assert not np.array_equal(rows[0].projected, rows[1].projected)
+    np.testing.assert_array_equal(rows[0].position_m, rows[1].position_m)
+    coords = tmp_path / "mics.csv"
+    np.savetxt(coords, mics[[0, 0]], delimiter=",")
+    main(["--stl", str(path), "--units", "m", "--mics", str(coords), "--frequencies", "200",
+          "--azimuths", "0", "--backend", "numpy", "--dry_run"])
+    assert "identical stored coordinates" in capsys.readouterr().out
