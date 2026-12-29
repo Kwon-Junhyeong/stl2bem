@@ -776,7 +776,27 @@ def test_preview_of_refined_microphones(device):
     table = bem.simulate(body, mics, freqs=[500, 1000], backend="numpy", **opts)
     np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
     opts.pop("azimuths")
-    with pytest.raises(ValueError, match="requires azimuths"):
+    with pytest.raises(ValueError, match="provide azimuths"):
         bem.inspect_microphones(body, mics, **opts)
     with pytest.raises(ValueError, match="strictly above"):
         bem.inspect_microphones(body, mics, units="mm", rigid_plane_z=0.)
+
+
+def test_point_source_and_field_microphone_preview(device):
+    body, _ = device
+    mic = [[-37., 0., 10.]]
+    opts = dict(units="mm", receivers="field", azimuths=0, source_distance=.25)
+    with pytest.warns(RuntimeWarning, match="Field microphone 1 is 1 mm"):
+        bem.inspect_microphones(body, mic, **opts)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        opts.update(source_edge_ratio=1., max_triangles=1200)
+        preview = bem.inspect_microphones(body, mic, **opts)
+        table = bem.simulate(body, mic, freqs=[100, 500], **opts, backend="numpy")
+    assert table.attrs["n_full_mesh"] > 12
+    np.testing.assert_array_equal(table.positions[0], preview[0].position_m)
+    with pytest.raises(ValueError, match="coincide"):
+        bem.inspect_microphones(body, [[250., 0., 10.]], **opts)
+    with pytest.raises(ValueError, match="inside the body"):
+        bem.inspect_microphones(body, mic, units="mm", receivers="field",
+                                azimuths=0, source_distance=.003)
