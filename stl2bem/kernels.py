@@ -99,6 +99,7 @@ class Elements:
         self.real_dtype = real_dtype
         self._near_self = None
         self._cache_boundary = False
+        self._frequency_workers = 1
         self._boundary_geometry = None
         self._near_extra = []
 
@@ -257,10 +258,12 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
             if not reuse:
                 cache = np.empty((1 + 2 * len(el.qw), N, N), dtype=x_all.dtype)
     if threads is None:
-        threads = 1 if bk.gpu else max(1, min(16, os.cpu_count() or 1))
+        threads = 1 if bk.gpu or el._frequency_workers > 1 else max(1, min(16, os.cpu_count() or 1))
     if tile is None:
         per_pair = 160 if el.real_dtype == np.float32 else 320  # bytes of temporaries
         rows = int(budget_mb * 2**20 / max(1, N * per_pair))
+        if el._frequency_workers > 1:
+            rows = min(64, rows // el._frequency_workers)
         threads = min(threads, max(1, rows // 8))
         tile = max(1, min(T, rows // threads))
 
@@ -372,7 +375,7 @@ def _bm_terms(k, lengths, normals, xp):
     return -1j * length, normals * (k * length)[:, None]
 
 
-def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None):
+def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None, parallel=True):
     """Incident field exp(+jk d.x) of plane waves.
 
     `doa` (D, 3) holds the unit vectors towards the sources and `points` (P, 3) the evaluation
@@ -386,6 +389,11 @@ def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None):
         out = xp.empty(ph.shape, dtype=cdtype)
         xp.cos(ph, out=out.real)
         xp.sin(ph, out=out.imag)
+    elif not parallel:
+        # The other workers can still hold factors while this field is in use.
+        out = xp.empty(ph.shape, dtype=cdtype)
+        xp.multiply(1j * k, ph, out=out)
+        xp.exp(out, out=out)
     else:
         out = _by_rows(xp, *ph.shape, cdtype, lambda r0, r1: xp.exp((1j * k) * ph[r0:r1]))
     if bm_normals is not None and k != 0:

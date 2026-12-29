@@ -353,6 +353,18 @@ if nb is not None:
             if boundary:
                 out[j, j] = 0.
 
+    @nb.njit(nogil=True, **jit)
+    def _serial_columns(xt, k, v0, v1, v2, n2, normals, qp, weights, out):
+        """Assemble one frequency without starting a nested parallel region."""
+        n = xt.shape[1]
+        er = np.empty(n, xt.dtype)
+        ei = np.empty(n, xt.dtype)
+        for j in range(n):
+            _col(j, xt, k, v0, v1, v2, n2, normals, qp, weights, er, ei, None)
+            for i in range(n):
+                out[i, j] = complex(er[i], ei[i])
+            out[j, j] = 0.
+
     @nb.njit(inline="always", **jit)
     def _edge_gradient(a0, a1, a2, b0, b1, b2, la, lb):
         """Contribution of one edge to the solid angle gradient."""
@@ -538,7 +550,8 @@ def boundary_columns(k, el, out):
     if out.ndim != 2 or len(out) < el.n or out.shape[1] != el.n:
         raise ValueError("the output must hold the square boundary matrix")
     xt = np.ascontiguousarray(el.centroids.T)
-    _columns(xt, np.dtype(el.real_dtype).type(k), *_geometry(el), out)
+    assemble = _serial_columns if el._frequency_workers > 1 else _columns
+    assemble(xt, np.dtype(el.real_dtype).type(k), *_geometry(el), out)
 
 
 def target_columns(k, targets, el, out):

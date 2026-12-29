@@ -262,7 +262,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
              solver="direct", tol=1e-5, maxiter=None, time_limit=None, resume=False,
              chief_band=False, integration="auto", dyn_quad=1, max_frequencies=None,
              save_adjoint=False, check_pressure=False,
-             reuse_adjoint=False) -> Table | np.ndarray:
+             reuse_adjoint=False, frequency_workers=1) -> Table | np.ndarray:
     """Compute microphone transfer functions for selected frequencies and angles.
 
     Parameters
@@ -348,6 +348,11 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     reuse_adjoint : bool, optional
         Use earlier receiver solutions to start GMRES or LSQR in an iterative
         sweep with double or mixed precision.
+    frequency_workers : int, optional
+        Factor up to this many frequencies concurrently on the CPU. Values
+        above one require direct solves for rigid plane waves in
+        double precision and require a separate matrix per worker. Use
+        single-threaded BLAS and omit `time_limit`. Default is one.
     resume : bool or "check"
         True continues a sweep saved in out. "check" compares the settings
         with the existing file without solving or changing the file.
@@ -390,6 +395,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
                        source_distance, out=out, budget=budget, resume=resume,
                        max_frequencies=max_frequencies, save_adjoint=save_adjoint,
                        check_pressure=check_pressure, reuse_adjoint=reuse_adjoint, c=c,
+                       frequency_workers=frequency_workers,
                        backend=backend, precision=precision, solver=solver, tol=tol,
                        maxiter=maxiter, impedance=impedance, rho=rho, chief_band=chief_band,
                        integration=integration, dyn_quad=dyn_quad)

@@ -10,6 +10,7 @@ import math
 import os
 import time
 import warnings
+from contextlib import ExitStack, closing
 from functools import partial
 
 import h5py
@@ -314,6 +315,48 @@ def _assemble_direct(k, el, interior, weight, coefficient, alpha, integration, b
             extra *= weight
 
 
+def _frequency_factors(indices, workers, el, interior, weights, c, freqs,
+                       integration, budget_mb):
+    """Factor independent CPU matrices and yield them in the requested order."""
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import copy
+
+    bk, n = el.bk, el.n
+
+    def factor(body, i):
+        start = time.perf_counter()
+        k = 2 * np.pi * freqs[i] / c
+        weight = float(weights[i]) if weights is not None else 1.
+        points = interior if weight else None
+        assemble = partial(_assemble_direct, k, body, points, weight, None, None,
+                           integration, budget_mb)
+        if points is None:
+            a = bk.matrix(n, n, np.complex128)
+            assemble(a, None)
+            result = bk.lu_factor(a)
+        else:
+            result = bk._factor_chief(n, len(points), np.complex128, assemble)
+        return result, time.perf_counter() - start
+
+    # Populate the shared geometry before starting workers. The list of
+    # recently used receiver and interior blocks stays private to each worker.
+    rest = iter(indices)
+    el._frequency_workers = workers
+    yield factor(el, next(rest))
+    bodies = [copy(el) for _ in range(workers)]
+    for body in bodies:
+        body._near_extra = list(el._near_extra)
+    queue = deque()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for j, i in enumerate(rest):
+            queue.append(pool.submit(factor, bodies[j % workers], i))
+            if len(queue) == workers:
+                yield queue.popleft().result()
+        while queue:
+            yield queue.popleft().result()
+
+
 def _refinement_tile(n, m, r, budget_mb):
     from .cuda_kernels import lsqr_layout
 
@@ -352,7 +395,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 chief_rule="depth", normalized_admittance=0.0, *, impedance=None,
                 material_ids=None, rho=None, nearfield=None, check_pressure=False,
                 time_limit=None, chief_band=False, max_frequencies=None,
-                save_adjoint=False, overwrite=True, reuse_adjoint=False):
+                save_adjoint=False, overwrite=True, reuse_adjoint=False, frequency_workers=1):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -498,6 +541,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Use up to three previous receiver solutions to start GMRES or LSQR at evenly spaced
         frequencies. Requires iterative double or mixed precision. Selects receiver
         solves when ``adjoint="auto"``. A resumed solve starts with no previous rows.
+    frequency_workers : int, optional
+        Maximum number of simultaneous CPU factorizations. Values above one
+        require double precision, rigid plane waves and direct solves
+        without a time limit. Each worker needs its own matrix. Set BLAS to
+        one thread per worker before starting Python. The default is one.
     overwrite : bool, optional
         Allow replacing an existing file when starting a new solve. Set to False
         to require a new path. A resumed solve always validates the existing file.
@@ -667,6 +715,14 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         cutoff = _chief_cutoff(surface_vertices(verts, tris), c)
         row_weights = _chief_weights(freqs, cutoff)
         use_chief = bool(row_weights.any())
+    frequency_workers = positive_count(frequency_workers, "frequency_workers")
+    if frequency_workers > 1:
+        if (backend == "cupy" or precision != "double" or iterative or bm or beta
+                or impedance is not None or sources is not None or budget):
+            raise ValueError("frequency_workers > 1 requires direct CPU solves for "
+                             "rigid plane waves in double precision without time_limit")
+        if backend == "auto":
+            backend = "numpy"
     bk = Backend(backend)
     xp = bk.xp
     rdt, cdt = (np.float32, np.complex64) if precision == "single" else (np.float64, np.complex128)
@@ -986,7 +1042,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         """Incident field of the directions d0:d1 at the points."""
         if incidence == "plane":
             d = receiver_doa if pts.dtype == np.float64 else doa_g
-            return plane_waves(k, d[d0:d1], pts, cdt, xp, bm_normals=bm_normals)
+            return plane_waves(k, d[d0:d1], pts, cdt, xp, bm_normals=bm_normals,
+                               parallel=frequency_workers == 1)
         return point_sources(k, src_g[d0:d1], pts, cdt, xp, bm_normals=bm_normals)
 
     interior = bk.asarray(local_chief, dtype=rdt) if use_chief else None
@@ -1336,7 +1393,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if budget and not existing and budget.expired():
         raise TimeLimitReached(freqs[0], 0, 0, 0, n_freq, budget.elapsed(), opened=False)
     paused = None
-    with h5py.File(out_h5_path, fmode) as f:
+    with h5py.File(out_h5_path, fmode) as f, ExitStack() as cleanup:
         if not existing:
             create_table(f, data, attrs, extra_metadata)
         saved, rebuild_flags = table_state(f, not existing)
@@ -1389,6 +1446,15 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             print(f"          resume: {int(done.sum())}/{n_freq} frequencies already done")
         it = tqdm(work, desc=f"[{scheme}] p_total", unit="freq") if verbose and work.size else work
 
+        pending = None
+        if frequency_workers > 1:
+            indices = work[freqs[work] != 0][:max_frequencies]
+            if len(indices) > 2:
+                size = min(frequency_workers, len(indices) - 1)
+                factors = _frequency_factors(indices, size, el, interior,
+                                             row_weights if chief_band else None, c, freqs,
+                                             integration, budget_mb)
+                pending = cleanup.enter_context(closing(factors))
         attempted = 0
         warned_precision = False
         for i in it:
@@ -1477,7 +1543,13 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                     bk.free()
                     continue
             refine_here = refine and adjoint and (chief_g is None or bk.gpu)
-            if chief_g is not None and not refine_here:
+            if pending is not None:
+                if chief_g is None:
+                    lu, duration = next(pending)
+                else:
+                    fac, duration = next(pending)
+                started = time.perf_counter() - duration
+            elif chief_g is not None and not refine_here:
                 rebuild = (partial(rebuild_chief, k, weight)
                            if not bk.gpu and cdt == np.complex64 else None)
                 fac = bk._factor_chief(N, count, cdt, assemble, rebuild=rebuild)
