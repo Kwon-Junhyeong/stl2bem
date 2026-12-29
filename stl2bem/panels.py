@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 from typing import NamedTuple
+import warnings
 
 import numpy as np
 
@@ -240,6 +241,33 @@ def _projection_tolerance(mesh):
     lo, hi = used.min(0), used.max(0)
     spacing = np.spacing(np.maximum(np.abs(lo), np.abs(hi))).max()
     return max(64 * np.finfo(float).eps * np.max(hi - lo), 2 * spacing)
+
+
+def _warn_shared_projection(points, surface, tol):
+    """Report one pair of distinct input positions with a common surface point."""
+    from scipy.spatial import cKDTree
+
+    inputs = cKDTree(points)
+    seen = np.zeros(len(points), bool)
+    rows = []
+    for i, point in enumerate(points):
+        if not seen[i]:
+            rows.append(i)
+            seen[inputs.query_ball_point(point, tol)] = True
+    if len(rows) < 2:
+        return
+    sites = surface[rows]
+    tree = cKDTree(sites)
+    for site in sites:
+        distances, pair = tree.query(site, k=2)
+        if distances[1] <= tol:
+            i, j = sorted(rows[k] for k in pair)
+            gap = np.linalg.norm(points[i] - points[j])
+            warnings.warn(f"Microphones {i + 1} and {j + 1} project to the same surface point "
+                          f"(input separation {1000 * gap:.6g} mm, projected separation "
+                          f"{1000 * distances[1]:.6g} mm). Check their coordinates and units.",
+                          stacklevel=3)
+            return
 
 
 def _projection(p, q, d, j, element, tol):
@@ -524,6 +552,11 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
         If the offset is invalid, a microphone is farther than `max_dist` from the surface,
         or no exterior evaluation direction is found.
 
+    Warns
+    -----
+    UserWarning
+        If distinct microphone positions project to the same surface point.
+
     Notes
     -----
     Just outside a surface point q the plain representation rep = (p_inc - M p)(x) differs from
@@ -681,6 +714,11 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
     ------
     ValueError
         If the offset is invalid or a microphone is farther than `max_dist` from the surface.
+
+    Warns
+    -----
+    UserWarning
+        If distinct microphone positions project to the same surface point.
     """
     return _project_to_surface(points, mesh, max_dist, offset, verbose, None)
 
@@ -690,10 +728,11 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
     points = coordinates(np.atleast_2d(points), "points")
     if not np.isfinite(offset) or offset <= 0:
         raise ValueError("surface receivers require a positive finite offset")
-    if projections is not None:
+    if projections is not None or len(points) > 1:
         tol = _projection_tolerance(mesh)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
+    surface = np.empty_like(points)
     pts, elem, dist = [], [], []
     for r, p in enumerate(points):
         q = closest_points_on_triangles(p, a, b, c)
@@ -705,6 +744,7 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
                                 p, distance_mode="surface")
         if projections is not None:
             projections.append(_projection(p, q, d, j, j, tol))
+        surface[r] = q[j]
         x = q[j] + offset * mesh.normals[j]
         if np.array_equal(x, q[j]):
             raise ReceiverError(r, "cannot be placed because the surface offset is too small "
@@ -713,6 +753,8 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
         elem.append(j)
         dist.append(d[j])
     pts, elem, dist = np.asarray(pts), np.asarray(elem, np.int64), np.asarray(dist)
+    if len(points) > 1:
+        _warn_shared_projection(points, surface, tol)
     if verbose:
         print(f"  receivers: {len(pts)} projected onto the surface, "
               f"mean distance {dist.mean() * 1000:.2f} mm, maximum {dist.max() * 1000:.2f} mm "

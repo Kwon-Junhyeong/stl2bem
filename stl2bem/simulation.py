@@ -210,7 +210,8 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
         Maximum triangle count for the mesh.
     receivers : {"surface", "field", "snap"}
         Project to the surface, retain a point in exterior air, or use the
-        nearest unused triangle centroid in channel order.
+        nearest unused triangle centroid in channel order. Surface placement
+        warns if distinct inputs project to the same point.
     mic_units : {"mm", "cm", "m"}, optional
         Override the microphone coordinate unit.
     max_receiver_dist : float
@@ -295,6 +296,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         stays in memory.
     receivers : {"surface", "field", "snap"}
         Project to the surface, evaluate in air, or use the nearest unused centroid.
+        Surface placement warns if distinct inputs project to the same point.
         Use `inspect_microphones` to check the placement in the CAD frame.
     mic_units : {"mm", "cm", "m"}, optional
         Override the length unit of the microphone coordinates.

@@ -372,6 +372,8 @@ def _microphone_report(mesh, positions, distance, dry_run, targets, mode):
         if shift_mm[i] >= 0.001:
             print(f"  placement: microphone {i + 1} moved {shift_mm[i]:.4g} mm. "
                   "Use --dry_run for all positions.")
+    if mode == "surface":
+        return
     _, groups, counts = np.unique(positions, axis=0,
                                   return_inverse=True, return_counts=True)
     if (counts > 1).any():
