@@ -317,6 +317,49 @@ def test_point_source_amplitude_and_odd_length():
         table.impulse_response(sample_rate=800)
 
 
+@pytest.mark.parametrize("distance", [None, 2.])
+def test_wrapped_direct_arrival(distance):
+    grid = Table(None, direction_grid([90, 0, 180]), np.arange(0, 2001, 500),
+                 np.array([[0., 0., 0.], [.42875, 0., 0.]]))
+    table = free_field(grid, source_distance=distance)
+    message = r"microphone 2 from source 2 .*-1\.25 ms.*smaller frequency spacing"
+    with pytest.warns(UserWarning, match=message) as notices:
+        time, h = table.impulse_response(sample_rate=16000)
+    assert len(notices) == 1
+    np.testing.assert_allclose(time[np.argmax(abs(h[1, 1:]), axis=-1)], [.00075, -.00075])
+    actual = np.fft.rfft(np.fft.ifftshift(h, axes=-1))
+    np.testing.assert_allclose(actual[..., :5], table.p, atol=1e-15)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        table.select(doa=0).impulse_response(sample_rate=16000)
+
+
+def test_direct_delay_reference_and_period_boundary():
+    grid = Table(None, direction_grid([90, 90]), np.arange(0, 2001, 500),
+                 np.array([[.48, 0., 0.]]))
+    table = free_field(grid, source_distance=[2., .14], c=300)
+    with pytest.warns(UserWarning, match=r"source 2 .*1\.2 ms"):
+        table.impulse_response(sample_rate=15500)
+    plane = free_field(grid, doa=direction_grid([0, 180]), c=480)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        plane.select(doa=0).impulse_response(sample_rate=16000)
+    with pytest.warns(UserWarning, match="source 2"):
+        plane.impulse_response(sample_rate=16000)
+
+
+def test_reflected_arrival_outside_period():
+    grid = Table(None, direction_grid(0, 90), np.arange(0, 2001, 500), np.array([[0., 0., .12]]))
+    table = free_field(grid, c=350)
+    table.attrs["rigid_plane_z"] = -.15
+    with pytest.warns(UserWarning, match=r"plane reflection.*1\.2 ms"):
+        table.impulse_response(sample_rate=16000)
+    table.attrs["rigid_plane_z"] = -.05
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        table.impulse_response(sample_rate=16000)
+
+
 def test_taper_and_zero_padding():
     p = np.array([[[1, 2j, 1 + 2j, -3j, 4 + 2j]]], dtype=np.complex64)
     t = Table(p.copy(), direction_grid(0), np.arange(0, 501, 125), np.zeros((1, 3)))
@@ -333,7 +376,8 @@ def test_taper_and_zero_padding():
 @pytest.mark.parametrize("freqs", [[0], [5, 10], [0, 0], [0, 5, 5], [0, 10, 5], [0, 5, 15]])
 def test_impulse_response_grid(freqs):
     t = Table(np.ones((1, 1, len(freqs))), direction_grid(0), np.array(freqs), np.zeros((1, 3)))
-    with pytest.raises(ValueError, match="frequencies"):
+    message = "frequencies" if 0 in freqs else "frequencies starting at 0 Hz.*join_frequencies"
+    with pytest.raises(ValueError, match=message):
         t.impulse_response(sample_rate=40)
 
 
