@@ -1510,7 +1510,7 @@ def _permuted_microphones(truth, model):
 
 
 def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
-              search: str = "azimuth", sources=None) -> dict:
+              search: str = "azimuth", sources=None, *, min_separation=None) -> dict:
     """Estimate the angular error for each source direction using a steering table.
 
     Parameters
@@ -1530,6 +1530,9 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     sources : array_like of int, optional
         Indices of the directions of `truth` to test, in output order.
         Each source is compared with all directions in `model`. Default: all sources.
+    min_separation : float, optional
+        Report the strongest alternative direction at least this many degrees from the
+        estimate. The separation is a great-circle angle in (0, 180].
 
     Returns
     -------
@@ -1541,6 +1544,12 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``"angle_bounds"`` gives the minimum and maximum great-circle errors [deg] among
         the tied directions, shape (S, 2). ``"elevation_bounds"`` gives the corresponding
         range of signed elevation errors. The estimate uses the first maximum.
+
+        With ``min_separation``, ``alternative`` gives the competing unit vectors, shape (S, 3).
+        ``separation`` is their angular distance from the estimates [deg]. ``score_gap`` is the
+        difference between the highest and competing scores, averaged over frequency bins
+        and, for SRP-PHAT, microphone pairs.
+        All three fields contain NaN where no direction meets the separation requirement.
 
     Raises
     ------
@@ -1567,6 +1576,11 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         raise ValueError("method must be 'srp-phat' or 'music'")
     if search not in ("azimuth", "full"):
         raise ValueError("search must be 'azimuth' or 'full'")
+    if min_separation is not None:
+        gap = np.asarray(min_separation)
+        if gap.ndim or gap.dtype.kind not in "iuf" or not 0 < gap <= 180:
+            raise ValueError("min_separation must be an angle in (0, 180] degrees")
+        gap = float(gap)
     src = np.arange(len(truth.doa)) if sources is None else np.asarray(sources)
     if src.ndim != 1 or (src.size and src.dtype.kind not in "iu"):
         raise ValueError("sources must be a one-dimensional array of integer indices")
@@ -1583,12 +1597,28 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     true = truth.doa[src]
     elevation = _elevation_degrees(true)
     ambiguous = np.zeros(len(src), dtype=bool)
+    if min_separation is not None:
+        alternative = np.full_like(est, np.nan)
+        separation = np.full(len(src), np.nan)
+        score_gap = np.full(len(src), np.nan)
+        scale = int(f_sel.sum())
+        if method == "srp-phat":
+            r = len(model.p)
+            scale *= r * (r - 1) // 2
     for n, (s, scores) in enumerate(_direction_scores(truth.p, src, f_sel, S, method)):
         if (not np.isfinite(scores).all() or not scores.any()
                 or (scores.size > 1 and np.allclose(scores, scores[0], rtol=1e-12, atol=1e-14))):
             raise ValueError(f"no direction can be resolved for source {s} in the selected band")
         best = int(np.argmax(scores))
         est[n] = model.doa[best]
+        if min_separation is not None:
+            angles = angle_between(est[n], model.doa)
+            eligible = np.flatnonzero((angles > 1e-9) & (angles >= gap - 1e-12))
+            if eligible.size:
+                second = eligible[np.argmax(scores[eligible])]
+                alternative[n] = model.doa[second]
+                separation[n] = angles[second]
+                score_gap[n] = (scores[best] - scores[second]) / scale
         tied = np.flatnonzero(scores[best] - scores <= 1e-14 + 1e-12 * abs(scores[best]))
         if tied.size > 1:
             candidates = model.doa[tied]
@@ -1605,6 +1635,8 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     out = {"true": true, "estimate": est, "angle": angle, "ambiguous": ambiguous,
            "angle_bounds": bounds, "elevation_error": elevation_error,
            "elevation_bounds": elevation_bounds}
+    if min_separation is not None:
+        out.update(alternative=alternative, separation=separation, score_gap=score_gap)
     if search == "azimuth":
         az_t = np.degrees(np.arctan2(true[:, 1], true[:, 0]))
         az_e = np.degrees(np.arctan2(est[:, 1], est[:, 0]))
