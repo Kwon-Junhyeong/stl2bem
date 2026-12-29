@@ -9,6 +9,42 @@ from stl2bem import (Table, compare_tables, direction_grid, join_frequencies, lo
 from stl2bem.analysis import doa_error, free_field
 
 
+@pytest.mark.parametrize("method", ["srp-phat", "music"])
+def test_separated_directions(method):
+    grid = direction_grid([0, 5, 90, 180], [0])
+    p = np.array([[1., 1., 1., 1.], [1., np.exp(.01j), 1j, -1.]])
+    model = Table(p[:, :, None], grid, np.array([1000.]), np.zeros((2, 3)))
+    truth = model.select(doa=[0])
+    base = doa_error(truth, model, method=method)
+    err = doa_error(truth, model, method=method, min_separation=90)
+    for key in base:
+        np.testing.assert_array_equal(base[key], err[key])
+    np.testing.assert_array_equal(err["alternative"], grid[2:3])
+    np.testing.assert_allclose(err["separation"], 90)
+    assert err["score_gap"][0] == pytest.approx(1.)
+    near = doa_error(truth, model, method=method, min_separation=5)
+    np.testing.assert_array_equal(near["alternative"], grid[1:2])
+    assert 0 < near["score_gap"][0] < err["score_gap"][0]
+    if method == "srp-phat":
+        assert near["score_gap"][0] == pytest.approx(1 - np.cos(.01))
+    part = model.select(doa=[0, 1])
+    missing = doa_error(truth, part, method=method, min_separation=10)
+    for key in ("separation", "alternative", "score_gap"):
+        assert np.isnan(missing[key]).all()
+    model.p[:, -1] = model.p[:, 0]
+    tie = doa_error(truth, model, method=method, min_separation=180)
+    assert tie["ambiguous"][0]
+    np.testing.assert_allclose(tie["separation"], 180.)
+    assert tie["score_gap"][0] == 0.
+
+
+@pytest.mark.parametrize("angle", [0, 181, True, np.nan, [60]])
+def test_invalid_separation(angle):
+    model = Table(np.ones((2, 1, 1)), np.eye(3)[:1], np.ones(1), np.zeros((2, 3)))
+    with pytest.raises(ValueError, match="min_separation"):
+        doa_error(model, model, min_separation=angle)
+
+
 def test_angles_and_channel_order(tmp_path):
     path = tmp_path / "array.h5"
     doa = direction_grid([0, 37, 270], [-90, 0, 23, 89.99, 90])
