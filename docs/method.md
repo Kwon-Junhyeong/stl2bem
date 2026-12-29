@@ -49,7 +49,8 @@ distances the wavefront curvature and the 1/r amplitude variation can
 both affect the array. Place sources in exterior air and refine the mesh
 where the incident field varies rapidly. Even at 0 Hz the point-source
 field varies across the surface, so the solver computes the static
-scattered field. A plane wave at 0 Hz has a uniform response of one.
+scattered field. At 0 Hz a plane wave gives a uniform response of one
+in free space and two above a rigid reflecting plane.
 
 ### Rigid sphere reference solution
 
@@ -112,6 +113,27 @@ least-squares solution. In a bottle with a 4 mm wall and 6 mm elements, points t
 close to the wall suppressed the Helmholtz resonance. If no candidate meets the
 clearance, the solver uses the CBIE alone. For a body with thick and thin parts,
 check that the remaining points cover the thick regions.
+
+### Rigid reflecting plane
+
+For a plane at z = h, let R map (x, y, z) to (x, y, 2h − z). Reflection
+preserves the sign of pressure on a rigid plane. In the equations above,
+use the incident field and boundary operator
+
+    b(x) = p_inc(x) + p_inc(Rx),
+    (M_h p)(x) = (M p)(x) + (M p)(Rx).
+
+The sum has zero normal derivative at the plane. The pressure reference is
+the incoming wave at the origin, before reflection. For a source direction
+with vertical component d_z, reflecting the direction introduces the factor
+exp(+2j k h d_z). Omitting it would place the plane at the phase origin.
+
+The boundary, interior and microphone rows all include the image term.
+Only the physical surface has a jump at a boundary microphone. The image
+contribution is evaluated after the correction on the touching triangles.
+The physical surface pressure is the unknown in both terms. Solving this
+system includes repeated reflections without meshing the plane or adding
+unknowns on a second body. See [the input limits](usage.md#reflection-from-a-rigid-plane).
 
 ### Number and placement of interior points
 
@@ -443,6 +465,13 @@ also selects this path. See [timing measurements](validation.md#performance)
 for examples.
 
 ### Single precision coordinates
+
+An observation point near an edge can make both arguments of the
+solid-angle arctangent nearly zero. A long, narrow triangle can cause
+the same cancellation. The solver checks the triangle aspect ratios
+and distances from panel centres to nearby edges. On affected meshes
+it uses double precision coordinates and recomputes sensitive angles
+with compensated cross products.
 
 A large common translation can round nearby vertices to the same point.
 The solver can subtract the centre of the bounding box before assembly.
@@ -1009,30 +1038,38 @@ triangle areas. For the cavity, the floor derivative is zero. Let C
 denote the corresponding D for the cavity depth, restricted to the
 opening. Pressure continuity gives (C + D) w = B g.
 
-Near a pole of an isolated section the solver retains its modal
-amplitude in the interface system. For a port pole, let s be the sign
-of cos(Im(γ) L). The finite difference B − s D can be evaluated using
-exp(−γ L) without subtracting the two large coefficients. At low
-frequencies the uniform pressure for a given derivative grows as
-1/k². When k times the larger column height is below 10⁻³, the
-solver instead prescribes the top pressure and solves for the two
-derivatives. The same choice applies when the cavity and port both
-span an integer number of half wavelengths. The uniform modes then
-impose the same constraint on the derivative at the junction. The
-solver switches when both column lengths h satisfy |sin(k h)| < 0.0005.
-The plane-wave solution at zero frequency is one.
+The exterior solve gives a second relation, p_top = a − Z g. Here a
+is the pressure on the sealed opening and Z includes the radiation
+from the port and its scattering by the housing. The principal value
+of the double layer vanishes between points on the flat top face.
+The remaining surface limit is half the local pressure, so the solver
+can eliminate the top face before factoring the wall matrix.
 
-The virtual plane contributes M p_top + V g to the exterior equation,
-where M is the negative double layer and V the single layer. The
-principal value of M vanishes between coplanar points. On the opening,
-the remaining surface limit is p_top / 2. The solver averages the
-equation over each aperture triangle and evaluates the same exterior
-representation at the flush microphones. It checks the interface
-residual, area-weighted reciprocity and the adjoint receiver rows.
-These algebraic checks do not measure discretization error near the rim
-or the shift of a resonance under refinement.
+The two pressure derivatives satisfy
+
+    (C + D) w − B g = 0,
+    −B w + (D + Z) g = a.
+
+Solving both equations together keeps the radiation load in the
+system even when C + D is singular. Near a pole of a single section,
+the solver keeps the corresponding modal pressure as an extra unknown.
+At cutoff both B and D diverge, but their difference
+B − D = −tanh(γ L / 2) / γ tends to −L / 2. The plane-wave
+solution at zero frequency is one.
+
+The solver checks the conditioning of the wall and interface matrices
+and the residual of each receiver row. To check the predicted pressure
+near a resonance, refine the surface and cross sections and sample
+both sides of the peak.
 
 ## Accuracy guidelines
+
+For a point source, let d be its shortest distance to one triangle and
+h the length of that triangle's longest edge. The ratio of the largest
+to smallest value of 1/r on the triangle is at most 1 + h/d. Local
+[refinement](usage.md#refinement-near-point-sources) limits h/d on each
+face. Use a wavelength limit as well to resolve the phase. Neither limit
+accounts for the amplification of discretization errors in a narrow gap.
 
 * Start with a longest edge of at most λ/6 on every triangle. A short mean
   edge can hide a few large triangles. The [validation cases](validation.md)
@@ -1128,6 +1165,15 @@ Check the rest of the surface separately.
 
 ## Memory and time
 
+With `cpu_band_threads`, the CPU caches the static solid angles and
+quadrature geometry, then assembles up to four boundary matrices at a
+time. For closely spaced, uniformly sampled wavenumbers the kernel
+advances the phase from one sample to the next. It evaluates the phase
+separately when the spacing is irregular or too large. Each frequency
+still has its own matrix and factorization. The cache and matrices
+occupy `band_bytes` in `estimate_cost`. A group of B matrices alone
+needs 16 B N² bytes for N elements.
+
 With N elements and p CHIEF points, A has M = N + p rows. The GPU factors
 A in place using 8 M N bytes in single precision. On the CPU the boundary
 LU and the two factors U and H occupy 16 (M N + p²) bytes, excluding
@@ -1176,11 +1222,13 @@ O(R M D) application to the incident fields. Iteration counts can vary
 with frequency even on a fixed mesh. The near matrix and its factors
 can grow faster than N when many panels are close together.
 
-For `simulate_vented`, let C and P be the numbers of degrees of freedom
-in the cavity and port cross sections. The two dense eigenproblems
-cost O(C³ + P³) once per sweep. With L aperture panels, projecting
+For `simulate_vented`, let C and P count the degrees of freedom in
+the cavity and port cross sections. The two dense eigenproblems cost
+O(C³ + P³) once per sweep. With L aperture triangles, projecting
 the modes costs O(L² (C + P)) per nonzero frequency. The interface
-system includes extra unknowns near poles. If its order is J and
-the exterior wall and aperture together have E panels, the dense
-factorizations cost O(J³ + E³) per frequency. The exterior receiver
-solves and directional evaluation add O(E² R + R E D).
+has J unknowns, two derivatives per triangle plus one amplitude per
+mode near a pole. Let E count wall panels after eliminating T panels
+on the top face, including the opening. Elimination costs O(E² T).
+The two factorizations cost O(E³ + J³). Forming the radiation load
+and receiver rows costs O(E² (L + R) + E L (L + R) + J² R).
+Applying the rows to D directions costs O(R (E + T) D).
