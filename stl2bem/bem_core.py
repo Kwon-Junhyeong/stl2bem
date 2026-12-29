@@ -29,7 +29,8 @@ from ._metadata import file_label
 from ._table_io import (CONVENTION, NORMAL_TOL, ROW_TOL, check_previous_solve, create_table,
                         krylov_failure, rebuilt_matrices, resume_table, setup_fingerprint,
                         table_axes, write_frequency)
-from ._plane import add_image, plane_gap, plane_height, plane_options, reflected_wave
+from ._plane import (add_image, image_boundary, plane_gap, plane_height, plane_options,
+                     reflected_wave)
 from .backend import Backend
 from .panels import _contact_angles
 from .kernels import (Elements, _CollapsedTriangle, _assemble_hypersingular, _bm_terms,
@@ -308,10 +309,13 @@ def _assemble_direct(k, el, interior, weight, coefficient, alpha, integration, b
     dtype = boundary.dtype
     near_bm = alpha is not None and integration == "near"
     rule = "analytic" if near_bm else integration
-    double_layer(k, el.centroids, el, dtype, rule, exclude_self=True,
-                 budget_mb=budget_mb, out=boundary, fused=fused)
-    if plane is not None:
-        add_image(boundary, k, el.centroids, el, plane, rule, budget_mb)
+    combined = (plane is not None and rule == "analytic" and fused
+                and image_boundary(boundary, k, el, plane, budget_mb))
+    if not combined:
+        double_layer(k, el.centroids, el, dtype, rule, exclude_self=True,
+                     budget_mb=budget_mb, out=boundary, fused=fused)
+        if plane is not None:
+            add_image(boundary, k, el.centroids, el, plane, rule, budget_mb)
     diag = el.bk.xp.arange(el.n)
     boundary[diag, diag] += .5
     if coefficient is not None:

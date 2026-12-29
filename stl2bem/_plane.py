@@ -52,6 +52,22 @@ def _mirror(points, z):
     return image
 
 
+def image_boundary(matrix, k, el, z, budget_mb):
+    """Assemble both operators in place when compiled CPU columns fit."""
+    from .kernels import _compiled_columns
+
+    available = budget_mb - 48 * el.n / 2**20
+    if el._frequency_workers > 1 or not _compiled_columns(el, matrix, available):
+        return False
+    from . import cpu_kernels
+
+    reflected = _mirror(el.centroids, z)
+    if not cpu_kernels.phase_in_range(k, reflected, el):
+        return False
+    cpu_kernels.image_columns(k, reflected, el, matrix)
+    return True
+
+
 def add_image(matrix, k, targets, elements, z, integration, budget_mb):
     """Accumulate the image double layer without a second dense matrix."""
     # Reflect targets so that source normals and triangle winding stay unchanged.
