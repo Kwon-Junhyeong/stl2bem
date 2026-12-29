@@ -7,8 +7,23 @@ from stl2bem import (ReceiverProjection, chief_points, map_to_elements, mesh_fro
 from stl2bem.analysis import load_table
 from stl2bem.backend import Backend
 from stl2bem.kernels import Elements
-from stl2bem.panels import closest_points_on_triangles
+from stl2bem.panels import _contact_angles, closest_points_on_triangles
 from stl2bem.shapes import box, icosphere
+
+
+@pytest.mark.parametrize("h", [2.**-24, 2.**-40])
+@pytest.mark.parametrize("corner", [False, True])
+def test_contact_angle_at_small_heights(h, corner):
+    # Orthogonal axes with equal lengths and exactly representable coordinates.
+    u, v, n = np.array([[5., 0., 0.], [0., 3., 4.], [0., -4., 3.]])
+    a, b, c = np.array([np.zeros(3) if corner else -u, u, v])
+    radius = np.hypot(1., h)
+    den = (radius + h) ** 2 if corner else 2 * h * radius
+    expected = -2 * np.arctan2(1., den)
+    for sign in [1, -1]:
+        tri = np.array([a, b, c])[::sign]
+        angles = _contact_angles(h * n, tri, np.roll(tri, -1, 0), np.roll(tri, 1, 0))
+        np.testing.assert_allclose(angles, sign * expected, rtol=0, atol=1e-14)
 
 
 def test_closest_point_on_triangle():
@@ -113,7 +128,8 @@ def test_projection_distinguishes_shared_points_from_opposite_walls():
     assert [i for i, r in enumerate(rows) if r.ambiguous] == [5]
     np.testing.assert_allclose(rows[4].delta, [-.01, .01, -.01])
     np.testing.assert_allclose(rows[6].point, [0., 0., .025])
-    positions, elements, distances = project_to_surface(targets, m, verbose=False)
+    with pytest.warns(UserWarning, match="Microphones 4 and 5"):
+        positions, elements, distances = project_to_surface(targets, m, verbose=False)
     np.testing.assert_array_equal([r.element for r in rows], elements)
     np.testing.assert_array_equal([r.distance for r in rows], distances)
     np.testing.assert_array_equal([r.point + 1e-9 * m.normals[r.element] for r in rows],
