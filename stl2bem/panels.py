@@ -357,6 +357,53 @@ def solid_angle(x: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> n
     return 2 * np.arctan2(trip, den)
 
 
+def _contact_angle(point, a, b, c):
+    """Solid angle for one receiver just off a face, edge or vertex."""
+    # The dot products in the denominator cancel near an edge. All binary
+    # coordinates share a power-of-two denominator, which drops out of atan2.
+    ratios = [float(x).as_integer_ratio() for p in (point, a, b, c) for x in p]
+    scale = max(d for _, d in ratios)
+    coords = [n * (scale // d) for n, d in ratios]
+
+    def ray(i):
+        return tuple(coords[i + j] - coords[j] for j in range(3))
+
+    def dot(u, v):
+        return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+    def cross(u, v):
+        return (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0])
+
+    u, v, w = ray(3), ray(6), ray(9)
+    det = dot(u, cross(v, w))
+    if not det:
+        normal = cross([x - y for x, y in zip(v, u)], [x - y for x, y in zip(w, u)])
+        if all(dot(cross(x, y), normal) >= 0 for x, y in ((u, v), (v, w), (w, u))):
+            raise ValueError("move the surface evaluation point off the triangle")
+        return 0.
+    uu, vv, ww = dot(u, u), dot(v, v), dot(w, w)
+    uv, vw, wu = dot(u, v), dot(v, w), dot(w, u)
+    # Each integer square root loses less than one unit. Scale the four
+    # terms so their combined error is below 2**-63 times the determinant.
+    bound = 1 + abs(uv) + abs(vw) + abs(wu)
+    shift = max(0, 64 + bound.bit_length() - abs(det).bit_length())
+    det <<= shift
+
+    def length(q):
+        return math.isqrt(q << (2 * shift))
+
+    den = length(uu * vv * ww) + uv * length(ww) + vw * length(uu) + wu * length(vv)
+    scale = max(abs(det), abs(den))
+    return 2 * math.atan2(det / scale, den / scale)
+
+
+def _contact_angles(x, a, b, c):
+    if x.ndim == 1:
+        x = np.broadcast_to(x, a.shape)
+    return np.fromiter(map(_contact_angle, x, a, b, c), dtype=float, count=len(a))
+
+
 def _point_on_segment_distance(q, p0, p1):
     """Distance from q to the segment p0 p1."""
     e = p1 - p0
@@ -394,7 +441,7 @@ def tangent_solid_angle_fraction(q, u, tri, normal, tol):
         triangle.
     """
     un = float(np.dot(u, normal))
-    if abs(un) < 1e-9:
+    if abs(un) <= 32 * np.finfo(float).eps:
         return 0.0
     side = 1.0 if un > 0 else -1.0
     d = -np.asarray(u, np.float64)
@@ -615,7 +662,7 @@ def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, p
             if len(near) > 1:
                 patch = _face_patch(mesh, near, j, radius, offset)
                 if len(patch) > 1 and np.isin(touch, patch).all():
-                    angles = -solid_angle(x, a[patch], b[patch], c[patch])
+                    angles = -_contact_angles(x, a[patch], b[patch], c[patch])
                     if np.all(angles > 0):
                         _check_offset(q, x, patch, d, v, rounding, r)
                         rows.append((patch, angles / angles.sum()))
@@ -649,7 +696,8 @@ def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, p
             if len(touch) > 1:
                 # Rounding the evaluation point changes the split at an edge.
                 # Preserve the limiting sum and use the actual ray for the split.
-                angles = -solid_angle(candidate, a[touch], b[touch], c[touch]) / (4 * np.pi)
+                angles = -_contact_angles(candidate, a[touch], b[touch], c[touch])
+                angles /= 4 * np.pi
                 total = angles.sum()
                 if not 0.0 < total < 1.0:
                     continue

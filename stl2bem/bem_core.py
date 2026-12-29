@@ -30,7 +30,7 @@ from ._table_io import (CONVENTION, NORMAL_TOL, ROW_TOL, check_previous_solve, c
                         krylov_failure, rebuilt_matrices, resume_table, setup_fingerprint,
                         table_axes, write_frequency)
 from .backend import Backend
-from .panels import solid_angle
+from .panels import _contact_angles
 from .kernels import (Elements, _CollapsedTriangle, _assemble_hypersingular, _bm_terms,
                       _correct_burton_miller, _quadrature_rule, add_single_layer, double_layer,
                       hypersingular, plane_waves, point_sources)
@@ -281,7 +281,7 @@ def _surface_entries(positions, indices, weights, verts, tris):
     rows, slots = np.nonzero(np.diff(ordered, axis=1, prepend=-1))
     cols = ordered[rows, slots]
     vertices = np.asarray(verts, np.float64)[np.asarray(tris)[cols]]
-    angles = solid_angle(positions[rows], *vertices.transpose(1, 0, 2))
+    angles = _contact_angles(positions[rows], *vertices.transpose(1, 0, 2))
     return rows, cols, angles / (4 * math.pi)
 
 
