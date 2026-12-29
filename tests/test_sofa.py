@@ -6,6 +6,7 @@ import h5py
 import numpy as np
 import pytest
 
+from stl2bem import sofa
 from stl2bem.analysis import Table, free_field
 from stl2bem.sofa import main, to_sofa, write_sofa
 
@@ -105,6 +106,22 @@ def test_export_preserves_input_table(tmp_path):
     with pytest.raises(SystemExit, match="input table"):
         main([str(source), "--overwrite"])
     assert source.read_bytes() == b"input"
+
+
+@pytest.mark.parametrize("rate", [None, 2000])
+def test_unicode_output_directory(tmp_path, table, rate):
+    folder = tmp_path / "마이크 응답"
+    folder.mkdir()
+    path = folder / "배열.sofa"
+    path.write_bytes(b"old")
+    write_sofa(table, path, sample_rate=rate, title="음압")
+    with h5py.File(path) as f:
+        assert f.attrs["Title"] == "음압".encode()
+        if rate is None:
+            np.testing.assert_array_equal(f["Data.Real"][:], table.p.real.transpose(1, 0, 2))
+        else:
+            assert f["Data.IR"].shape == (3, 2, 4)
+    assert list(folder.iterdir()) == [path]
 
 
 def _spectrum(sofa):
@@ -213,3 +230,128 @@ def test_invalid_command_arguments(args):
     with pytest.raises(SystemExit) as error:
         main(args)
     assert error.value.code == 2
+
+
+@pytest.fixture
+def pressure(tmp_path, monkeypatch):
+    if not hasattr(getattr(sf, "SofaStream", None), "verify"):
+        pytest.skip("sofar lacks stream verification")
+    path = tmp_path / "input.h5"
+    p = np.arange(30).reshape(2, 3, 5).astype("complex64")
+    p.imag = -p.real
+    p[:, :, 1] = 1.
+    with h5py.File(path, "w") as f:
+        f["p"] = p
+        f["positions"] = np.eye(3)[:2] * .02
+        f["doa_grid"] = np.eye(3)
+        f["freqs"] = np.array([100., 0., 300., 200., 100.])
+        f["freq_done"] = np.ones(5, "u1")
+        f.attrs.update(setup_sha256="model", incidence="plane")
+    monkeypatch.setattr(sofa, "_TF_BLOCK", 12)
+    return path
+
+
+@pytest.mark.parametrize("compression", [0, 4])
+def test_frequency_blocks(tmp_path, pressure, compression, monkeypatch):
+    with h5py.File(pressure) as f:
+        expected = f["p"][:].transpose(1, 0, 2)
+        hz = f["freqs"][:]
+    widths = []
+    getitem = h5py.Dataset.__getitem__
+
+    def read(dataset, key, *args, **kwargs):
+        data = getitem(dataset, key, *args, **kwargs)
+        if dataset.name == "/p":
+            widths.append(data.shape[-1])
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h5py.Dataset, "__getitem__", read)
+        path = sofa.write_sofa(pressure, tmp_path / "response", compression, title="Array")
+    assert widths == [2, 2, 1]
+    s = sf.read_sofa(str(path))
+    assert s.GLOBAL_Title == "Array"
+    np.testing.assert_array_equal(s.N, hz)
+    np.testing.assert_array_equal(s.Data_Real, expected.real)
+    np.testing.assert_array_equal(s.Data_Imag, expected.imag)
+
+
+@pytest.mark.parametrize("failure", ["pressure", "convention"])
+def test_partial_export_preserves_files(tmp_path, pressure, failure, monkeypatch):
+    if failure == "pressure":
+        with h5py.File(pressure, "a") as f:
+            f["p"][-1, -1, -1] = complex(0, np.nan)
+        match = "non-finite"
+    else:
+        def fail(self):
+            raise ValueError("invalid convention")
+
+        monkeypatch.setattr(sf.SofaStream, "verify", fail)
+        match = "invalid convention"
+    original = pressure.read_bytes()
+    dst = tmp_path / "out.sofa"
+    dst.write_bytes(b"old")
+    with pytest.raises(ValueError, match=match):
+        sofa.write_sofa(pressure, dst)
+    assert dst.read_bytes() == b"old"
+    assert pressure.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {pressure, dst}
+
+
+@pytest.mark.parametrize("n, taper", [(8, 200.), (9, None), (15, 100.)])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_impulse_blocks(tmp_path, pressure, n, taper, chunked, monkeypatch):
+    with h5py.File(pressure, "r+") as f:
+        f["freqs"][:] = np.arange(5) * 100.
+        f["p"][:, :, 0] = np.ones((2, 3), complex)
+        f.attrs["body_id"] = "마이크"
+        data = f["p"][:]
+        if chunked:
+            del f["p"]
+            f.create_dataset("p", data=data, chunks=(1, 3, 1))
+        expected = data.transpose(1, 0, 2)
+    monkeypatch.setattr(sofa, "_FIR_BLOCK", 2 * n)
+    blocks = []
+    getitem = h5py.Dataset.__getitem__
+
+    def read(dataset, key, *args, **kwargs):
+        data = getitem(dataset, key, *args, **kwargs)
+        if dataset.name == "/p":
+            blocks.append(data.shape)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h5py.Dataset, "__getitem__", read)
+        dst = sofa.write_sofa(pressure, tmp_path / "out", sample_rate=n * 100., taper_from=taper)
+    if chunked:
+        assert blocks == [(1, 3, 5)] * 2
+    else:
+        assert blocks == [(2, 1, 5)] * 3
+    s = sf.read_sofa(str(dst))
+    assert s.GLOBAL_Title == "마이크"
+    assert s.Data_IR.shape == (3, 2, n)
+    np.testing.assert_array_equal(s.Data_Delay, [[-(n // 2)] * 2])
+    if taper is not None:
+        x = np.maximum(np.arange(5) * 100. - taper, 0) / (400. - taper)
+        expected = expected * np.cos(np.pi * x / 2)**2
+    spectrum = _spectrum(s)
+    np.testing.assert_allclose(spectrum[..., :5], expected, atol=1e-12)
+    np.testing.assert_allclose(spectrum[..., 5:], 0., atol=1e-12)
+
+
+@pytest.mark.parametrize("error", ["Nyquist", "non-finite"])
+def test_invalid_final_impulse_block(tmp_path, pressure, monkeypatch, error):
+    with h5py.File(pressure, "r+") as f:
+        f["freqs"][:] = np.arange(5) * 100.
+        f["p"][:, :, 0] = np.ones((2, 3), complex)
+        f["p"][:, :, -1] = np.ones((2, 3), complex)
+        f["p"][-1, -1, -1] = 1j if error == "Nyquist" else np.nan
+    monkeypatch.setattr(sofa, "_FIR_BLOCK", 16)
+    dst = tmp_path / "out.sofa"
+    dst.write_bytes(b"old")
+    original = pressure.read_bytes()
+    with pytest.raises(ValueError, match=error):
+        sofa.write_sofa(pressure, dst, sample_rate=800)
+    assert dst.read_bytes() == b"old"
+    assert pressure.read_bytes() == original
+    assert set(tmp_path.iterdir()) == {pressure, dst}
