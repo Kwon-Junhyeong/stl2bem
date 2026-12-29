@@ -88,9 +88,24 @@ def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=T
     raise ValueError("receivers must be 'surface', 'field' or 'snap'")
 
 
+def _source_mesh(mesh, sources, ratio, max_triangles, verbose):
+    if ratio is None:
+        return mesh
+    if sources is None:
+        raise ValueError("source_edge_ratio requires source_distance")
+    from .prep import refine_mesh
+
+    result = refine_mesh(mesh, sources=sources, source_edge_ratio=ratio,
+                         max_triangles=max_triangles)
+    if verbose:
+        print(f"  point sources: {len(mesh.tris)} to {len(result.tris)} triangles, "
+              f"edge to distance ratio at most {ratio:g}")
+    return result
+
+
 def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
                scale=None, allow_open=False, min_circle_segments=None, max_edge=None,
-               max_triangles=None, verbose=False):
+               max_triangles=None, verbose=False, sources=None, source_edge_ratio=None):
     """Apply the same unit and origin settings to STL and STEP input."""
     if units not in ("mm", "cm", "m", "auto"):
         raise ValueError("units must be 'mm', 'cm' or 'm'")
@@ -108,6 +123,7 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
         mesh = mesh_from_step(path, units=units, target_edge=target_edge,
                               recenter=recenter, exterior_only=exterior_only,
                               min_circle_segments=min_circle_segments, max_triangles=max_triangles)
+        mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose)
         if verbose:
             print_report(mesh, c=c, f_max=f_max)
             if min_circle_segments is not None:
@@ -134,6 +150,7 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
         mesh.info.update(n_input_triangles=count, edge_limit_m=limit)
         if verbose:
             print(f"  STL      : {count} triangles before subdivision")
+    mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose)
     if verbose:
         print_report(mesh, c=c, f_max=f_max)
     return mesh
@@ -263,7 +280,8 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
              solver="direct", tol=1e-5, maxiter=None, time_limit=None, resume=False,
              chief_band=False, integration="auto", dyn_quad=1, max_frequencies=None,
              save_adjoint=False, check_pressure=False,
-             reuse_adjoint=False, frequency_workers=1) -> Table | np.ndarray:
+             reuse_adjoint=False, frequency_workers=1,
+             source_edge_ratio=None) -> Table | np.ndarray:
     """Compute microphone transfer functions for selected frequencies and angles.
 
     Parameters
@@ -308,6 +326,10 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Omit closed shells inside the body.
     source_distance : float, optional
         Point source distance from the phase reference in metres. The default is a plane wave.
+    source_edge_ratio : float, optional
+        Subdivide triangles until the longest edge is at most this multiple of
+        the distance to the nearest source. Requires source_distance. Smaller
+        ratios give finer meshes. Use max_triangles to limit the mesh size.
     c : float
         Speed of sound in m/s.
     impedance : complex or array_like, optional
@@ -391,7 +413,8 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     mesh = model_mesh(model, units=units, recenter=recenter, exterior_only=exterior_only,
                       c=c, f_max=freqs.max(), target_edge=target_edge,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
-                      max_triangles=max_triangles)
+                      max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
+                      sources=None if source_distance is None else source_distance * grid)
     return _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist,
                        freqs, grid, np.size(azimuths), np.size(elevations), recenter,
                        source_distance, out=out, budget=budget, resume=resume,

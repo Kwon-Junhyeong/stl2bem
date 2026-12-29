@@ -144,6 +144,9 @@ def build_parser():
     g.add_argument("--source_distance", type=float, default=None,
                    help="point sources at this distance [m] on the direction grid (near field); "
                         "without it: plane waves (far field)")
+    g.add_argument("--source_edge_ratio", type=float, metavar="R",
+                   help="limit each triangle edge to R times the distance from the triangle "
+                        "to the nearest point source (requires --source_distance)")
     g.add_argument("--fs", type=float,
                    help="sampling rate for an FFT grid [Hz] (default 16000)")
     g.add_argument("--nfft", type=_positive_int,
@@ -434,6 +437,10 @@ def _run(args):
         raise SystemExit("--step requires --target_edge")
     freqs, doa_grid = _sampling(args)
     f_max = float(freqs[-1])
+    if args.source_distance is not None and (
+            not np.isfinite(args.source_distance) or args.source_distance <= 0):
+        raise SystemExit("--source_distance must be positive and finite")
+    sources = None if args.source_distance is None else args.source_distance * doa_grid
     if not np.isfinite(args.c_sound) or args.c_sound <= 0:
         raise SystemExit("--c_sound must be positive and finite")
     if not np.isfinite(args.max_receiver_dist) or args.max_receiver_dist < 0:
@@ -509,7 +516,8 @@ def _run(args):
                           c=args.c_sound, f_max=f_max, allow_open=args.allow_open_mesh,
                           exterior_only=args.exterior_only, target_edge=args.target_edge,
                           min_circle_segments=args.min_circle_segments, max_edge=args.max_edge,
-                          max_triangles=args.max_triangles, verbose=True)
+                          max_triangles=args.max_triangles, verbose=True, sources=sources,
+                          source_edge_ratio=args.source_edge_ratio)
     except (ImportError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from exc
     if mesh.info["edge_mean_m"] <= 0:
@@ -531,10 +539,6 @@ def _run(args):
         print(f"  material : {len(table)} impedance row(s), {np.count_nonzero(labels)} of "
               f"{len(labels)} triangles coated, {precision} precision")
         print("  estimates exclude the extra work and storage for impedance")
-    if args.source_distance is not None and (
-            not np.isfinite(args.source_distance) or args.source_distance <= 0):
-        raise SystemExit("--source_distance must be positive and finite")
-    sources = None if args.source_distance is None else args.source_distance * doa_grid
     print(f"  doa      : {len(doa_grid)} ({args.n_az} x {args.n_el})"
           + (f", point sources at {args.source_distance:g} m" if sources is not None
              else ", plane waves"))
@@ -821,6 +825,8 @@ def _run(args):
         dist = "" if sources is None else f"_r{args.source_distance:g}m"
         if coated:
             tag += "_impedance"
+        if args.source_edge_ratio is not None:
+            tag += f"_ratio{args.source_edge_ratio}"
         if args.integration == "near":
             tag += f"_near{args.dyn_quad}"
         out_path = out / (f"p_total_{name}_az{args.n_az}el{args.n_el}{dist}_{tag}_"

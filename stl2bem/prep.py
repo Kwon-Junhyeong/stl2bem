@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage
 
-from ._inputs import TriangleLimitError
+from ._inputs import TriangleLimitError, coordinates
 from ._metadata import file_error, file_label
 from .panels import closest_points_on_triangles, solid_angle
 from .stl_io import (_edge_hits_face, _edge_report, _weld, build_mesh, mesh_from_arrays,
@@ -187,7 +187,8 @@ def _mark_spans(marked, mid, length, tree, sizes, radii):
 
 
 def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=None,
-                max_triangles=None, f_max=None, c=343., spans=None, edges_per_span=None):
+                max_triangles=None, f_max=None, c=343., spans=None, edges_per_span=None,
+                sources=None, source_edge_ratio=None):
     """Subdivide a closed triangle mesh with optional local edge limits.
 
     Parameters
@@ -195,11 +196,17 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
     mesh : Mesh
         Closed, consistently wound mesh in metres.
     max_edge : float, optional
-        Maximum edge length [m] over the whole mesh. Supply this or `f_max`.
+        Maximum edge length [m] over the whole mesh.
     f_max : float, optional
         Highest frequency [Hz]. Limits all edges to at most c / (6 f_max).
     c : float
         Speed of sound [m/s].
+    sources : array_like, shape (D, 3), optional
+        Exterior point sources in metres in the frame of the mesh.
+    source_edge_ratio : float, optional
+        Limit each edge to this multiple of the shortest distance from its
+        triangle to any source. Requires sources. A smaller ratio gives finer
+        local resolution. The global wavelength limit still applies if given.
     centers : array_like, shape (P, 3), optional
         Centres of the refinement regions [m], in the frame of the mesh.
     local_edge : float, optional
@@ -226,6 +233,19 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
 
     if mesh.info.get("open_edges") or not mesh.info.get("winding_consistent"):
         raise ValueError("refinement requires a closed mesh with consistent winding")
+    if sources is not None or source_edge_ratio is not None:
+        from ._field import _triangle_distances, check_field_points
+        sources = coordinates(sources, "sources")
+        ratio = np.asarray(source_edge_ratio)
+        if (ratio.ndim or ratio.dtype.kind not in "iuf" or not np.isfinite(ratio)
+                or ratio <= 0):
+            raise ValueError("source_edge_ratio must be positive and finite")
+        ratio = float(ratio)
+        if ratio < np.finfo(float).eps:
+            raise ValueError("source_edge_ratio is below coordinate precision")
+        check_field_points(sources, mesh.verts, mesh.tris, use_gpu=False, name="source")
+        if max_edge is None and f_max is None:
+            max_edge = mesh.info["edge_max_m"]
     max_edge = _global_edge(max_edge, f_max, c)
     if radius is not None and (not np.isfinite(radius) or radius < 0):
         raise ValueError("radius must be nonnegative and finite")
@@ -279,10 +299,15 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
             distance = tree.query(mid)[0]
             limit = local_edge + .7 * np.maximum(distance - radius, 0.)
             marked |= length > limit * (1 + 1e-12)
+        longest = index[np.arange(len(faces)), np.argmax(length[index], axis=1)]
+        if sources is not None:
+            # Bound the variation of 1/r over the entire face, including its corners.
+            reach = length[longest] / ratio
+            for _, ids, dist in _triangle_distances(sources, verts[faces], 0., reach):
+                marked[longest[ids[dist < reach[ids]]]] = True
         if not marked.any():
             break
         # Split the longest edge of each affected triangle, including its other incident face.
-        longest = index[np.arange(len(faces)), np.argmax(length[index], axis=1)]
         while True:
             need = marked[index].any(axis=1) & ~marked[longest]
             if not need.any():
@@ -306,8 +331,12 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
     for key in ("units", "scale_to_m", "n_degenerate_removed", "removed_shells",
                 "removed_triangles"):
         result.info[key] = mesh.info[key]
-    if "binary_stl" in mesh.info:
-        result.info["binary_stl"] = mesh.info["binary_stl"]
+    for key in ("binary_stl", "target_edge_m", "n_solids", "n_circles", "min_circle_segments",
+                "edge_limit_m", "n_input_triangles"):
+        if key in mesh.info:
+            result.info[key] = mesh.info[key]
+    if sources is not None:
+        result.info["source_edge_ratio"] = ratio
     if mesh.info.get("binary_stl"):
         result._stl_faces = mesh._stl_faces
         if result._stl_faces is None and len(faces) > len(mesh.tris):
