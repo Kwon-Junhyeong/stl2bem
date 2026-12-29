@@ -61,6 +61,34 @@ jobs:
       - run: python -m pip install -e ".[numba,prep]" pytest sofar
       - run: python -m pytest -q -W error::RuntimeWarning:stl2bem.kernels -W error::numba.core.errors.NumbaIRAssumptionWarning
 
+  native-band:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install build pytest
+      - run: python -m build --sdist
+      - name: Test C++ band assembly from the source distribution
+        shell: bash
+        env:
+          STL2BEM_BUILD_BAND: "1"
+        run: |
+          python -m pip install --no-cache-dir dist/*.tar.gz
+          cd tests
+          python -c "import stl2bem._native_band"
+          python -m pytest -q --import-mode=importlib test_native_band.py test_cost.py \
+            test_simulation.py -k "band or cached_matrix_count or qr_reuses"
+
   package:
     runs-on: ubuntu-latest
     steps:
