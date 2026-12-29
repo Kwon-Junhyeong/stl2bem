@@ -40,7 +40,9 @@
   The solver checks for input and output files that share a path or
   point to the same file. SOFA export protects the input pressure table.
   The pad example checks for existing output files before writing.
-- SOFA comments distinguish free-field responses from scattering results.
+- SOFA export checks the compression level and preserves the destination
+  if writing fails. Comments distinguish free-field and scattering results.
+- Source lookup errors distinguish nearby angles, frequencies and distances.
 
 ### Removed
 
