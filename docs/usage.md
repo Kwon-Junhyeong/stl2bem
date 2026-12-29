@@ -245,6 +245,27 @@ Allow for the near-field factors in host RAM (`nearfield_gb`) separately
 from `memory_gb`. Double precision LSQR can use larger factors across
 narrow gaps. With `mixed=True`, choose `krylov="auto"` or `"gmres"`.
 
+### Solving frequencies in parallel
+
+For a CPU sweep, try `--frequency_workers 2` or pass `frequency_workers=2`
+to `simulate` or `solve_table`. This requires the direct solver, a rigid
+body, plane waves, double precision and the CHIEF formulation. The command
+selects the CPU and double precision by default for multiple workers.
+In Python, specify `precision="double"` with `solve_table`.
+
+The first nonzero frequency initializes the geometry. Workers then assemble
+and factor separate matrices. One thread writes the results in the original
+order. Each additional worker needs room for another factorization. Check
+`--dry_run` before increasing the count. The time estimate assumes one worker.
+On a machine where BLAS already uses all cores, more workers can slow the
+sweep. Try setting `OPENBLAS_NUM_THREADS=1` or `MKL_NUM_THREADS=1` for your
+BLAS library before starting Python.
+
+Use `--max_frequencies` to stop after a fixed number of solves. A time limit
+requires one worker. To resume a parallel run with one worker, specify
+`--backend numpy --precision double --resume`. Times in `frequency_seconds`
+can overlap. Use `solve_seconds` for elapsed solver time.
+
 ### Reusing receiver solutions across frequencies
 
 For closely spaced frequencies, try `--solver iterative --reuse_adjoint`.
@@ -585,6 +606,13 @@ The input has 12 horizontal sources spaced 30° apart. The estimator
 searches 360 azimuths at 1° intervals. A 30° search can hide smaller errors.
 `search="azimuth"` adds the signed azimuth error. To test a subset, pass
 zero-based indices in `sources`. The results follow that order.
+
+For point sources, `free_field(body)` keeps the stored source positions.
+Passing `doa` alone selects plane waves, even if the input contains point
+sources. For a search circle 10 cm from the phase origin, use
+`free_field(body, doa=azimuth_ring(360), source_distance=0.1)`.
+To search at several distances, repeat each direction and supply its
+distance in metres in the same order.
 
 Match the frequency grid and channel order between the observation and
 steering tables. `doa_error` warns if each microphone has a unique match
@@ -1788,6 +1816,24 @@ In SOFA, `Data.Real` and `Data.Imag` use the order (source, receiver, frequency)
 `SourcePosition` stores azimuth and elevation in degrees and distance in metres.
 The distance is 1 m by convention for plane waves. For point sources it is
 the distance from the phase origin.
+
+To share the [housing impulse responses](#impulse-response), use the
+same sampling rate and taper as in the Python example above.
+
+```bash
+python -m stl2bem.sofa sweep.h5 sweep.sofa --sample-rate 16000 --taper-from 1500
+```
+
+This writes a GeneralFIR 1.0 file. In Python, use
+`write_sofa("sweep.h5", "sweep.sofa", sample_rate=16000, taper_from=1500)`.
+The command requires `--overwrite` to replace a file. The Python function
+replaces the destination by default.
+
+`Data.IR` has axes (source, receiver, sample). Add `Data.Delay` to the
+zero-based sample index before dividing by `Data.SamplingRate` to recover
+time in seconds. In this example each response has 640 samples and the
+delay is −320 samples. A reader that ignores the delay places the arrival
+at the origin 20 ms late.
 
 ### Phase convention
 
