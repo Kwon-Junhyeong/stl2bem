@@ -1465,6 +1465,17 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             alpha, bm_normals = _bm_terms(k, lengths, el.normals if bm else None, xp)
             assemble = partial(_assemble_direct, k, el, chief_g, weight, coefficient,
                                alpha, integration, budget_mb, fused=fused)
+            if (bk.gpu and adjoint and precision == "double" and coefficient is None
+                    and incidence == "plane" and N >= 1024 and 0 < count <= 32 and R <= 16
+                    and integration in ("analytic", "near") and dyn_quad <= 3):
+                W = bk._chief_adjoint(N, count, assemble, receiver_rows(k))
+                bk.free()
+                if W is not None:
+                    directions_from_rows(k, W, None, chief_g, weight)
+                    del W
+                    record(i, buf, method=method, steps=steps, ratio=ratio)
+                    bk.free()
+                    continue
             refine_here = refine and adjoint and (chief_g is None or bk.gpu)
             if chief_g is not None and not refine_here:
                 rebuild = (partial(rebuild_chief, k, weight)
