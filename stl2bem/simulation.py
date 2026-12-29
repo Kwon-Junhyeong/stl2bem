@@ -122,7 +122,7 @@ def _source_mesh(mesh, sources, ratio, max_triangles, verbose, field_mics):
 def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
                scale=None, allow_open=False, min_circle_segments=None, max_edge=None,
                max_triangles=None, verbose=False, sources=None, source_edge_ratio=None,
-               field_mics=None):
+               field_mics=None, fuse_touching=False):
     """Apply the same unit and origin settings to STL and STEP input."""
     if units not in ("mm", "cm", "m", "auto"):
         raise ValueError("units must be 'mm', 'cm' or 'm'")
@@ -139,14 +139,20 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
             raise ValueError("--scale and --allow_open_mesh apply only to STL input")
         mesh = mesh_from_step(path, units=units, target_edge=target_edge,
                               recenter=recenter, exterior_only=exterior_only,
-                              min_circle_segments=min_circle_segments, max_triangles=max_triangles)
+                              min_circle_segments=min_circle_segments, max_triangles=max_triangles,
+                              fuse_touching=fuse_touching)
         mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose, field_mics)
         if verbose:
             print_report(mesh, c=c, f_max=f_max)
+            if fuse_touching:
+                print(f"  STEP solids: {mesh.info['n_solids']} before fusion, "
+                      f"{mesh.info['n_solids_after_fusion']} after")
             if min_circle_segments is not None:
                 print(f"  Closed circular edges: {mesh.info['n_circles']} "
                       f"(minimum {min_circle_segments} segments per circle)")
         return mesh
+    if not isinstance(fuse_touching, (bool, np.bool_)) or fuse_touching:
+        raise ValueError("fuse_touching applies only to STEP files")
     if min_circle_segments is not None:
         raise ValueError("min_circle_segments applies only to STEP files")
     if target_edge is not None:
@@ -224,13 +230,14 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
                         max_edge=None, max_triangles=None, receivers="surface", mic_units=None,
                         max_receiver_dist=0.05, recenter="bbox", exterior_only=False,
                         source_edge_ratio=None, source_distance=None, azimuths=None,
-                        elevations=0, rigid_plane_z=None) -> list[MicrophonePlacement]:
+                        elevations=0, rigid_plane_z=None,
+                        fuse_touching=False) -> list[MicrophonePlacement]:
     """Check microphone placement for `simulate` without solving for pressure.
 
     Parameters
     ----------
     model : str or Path
-        Closed STL mesh or STEP model of separated solids.
+        Closed STL mesh or STEP model of solid parts.
     mics : str, Path or array_like of shape (3,) or (R, 3)
         Microphone file or coordinates in the CAD frame, in channel order.
     units : {"mm", "cm", "m"}
@@ -239,6 +246,8 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
         Target edge length in `units`, required for STEP files.
     min_circle_segments : int, optional
         Minimum number of segments on each closed circular STEP edge.
+    fuse_touching : bool
+        Join STEP solids that share a face before placing the microphones.
     max_edge : float, optional
         Subdivide STL triangles to this edge length limit in `units`.
     max_triangles : int, optional
@@ -281,7 +290,7 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
     grid = direction_grid(0 if azimuths is None else azimuths, elevations)
     sources = _point_grid(source_distance, grid)
     mesh = model_mesh(model, units=units, recenter=recenter, exterior_only=exterior_only,
-                      c=343., f_max=0., target_edge=target_edge,
+                      c=343., f_max=0., target_edge=target_edge, fuse_touching=fuse_touching,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
                       max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
                       sources=sources,
@@ -326,19 +335,22 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
              chief_band=False, integration="auto", dyn_quad=1, max_frequencies=None,
              save_adjoint=False, check_pressure=False,
              reuse_adjoint=False, frequency_workers=1, rigid_plane_z=None,
-             source_edge_ratio=None) -> Table | np.ndarray:
+             source_edge_ratio=None, fuse_touching=False) -> Table | np.ndarray:
     """Compute microphone transfer functions for selected frequencies and angles.
 
     Parameters
     ----------
     model : str or Path
-        Closed STL mesh or a STEP file containing one or more separated solids.
+        Closed STL mesh or a STEP file containing one or more solids.
     target_edge : float, optional
         Target triangle edge length in the selected units. Required for STEP files.
         The CAD file supplies its own geometry unit.
     min_circle_segments : int, optional
         Minimum number of segments on each closed circular STEP edge. Does not affect
         circles made of separate arcs.
+    fuse_touching : bool
+        Join STEP solids that share a face. Use only for sealed joints.
+        Overlaps and contacts limited to a point or an edge are rejected.
     max_edge : float, optional
         Subdivide a closed STL until all edges meet this length limit in STL units.
     max_triangles : int, optional
@@ -457,7 +469,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     if not resume and out is not None and Path(out).exists():
         raise FileExistsError(f"{file_label(out)} already exists")
     mesh = model_mesh(model, units=units, recenter=recenter, exterior_only=exterior_only,
-                      c=c, f_max=freqs.max(), target_edge=target_edge,
+                      c=c, f_max=freqs.max(), target_edge=target_edge, fuse_touching=fuse_touching,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
                       max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
                       sources=sources,

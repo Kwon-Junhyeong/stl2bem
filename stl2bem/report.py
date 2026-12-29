@@ -130,6 +130,9 @@ def _mesh_summary(f):
         fields.append(f"source edge ratio {f.attrs['source_edge_ratio']:g}")
     if "target_edge_m" in f.attrs:
         fields.append(f"target edge {1000 * f.attrs['target_edge_m']:.5g} mm")
+    if "n_solids_after_fusion" in f.attrs and "n_solids" in f.attrs:
+        fields.append(f"STEP solids before and after fusion: {int(f.attrs['n_solids'])} and "
+                      f"{int(f.attrs['n_solids_after_fusion'])}")
     if "min_circle_segments" in f.attrs:
         count = int(f.attrs.get("n_circles", 0))
         fields.append(f"{count} circular edges" + (

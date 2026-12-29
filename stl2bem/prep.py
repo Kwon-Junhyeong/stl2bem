@@ -332,7 +332,7 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
                 "removed_triangles"):
         result.info[key] = mesh.info[key]
     for key in ("binary_stl", "target_edge_m", "n_solids", "n_circles", "min_circle_segments",
-                "edge_limit_m", "n_input_triangles"):
+                "n_solids_after_fusion", "edge_limit_m", "n_input_triangles"):
         if key in mesh.info:
             result.info[key] = mesh.info[key]
     if sources is not None:
@@ -721,6 +721,8 @@ def main(argv=None):
         "stl2bem-prep",
         description="Mesh a STEP model, refine an STL mesh or merge overlapping STL parts.")
     ap.add_argument("parts", nargs="+", help="one STEP model or STL files in a common frame")
+    ap.add_argument("--fuse_touching", action="store_true",
+                    help="join STEP solids that share a face before meshing")
     ap.add_argument("--min_circle_segments", type=int,
                     help="minimum segments per full circular edge in a STEP file")
     mode = ap.add_mutually_exclusive_group()
@@ -766,12 +768,15 @@ def main(argv=None):
     ap.add_argument("--out", help="output STL, required for merging or refinement")
     args = ap.parse_args(argv)
     if args.target_edge is not None:
-        allowed = {"parts", "target_edge", "units", "out", "max_triangles", "min_circle_segments"}
+        allowed = {"parts", "target_edge", "units", "out", "max_triangles", "min_circle_segments",
+                   "fuse_touching"}
         if args.out is None or args.units == "auto":
             ap.error("STEP meshing requires --units and --out")
         for key, value in vars(args).items():
             if key not in allowed and value != ap.get_default(key):
                 ap.error(f"--{key} cannot be combined with --target_edge")
+    elif args.fuse_touching:
+        ap.error("--fuse_touching requires --target_edge and a STEP file")
     elif args.min_circle_segments is not None:
         ap.error("--min_circle_segments requires --target_edge and a STEP file")
     elif any(Path(p).suffix.lower() in (".step", ".stp") for p in args.parts):
@@ -819,6 +824,7 @@ def _write_step_mesh(args):
     try:
         mesh = mesh_from_step(args.parts[0], target_edge=args.target_edge, units=args.units,
                               min_circle_segments=args.min_circle_segments,
+                              fuse_touching=args.fuse_touching,
                               max_triangles=args.max_triangles, verbose=True)
     except (ImportError, RuntimeError) as exc:
         raise ValueError(str(exc)) from exc

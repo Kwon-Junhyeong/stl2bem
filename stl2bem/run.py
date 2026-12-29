@@ -76,12 +76,14 @@ def build_parser():
     source = g.add_mutually_exclusive_group(required=True)
     source.add_argument("--stl", help="closed STL surface")
     source.add_argument("--step",
-                        help="one solid or separate bodies in a STEP file, requires stl2bem[step]")
+                        help="STEP file containing closed solids, requires stl2bem[step]")
     g.add_argument("--max_edge", type=float,
                    help="subdivide a closed STL to this maximum edge length in STL units")
     g.add_argument("--target_edge", type=float, help="target edge length for STEP meshing")
     g.add_argument("--max_triangles", type=int,
                    help="limit the number of triangles in the STL or STEP mesh")
+    g.add_argument("--fuse_touching", action="store_true",
+                   help="join STEP solids that share a face before meshing")
     g.add_argument("--min_circle_segments", type=int,
                    help="minimum segments per full circular edge in a STEP file")
     g.add_argument("--units", required=True, choices=["m", "cm", "mm"],
@@ -544,6 +546,7 @@ def _run(args):
                           exterior_only=args.exterior_only, target_edge=args.target_edge,
                           min_circle_segments=args.min_circle_segments, max_edge=args.max_edge,
                           max_triangles=args.max_triangles, verbose=True, sources=sources,
+                          fuse_touching=args.fuse_touching,
                           source_edge_ratio=args.source_edge_ratio,
                           field_mics=(args.mics, args.mic_units)
                           if args.receivers == "field" else None)
