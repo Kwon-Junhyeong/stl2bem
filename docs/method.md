@@ -349,7 +349,7 @@ positions can change when the mesh or channel order changes.
 
 **Linear algebra.** Let B denote the square boundary matrix and D the
 weighted CHIEF rows. Without CHIEF the direct solver uses LU. With CHIEF
-the GPU factors A = [B; D] by Householder QR in place. It applies the
+the GPU normally factors A = [B; D] by Householder QR in place. It applies the
 reflectors to the required columns in blocks of 256 without storing Q.
 
 For at least 512 elements and at most one CHIEF row per 16 elements
@@ -367,6 +367,20 @@ precision machine epsilon and the subscript F denotes the Frobenius norm.
 This threshold is a heuristic. For a single precision input the CPU
 reassembles A from the original geometry in double precision. The incident
 fields and receiver rows keep their requested precision.
+
+For rigid plane waves, the GPU can also use the row formula above in
+double precision. This applies to direct receiver solves with at least
+1,024 elements, 1 to 32 CHIEF rows, at most 16 receivers and analytic or
+near integration with one or three dynamic quadrature points.
+
+Let T contain the receiver rows and W the computed rows of T A⁺. The GPU
+reassembles B in its original storage and checks both W A = T and A Z = Wᴴ.
+The second check tests whether the conjugate transpose of each row lies in
+the range of A, as required for the minimum-norm solution. The residual
+limits are 10⁻¹¹ times the corresponding row norms of T and W. These checks,
+pivot sizes, solution norms and four fixed random right-hand sides screen
+for numerical failure. They give no bound on the pressure error. If a check
+fails, the GPU repeats the solve with QR.
 
 For other sizes the CPU forms the upper triangle of G = AᴴA in double
 precision and tries Cholesky factorization. The condition number of G in
@@ -1132,7 +1146,7 @@ for the D fields instead costs O(N² D) after factorization, followed by
 receiver evaluation. See [resource estimates](validation.md#performance).
 
 On the GPU the solve per receiver has two phases. The first holds the
-system matrix, QR workspace and receiver rows. Then `solve_table` releases
+system matrix, factorization workspace and receiver rows. Then `solve_table` releases
 the factors and returns their storage to the device. The second phase holds
 the R × M matrix W and the incident fields for B = `doa_chunk` directions
 with their temporary arrays. The larger phase determines the peak.
