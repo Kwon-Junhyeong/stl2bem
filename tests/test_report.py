@@ -41,6 +41,28 @@ def test_pending_frequency_next_to_completed_sample(table, tmp_path, capsys):
     assert not output.exists()
 
 
+@pytest.mark.parametrize("upper", [1371.00002, np.nextafter(1371., np.inf)])
+def test_frequency_columns_match_csv(table, tmp_path, capsys, upper):
+    with h5py.File(table[1], "r+") as f:
+        f["freqs"][:] = [1371, upper]
+        f["freq_done"][:] = [1, 0]
+    for option in (["--progress"], ["--spectrum", "1"]):
+        if option[0] == "--spectrum":
+            with h5py.File(table[1], "r+") as f:
+                f["freq_done"][1] = 1
+        path = tmp_path / (option[0] + ".csv")
+        assert main(table + option + ["--csv", str(path)]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.split()[:1] == ["Hz"])
+        rows = [line.split() for line in lines[start + 1:start + 3]]
+        with path.open(newline="") as stream:
+            saved = list(csv.DictReader(stream))
+        assert [float(row["frequency_hz"]) for row in saved] == [1371, upper]
+        assert sorted(float(row[0]) for row in rows) == [1371, upper]
+        if option[0] == "--progress":
+            assert [(float(r[0]), r[1]) for r in rows] == [(upper, "pending"), (1371, "complete")]
+
+
 def test_summary_and_frequency_slice(table, monkeypatch, capsys):
     reads = []
     read = h5py.Dataset.__getitem__
