@@ -31,6 +31,88 @@ __device__ __forceinline__ rt quadrature_distance(rt x, rt y, rt z)
 }
 """
 
+_EDGE_ANGLE = r"""
+struct Ray {
+    double3 d, err;
+    double length;
+};
+
+__device__ __forceinline__ double ray_dot(double3 a, double3 b)
+{
+    return a.x*b.x + a.y*b.y + a.z*b.z;
+}
+
+__device__ __forceinline__ double diff_error(double a, double b, double d)
+{
+    const double t = d - a;
+    return (a - (d - t)) - (b + t);
+}
+
+__device__ __forceinline__ Ray ray(double3 v, double3 x, double length)
+{
+    const double3 d = {v.x - x.x, v.y - x.y, v.z - x.z};
+    const double3 e = {diff_error(v.x, x.x, d.x), diff_error(v.y, x.y, d.y),
+                       diff_error(v.z, x.z, d.z)};
+    return {d, e, length};
+}
+
+__device__ __forceinline__ double minor2(double a, double b, double c, double d)
+{
+    const double t = __dmul_rn(c, d);
+    return __fma_rn(a, b, -t) - __fma_rn(c, d, -t);
+}
+
+__device__ __forceinline__ double3 ray_cross(double3 a, double3 b)
+{
+    return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+}
+
+__device__ __forceinline__ double3 ray_sine(Ray a, Ray b, double& factor)
+{
+    const double3 u = a.d, v = b.d;
+    const double3 p = ray_cross(a.err, v), q = ray_cross(u, b.err);
+    const double inv = 1. / (a.length*b.length);
+    const double3 s = {(minor2(u.y, v.z, u.z, v.y) + (p.x + q.x))*inv,
+                       (minor2(u.z, v.x, u.x, v.z) + (p.y + q.y))*inv,
+                       (minor2(u.x, v.y, u.y, v.x) + (p.z + q.z))*inv};
+    const double cosine = ray_dot(u, v)*inv;
+    // Recover 1 + cos(theta) from sin(theta)^2 for nearly opposite rays.
+    factor = cosine < 0. ? ray_dot(s, s)/(1. - cosine) : 1. + cosine;
+    return s;
+}
+
+__device__ __forceinline__ double edge_angle(Ray a, Ray b, Ray c)
+{
+    double g, h;
+    const double3 s = ray_sine(a, b, g), t = ray_sine(a, c, h);
+    return atan2(ray_dot(a.d, ray_cross(s, t))/a.length + 0., ray_dot(s, t) + g*h);
+}
+
+__device__ __forceinline__ rt slender_angle(rt trip, rt den, rt la, rt lb, rt lc,
+                                            double3 x, double3 va, double3 vb, double3 vc)
+{
+    if (trip == 0 || la == 0 || lb == 0 || lc == 0 ||
+        fabs(den) + fabs(trip) >= ((rt)1.e-4*la)*(la + lb)*(la + lc))
+        return static_angle(trip + (rt)0, den, la, lb, lc);
+    const Ray a = ray(va, x, la), b = ray(vb, x, lb), c = ray(vc, x, lc);
+    const double bc = ray_dot(b.d, c.d)*a.length, ca = ray_dot(c.d, a.d)*b.length;
+    const double ab = ray_dot(a.d, b.d)*c.length;
+    // Keep the closest two rays together and preserve the orientation.
+    if (bc >= ca && bc >= ab) return edge_angle(a, b, c);
+    if (ca >= ab) return edge_angle(b, c, a);
+    return edge_angle(c, a, b);
+}
+"""
+
+_ANGLE = "static_angle(trip, den, la, lb, lc)"
+
+
+def _slender_source(source, vertices):
+    """Use the original coordinates for compensated vertex differences."""
+    angle = "slender_angle(trip, den, la, lb, lc, {xx, xy, xz}, " + vertices + ")"
+    return source.replace(_HEADER, _HEADER + _EDGE_ANGLE).replace(_ANGLE, angle)
+
+
 _SRC = _HEADER + r"""
 extern "C" __global__ void double_layer(
     const rt* __restrict__ x, const rt* __restrict__ v0, const rt* __restrict__ v1,
@@ -79,7 +161,7 @@ extern "C" __global__ void double_layer(
     const rt den = la * lb * lc + (ax * bx + ay * by + az * bz) * lc
                      + (ax * cx + ay * cy + az * cz) * lb
                      + (bx * cx + by * cy + bz * cz) * la;
-    const rt stat = static_angle(trip, den, la, lb, lc) / two_pi;
+    const rt stat = """ + _ANGLE + r""" / two_pi;
 
     // Dynamic part: sum_q w_q D(r_q) (R_q . n / r_q).
     // D(r) = ((z - 1) e^z + 1) / (4 pi r^2), z = -jkr.
@@ -113,11 +195,16 @@ extern "C" __global__ void double_layer(
 
 
 @functools.lru_cache(maxsize=None)
-def _kernel(real: str, storage: str):
+def _kernel(real: str, storage: str, slender=False):
     """Compiled kernel of the double-layer matrix for the real type "float" or "double"."""
     import cupy as cp
     names = {"float": ("sqrtf", "sincosf", "atan2f"), "double": ("sqrt", "sincos", "atan2")}[real]
-    src = (_SRC.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
+    src = _SRC
+    if slender:
+        src = _slender_source(src, "{v0[3*j], v0[3*j+1], v0[3*j+2]}, "
+                              "{v1[3*j], v1[3*j+1], v1[3*j+2]}, "
+                              "{v2[3*j], v2[3*j+1], v2[3*j+2]}")
+    src = (src.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
            .replace("ATAN2", names[2]).replace("STORAGE", storage))
     return cp.RawKernel(src, "double_layer")
 
@@ -217,7 +304,8 @@ def double_layer_gpu(k: float, x, el, out, integration: str, exclude_self: bool)
     if not supported(el, out):
         raise ValueError("unsupported coordinate and matrix types for the GPU")
     storage = "float" if out.dtype == np.complex64 else "double"
-    _kernel("float" if rdt == np.float32 else "double", storage)(
+    slender = el._slender and integration != "centroid"
+    _kernel("float" if rdt == np.float32 else "double", storage, slender)(
         (blocks,), (threads,),
         (x, el.v0, el.v1, el.v2, el.n2, el.normals, el.centroids, el.areas, el.qp, qw,
          np.int32(len(el.qw)), rdt.type(k), np.int64(T), np.int64(N), out, np.int64(st),
@@ -415,7 +503,7 @@ __device__ __forceinline__ cplx entry(const rt xx, const rt xy, const rt xz, con
     const rt den = la * lb * lc + (ax * bx + ay * by + az * bz) * lc
                      + (ax * cx + ay * cy + az * cz) * lb
                      + (bx * cx + by * cy + bz * cz) * la;
-    const rt stat = static_angle(trip, den, la, lb, lc) / two_pi;
+    const rt stat = """ + _ANGLE + r""" / two_pi;
     const rt c2 = (rt)0.5, c3 = (rt)(1.0 / 3.0), c4 = (rt)0.125, c5 = (rt)(1.0 / 30.0),
                c6 = (rt)(1.0 / 144.0);
     cplx dyn(0, 0);
@@ -789,11 +877,15 @@ def _product_blocks(columns, itemsize, integration, dyn_quad):
 
 @functools.lru_cache(maxsize=None)
 def _mf_kernels(real: str, storage: str, nq: int, centroid: bool, kc: int, fixed: bool,
-                impedance=False):
+                impedance=False, slender=False):
     """Compiled forward and adjoint product kernels for one real type, rule and column count."""
     import cupy as cp
     names = {"float": ("sqrtf", "sincosf", "atan2f"), "double": ("sqrt", "sincos", "atan2")}[real]
-    src = (_MF_SRC.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
+    src = _MF_SRC
+    if slender:
+        src = _slender_source(src, "{e.v0x, e.v0y, e.v0z}, {e.v1x, e.v1y, e.v1z}, "
+                              "{e.v2x, e.v2y, e.v2z}")
+    src = (src.replace("REAL", real).replace("SQRT", names[0]).replace("SINCOS", names[1])
            .replace("ATAN2", names[2]).replace("STORAGE", storage))
     defs = (f"#define NQ {nq}\n#define KC {kc}\n#define INNER {_MF_INNER}\n"
             f"#define CENTROID {int(centroid)}\n#define FIXED_COLUMNS {int(fixed)}\n"
@@ -839,7 +931,7 @@ def single_layer_gpu(k, x, el, out=None, coefficient=None, pairs=None):
         st, sj = (s // out.itemsize for s in out.strides)
     if out.size:
         storage = "float" if out.dtype == cp.complex64 else "double"
-        fn = _mf_kernels(real, storage, len(el.qw), False, 1, False, True)[2]
+        fn = _mf_kernels(real, storage, len(el.qw), False, 1, False, True, False)[2]
         fn(((out.size + 127) // 128,), (128,),
            (cp.asarray(x, dtype=rdt, order="C"), el.v0, el.v1, el.v2, el.n2, el.normals,
             el.centroids, el.areas, el.qp, cp.asarray(el.qw, dtype=rdt), rdt.type(k),
@@ -1000,12 +1092,14 @@ def double_layer_apply_gpu(k: float, x, el, X, integration: str, n_self: int = 0
     splits, per = product_splits(rows_in, rows_out, _sm_count(cp.cuda.runtime.getDevice()))
     real = "float" if rdt == np.float32 else "double"
     centroid = integration == "centroid"
+    slender = el._slender and not centroid
     material = () if coefficient is None else (_cutoff2(el), _device_coefficients(el, coefficient))
     c0 = 0
     for kc, fixed in _product_blocks(m, cdt.itemsize, integration, nq):
         c1 = c0 + kc
         kcap = kc if fixed else 1 << (kc - 1).bit_length()
-        fn = _mf_kernels(real, storage, nq, centroid, kcap, fixed, bool(material))[int(adjoint)]
+        fn = _mf_kernels(real, storage, nq, centroid, kcap, fixed, bool(material),
+                         slender)[int(adjoint)]
         Xc = cp.ascontiguousarray(X[:, c0:c1])
         result = out[:, c0:c1]
         part = cp.empty((splits, rows_out, kc), dtype=cdt) if splits > 1 else result

@@ -69,6 +69,10 @@ def longest_edges(verts, tris):
         np.linalg.norm(verts[tris[:, i]] - verts[tris[:, i - 1]], axis=1) for i in range(3)])
 
 
+# Switch to compensated solid angles above this ratio of longest edge to height.
+SLENDER_RATIO = 1000.
+
+
 def _triangle_sizes(verts, tris, areas):
     longest = longest_edges(verts, tris)
     # The centroid rule can supply three copies of the same point.
@@ -213,7 +217,7 @@ def operator_frame(verts, tris, centers, areas, k_max, opposing=None, tight_pair
         sensitive = (longest > 32 * heights) | opposing
         if tight_pair or _affected_shell(tris, sensitive):
             return (center if move else None), True, True
-    if centered > limit:
+    if centered > limit or np.any(longest > SLENDER_RATIO * heights):
         return (center if move else None), True, False
     if not move and extent <= limit and not _loses_height(verts, tris, centers, heights, longest):
         return None, False, False

@@ -16,6 +16,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from ._solid_angle import correct
 from ._cost import gmres_columns, gmres_long_cycle, gmres_restart, gmres_tolerance
 from .kernels import (_dynamic_factor, _near_blocks, _near_radii, _static_angle, add_single_layer,
                       double_layer, single_layer_pairs)
@@ -92,7 +93,9 @@ def mean_edge(verts, tris) -> float:
 
 
 def product_kernels(el, integration: str = "analytic") -> str:
-    """Implementation of `double_layer_apply` for these elements: "cuda", "numba" or "numpy"."""
+    """Implementation of `double_layer_apply` for these elements."""
+    if el.bk.gpu and el._slender and el.real_dtype != np.float64:
+        return "cupy"
     if el.bk.gpu:
         return "cuda"
     from . import cpu_kernels
@@ -225,7 +228,7 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
             coefficient = None
     if not T or not N or not m:
         return xp.zeros((N if adjoint else T, m), dtype=cdtype)
-    if bk.gpu and fused:
+    if bk.gpu and fused and (not el._slender or el.real_dtype == np.float64):
         from .cuda_kernels import double_layer_apply_gpu, supported
         if supported(el, X):
             return double_layer_apply_gpu(k, x, el, X, integration, n_self=n_self, diag=diag,
@@ -375,6 +378,8 @@ def pair_entries(k: float, el, rows, cols, cdtype, integration: str = "analytic"
             trip = (a * el.n2[j]).sum(-1)
             den = la * lb * lc + (a * b).sum(-1) * lc + (a * c).sum(-1) * lb + (b * c).sum(-1) * la
             angle = _static_angle(xp, trip, den, la, lb, lc)
+            if el._slender:
+                correct(xp, angle, trip, den, la, lb, lc, x, (el.v0, el.v1, el.v2), j)
             val = (angle / two_pi).astype(cdtype)
             nrm = el.normals[j]
             for q, w in enumerate(el.qw):

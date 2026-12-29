@@ -1273,13 +1273,17 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if method == "gmres":
             if prepare_inner:
                 prepare_inner = False
-                try:
-                    inner = Elements(bk, local(verts), tris, local(centroids), normals, areas,
-                                     dyn_quad=dyn_quad, real_dtype=np.float32)
-                except _CollapsedTriangle:
-                    warnings.warn("A triangle collapses in single precision. "
-                                  "GMRES will use double precision for this mesh.",
+                if el._slender:
+                    warnings.warn("High aspect ratio triangles require double precision in GMRES.",
                                   RuntimeWarning, stacklevel=2)
+                else:
+                    try:
+                        inner = Elements(bk, local(verts), tris, local(centroids), normals,
+                                         areas, dyn_quad=dyn_quad, real_dtype=np.float32)
+                    except _CollapsedTriangle:
+                        warnings.warn("A triangle collapses in single precision. "
+                                      "GMRES will use double precision for this mesh.",
+                                      RuntimeWarning, stacklevel=2)
             if not sensitive:
                 system.inner_elements = inner
         system.stats.update(krylov=method, chief_residual=chief_res)
