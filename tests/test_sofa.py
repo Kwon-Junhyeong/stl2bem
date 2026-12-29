@@ -1,5 +1,6 @@
 """SOFA transfer functions and impulse responses from pressure tables."""
 from dataclasses import replace
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -63,6 +64,36 @@ def test_output_path_and_source_distances(tmp_path, table, name):
     assert written == tmp_path / "array.sofa"
     sofa = sf.read_sofa(str(written))
     np.testing.assert_allclose(sofa.SourcePosition, [[0, 0, 2], [90, 0, 3], [0, 90, 4]])
+
+
+@pytest.mark.parametrize("level", [-1, 10, 4.5, True, np.bool_(False), "5"])
+def test_invalid_compression(tmp_path, table, level):
+    dest = write_sofa(table, tmp_path / "output", np.int32(0), sample_rate=2000)
+    original = dest.read_bytes()
+    with pytest.raises(ValueError, match="compression"):
+        write_sofa(table, dest, compression=level)
+    assert dest.read_bytes() == original
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_incomplete_sofa_write(tmp_path, table, existing, monkeypatch):
+    dest = tmp_path / "output.sofa"
+    if existing:
+        write_sofa(table, dest, compression=9)
+        original = dest.read_bytes()
+
+    def fail(path, *args, **kwargs):
+        Path(path).write_bytes(b"partial")
+        raise OSError("write failed")
+
+    monkeypatch.setattr(sf, "write_sofa", fail)
+    with pytest.raises(OSError, match="write failed"):
+        write_sofa(table, dest, sample_rate=2000)
+    if existing:
+        assert dest.read_bytes() == original
+        assert list(tmp_path.iterdir()) == [dest]
+    else:
+        assert not list(tmp_path.iterdir())
 
 
 def test_export_preserves_input_table(tmp_path):
