@@ -48,6 +48,7 @@ class Mesh:
     tris: np.ndarray
     info: dict = field(default_factory=dict)
     source_triangle_indices: np.ndarray | None = None
+    _enclosed_faces: np.ndarray | None = field(default=None, init=False, repr=False)
     # Retained STL face numbers and their vertex indices before subdivision.
     _stl_faces: tuple[np.ndarray, np.ndarray] | None = field(default=None, init=False, repr=False)
 
@@ -527,7 +528,10 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
         info["origin_shift"] = shift
         info["bbox_min"] -= shift
         info["bbox_max"] -= shift
-    return Mesh(cen, normals, areas, verts, tris, info, source_indices)
+    mesh = Mesh(cen, normals, areas, verts, tris, info, source_indices)
+    if n_nested:
+        mesh._enclosed_faces = depth[labels] > 0
+    return mesh
 
 
 def build_mesh(path: str | Path, units: str, scale: float | None = None,

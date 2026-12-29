@@ -135,6 +135,23 @@ def _distance_error(distance, limit, target):
     return f"is {distance} m from the {target} (limit {limit} m)."
 
 
+def _check_exterior(mesh, points, indices, distances):
+    enclosed = getattr(mesh, "_enclosed_faces", None)
+    if enclosed is not None:
+        invalid = np.flatnonzero(enclosed[indices])
+        if len(invalid):
+            i = invalid[0]
+            raise ReceiverError(i, "maps to a surface inside a sealed cavity. "
+                                "Place the microphone on a surface exposed to the exterior.",
+                                points[i])
+    if mesh.info.get("removed_shells") and len(indices):
+        i = int(np.argmax(distances))
+        if distances[i] > _projection_tolerance(mesh):
+            warnings.warn(f"After removal of enclosed surfaces, microphone {i + 1} moves "
+                          f"{distances[i] * 1000:.6g} mm to the exterior mesh. "
+                          "Check the microphone coordinates.", UserWarning, stacklevel=3)
+
+
 def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
                     verbose: bool = True) -> np.ndarray:
     """Assign each microphone to the nearest unused centroid in input order.
@@ -176,8 +193,9 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
             out[t] = idx
             used.add(int(idx))
             break
+    snap = d[np.arange(len(out)), out]
+    _check_exterior(mesh, targets, out, snap)
     if verbose:
-        snap = np.linalg.norm(targets - mesh.centroids[out], axis=1)
         print(f"  receivers: {len(out)} snapped to element centroids, "
               f"mean distance {snap.mean() * 1000:.2f} mm, maximum {snap.max() * 1000:.2f} mm")
     return out
@@ -810,6 +828,7 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
         elem.append(j)
         dist.append(d[j])
     pts, elem, dist = np.asarray(pts), np.asarray(elem, np.int64), np.asarray(dist)
+    _check_exterior(mesh, points, elem, dist)
     if verbose:
         print(f"  receivers: {len(pts)} projected onto the surface, "
               f"mean distance {dist.mean() * 1000:.2f} mm, maximum {dist.max() * 1000:.2f} mm "
