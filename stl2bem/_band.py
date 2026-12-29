@@ -103,7 +103,6 @@ class Schedule:
         self._threads = threads
         self._position = self._stop = 0
         self._near = None
-        self.used = {1: 0, 2: 0}
 
     def matrix(self, k, near):
         """Return a read-only view valid until the next group is assembled."""
@@ -115,11 +114,9 @@ class Schedule:
         if i == self._stop:
             stop = min(i + self.slots, len(self._axis))
             batch = self._work[:, :, :stop - i]
-            mode = self._native.fill(self._state, self._axis[i:stop], int(near),
-                                     batch, self._threads)
+            self._native.fill(self._state, self._axis[i:stop], int(near), batch, self._threads)
             if not np.isfinite(batch).all():
                 raise FloatingPointError("Band assembly produced a nonfinite boundary matrix.")
-            self.used[mode] += 1
             self._start, self._stop, self._near = i, stop, near
         if near != self._near:
             raise ValueError("Integration rule changed inside a group of matrices.")
