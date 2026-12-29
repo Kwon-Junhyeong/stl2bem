@@ -583,6 +583,8 @@ class Table:
         sources = _angular_sources(table, grid, exact, az, el, distance)
         attrs = table._direction_attrs()
         attrs["elevation_nodes_deg"] = levels
+        if "rigid_plane_z" in attrs:
+            _check_reflected_angles(table, levels, target)
 
         def spline(values):
             return _direction_spline(values, levels, rings, target, len(az))
@@ -748,6 +750,21 @@ def _stored_directions(table, grid, sources, exact):
         keep[keep] = match
         grid[keep] = stored[match]
     return keep
+
+
+def _check_reflected_angles(table, levels, target):
+    """Check the phase difference of direct and reflected waves between elevations."""
+    new = target[~np.isin(target, levels)]
+    if not new.size:
+        return
+    index = np.searchsorted(levels, new) - 1
+    step = np.diff(np.sin(np.deg2rad(levels)))[index].max()
+    height = np.max(table.positions[:, 2]) - table.attrs["rigid_plane_z"]
+    speed = float(table.attrs.get("c_sound", 343.))
+    if 2 * height * step * np.max(table.freqs) >= .5 * speed * (1 - 1e-12):
+        warnings.warn("The phase difference between direct and reflected waves spans at "
+                      "least half a cycle between sampled elevations. Use a finer elevation "
+                      "grid or evaluate_directions with saved adjoint rows.", stacklevel=3)
 
 
 def _direction_axes(table, az, el):
