@@ -43,6 +43,22 @@ def test_source_range(tmp_path):
         t.spectrum(az, distance=.4)
 
 
+def test_lookup_precision():
+    grid = direction_grid([90.])
+    table = Table(np.ones((1, 1, 1)), grid, np.array([500.]), np.zeros((1, 3)))
+    model = free_field(table, source_distance=np.float32(.1))
+    with pytest.raises(ValueError, match="Nearest distance") as error:
+        model.spectrum(90, distance=.1)
+    assert "0.10000000149011612 m" in str(error.value)
+    np.testing.assert_array_equal(model.spectrum(90, distance=float(np.float32(.1))), model.p[:, 0])
+    with pytest.raises(ValueError, match="Nearest frequency") as error:
+        table.response(np.nextafter(500., 501.), 90)
+    assert "500.00000000000006 Hz" in str(error.value)
+    with pytest.raises(ValueError, match="Nearest direction") as error:
+        table.spectrum(90.000001)
+    assert "90.000001" in str(error.value)
+
+
 def test_spectrum_preserves_both_axes(tmp_path):
     path = tmp_path / "array.h5"
     grid = direction_grid([0, 270], [-20, 0, 90])
