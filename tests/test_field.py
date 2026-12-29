@@ -27,7 +27,8 @@ def test_field_point_rejected_before_writing(cube, point, reason, source, tmp_pa
     name = "point source" if source else "receiver"
     points = [[.2, 0, 0], point]
     data = dict(sources=points, receivers=[[.3, 0, 0]]) if source else dict(receivers=points)
-    with pytest.raises(ValueError, match=f"{name} 1 .*{reason}"):
+    label = 2 if source else 1
+    with pytest.raises(ValueError, match=f"{name} {label} .*{reason}"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.], [[1, 0, 0]],
                     path, backend="numpy", use_chief=False, verbose=False, **data)
     assert not path.exists()
