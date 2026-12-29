@@ -9,6 +9,7 @@ import h5py
 import numpy as np
 
 from ._inputs import axis_value, coordinates, positive_count
+from ._plane import plane_height, reflected_wave
 from ._table_io import (krylov_failure, pressure_axes, previous_precision_notice,
                         warn_unverified_solve)
 from .backend import Backend
@@ -57,6 +58,13 @@ def _saved_lengths(f, g, n):
     return lengths
 
 
+def _saved_plane(f, g):
+    height = f.attrs.get("rigid_plane_z")
+    if height != g.attrs.get("rigid_plane_z"):
+        raise ValueError("rigid_plane_z differs from the saved adjoint geometry")
+    return height
+
+
 def _prepare_rows(f, new, centers, normals, interior, positions, scale, real, complex_type):
     """Create the adjoint datasets or verify the coordinates on resume."""
     points = centers if interior is None else np.vstack((centers, interior))
@@ -66,6 +74,8 @@ def _prepare_rows(f, new, centers, normals, interior, positions, scale, real, co
     shape = len(f["freqs"]), len(positions), len(points)
     if new:
         g = f.create_group("adjoint")
+        if "rigid_plane_z" in f.attrs:
+            g.attrs["rigid_plane_z"] = f.attrs["rigid_plane_z"]
         if "bm_length_m" in f:
             g.attrs["bm_length_sha256"] = _length_digest(f["bm_length_m"][:])
         for key, x in geometry.items():
@@ -78,6 +88,7 @@ def _prepare_rows(f, new, centers, normals, interior, positions, scale, real, co
     g = f.get("adjoint")
     if not isinstance(g, h5py.Group) or set(g) != set(geometry) | {"rows"}:
         raise ValueError("cannot resume: missing or invalid adjoint data")
+    _saved_plane(f, g)
     _saved_lengths(f, g, len(centers))
     for key, x in geometry.items():
         if g[key].dtype != real:
@@ -279,6 +290,9 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
             c = float(f.attrs["c_sound"])
         except KeyError:
             raise ValueError("missing adjoint metadata") from None
+        height = _saved_plane(f, f["adjoint"])
+        if height is not None:
+            height = plane_height(height, pts, grid, rec)
         if not np.isfinite(c) or c <= 0:
             raise ValueError("invalid speed of sound")
         if notice := previous_precision_notice(f, hz[ids], positions, points=pts):
@@ -301,7 +315,8 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
             normals = bk.asarray(normals, dtype=real)
         if lengths is not None:
             lengths = bk.asarray(lengths, dtype=np.float64)
-        keys = ("c_sound", "origin_shift", "convention", "incidence", "receiver_mode")
+        keys = ("c_sound", "origin_shift", "convention", "incidence", "receiver_mode",
+                "rigid_plane_z")
         attrs = {k: f.attrs[k] for k in keys if k in f.attrs}
         attrs["solver_precision"] = f.attrs["precision"]
         attrs["evaluation_precision"] = "single" if dtype == np.complex64 else "double"
@@ -313,7 +328,7 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
             p = np.empty((len(rec), len(grid), 1), output)
             table = Table(p, grid, hz[index:index + 1], positions, attrs)
             if hz[index] == 0:
-                p.fill(1.)
+                p.fill(1. if height is None else 2.)
                 yield selected, table
                 continue
             a = rows[index]
@@ -327,9 +342,14 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
             for i in range(0, len(grid), step):
                 d = directions[i:i + step]
                 rhs = plane_waves(k, d, points, dtype, xp, bm_normals=bm_normals)
+                if height is not None:
+                    rhs += reflected_wave(k, d, points, height, dtype, xp)
                 out = _apply_rows(w, rhs, xp, wide_sum)
                 directions_i = receiver_directions[i:i + step]
-                out += direct * plane_waves(k, directions_i, receivers, dtype, xp)
+                incoming = plane_waves(k, directions_i, receivers, dtype, xp)
+                if height is not None:
+                    incoming += reflected_wave(k, directions_i, receivers, height, dtype, xp)
+                out += direct * incoming
                 p[:, i:i + step, 0] = bk.asnumpy(out)
                 del rhs, out
             del w

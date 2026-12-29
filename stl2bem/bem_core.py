@@ -29,6 +29,7 @@ from ._metadata import file_label
 from ._table_io import (CONVENTION, NORMAL_TOL, ROW_TOL, check_previous_solve, create_table,
                         krylov_failure, rebuilt_matrices, resume_table, setup_fingerprint,
                         table_axes, write_frequency)
+from ._plane import add_image, plane_gap, plane_height, plane_options, reflected_wave
 from .backend import Backend
 from .panels import _contact_angles
 from .kernels import (Elements, _CollapsedTriangle, _assemble_hypersingular, _bm_terms,
@@ -196,6 +197,14 @@ def direction_grid(azimuths, elevations=0):
     return doa
 
 
+def _check_metadata(extra):
+    for name in extra or ():
+        if not isinstance(name, str) or not name or "\0" in name:
+            raise ValueError("extra_metadata requires nonempty string keys without null bytes")
+        if name == "rigid_plane_z":
+            raise ValueError("set rigid_plane_z as a solver option")
+
+
 def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
                      extra_metadata=None, freq_chunk=16, verbose=True, sources=None):
     """Write the table of the incident field alone, without the body.
@@ -226,6 +235,7 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
     None
     """
     freqs = frequencies(freqs, c)
+    _check_metadata(extra_metadata)
     panel_pos = coordinates(panel_pos, "receivers")
     freq_chunk = positive_count(freq_chunk, "freq_chunk")
     if sources is not None:
@@ -294,12 +304,14 @@ def _single_columns(n, quad, freqs, incidence):
 
 
 def _assemble_direct(k, el, interior, weight, coefficient, alpha, integration, budget_mb,
-                     boundary, extra, *, fused=True):
+                     boundary, extra, *, fused=True, plane=None):
     dtype = boundary.dtype
     near_bm = alpha is not None and integration == "near"
     rule = "analytic" if near_bm else integration
     double_layer(k, el.centroids, el, dtype, rule, exclude_self=True,
                  budget_mb=budget_mb, out=boundary, fused=fused)
+    if plane is not None:
+        add_image(boundary, k, el.centroids, el, plane, rule, budget_mb)
     diag = el.bk.xp.arange(el.n)
     boundary[diag, diag] += .5
     if coefficient is not None:
@@ -312,12 +324,14 @@ def _assemble_direct(k, el, interior, weight, coefficient, alpha, integration, b
         double_layer(k, interior, el, dtype, integration, budget_mb=budget_mb, out=extra)
         if coefficient is not None:
             add_single_layer(extra, k, interior, el, coefficient, budget_mb)
+        if plane is not None:
+            add_image(extra, k, interior, el, plane, rule, budget_mb)
         if weight != 1.:
             extra *= weight
 
 
 def _frequency_factors(indices, workers, el, interior, weights, c, freqs,
-                       integration, budget_mb):
+                       integration, budget_mb, plane=None):
     """Factor independent CPU matrices and yield them in the requested order."""
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
@@ -331,7 +345,7 @@ def _frequency_factors(indices, workers, el, interior, weights, c, freqs,
         weight = float(weights[i]) if weights is not None else 1.
         points = interior if weight else None
         assemble = partial(_assemble_direct, k, body, points, weight, None, None,
-                           integration, budget_mb)
+                           integration, budget_mb, plane=plane)
         if points is None:
             a = bk.matrix(n, n, np.complex128)
             assemble(a, None)
@@ -396,7 +410,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 chief_rule="depth", normalized_admittance=0.0, *, impedance=None,
                 material_ids=None, rho=None, nearfield=None, check_pressure=False,
                 time_limit=None, chief_band=False, max_frequencies=None,
-                save_adjoint=False, overwrite=True, reuse_adjoint=False, frequency_workers=1):
+                save_adjoint=False, overwrite=True, reuse_adjoint=False, frequency_workers=1,
+                rigid_plane_z=None):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -542,6 +557,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Use up to three previous receiver solutions to start GMRES or LSQR at evenly spaced
         frequencies. Requires iterative double or mixed precision. Selects receiver
         solves when ``adjoint="auto"``. A resumed solve starts with no previous rows.
+    rigid_plane_z : float, optional
+        Height in metres of a rigid plane below the entire mesh and all receivers.
+        For plane waves from nonnegative elevations, the pressure includes repeated
+        scattering between the plane and a rigid body. Use double precision and
+        the direct solver with the CHIEF formulation. At DC the pressure is two.
     frequency_workers : int, optional
         Maximum number of simultaneous CPU factorizations. Values above one
         require double precision, rigid plane waves and direct solves
@@ -685,6 +705,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if solver not in ("direct", "iterative"):
         raise ValueError(f"unknown solver {solver!r} (direct or iterative)")
     iterative = solver == "iterative"
+    if rigid_plane_z is not None:
+        plane_options(sources is not None, iterative, formulation, beta or impedance is not None,
+                      precision, integration)
+        rigid_plane_z = plane_height(rigid_plane_z, surface_vertices(verts, tris))
+    _check_metadata(extra_metadata)
     if check_pressure and (not iterative or precision != "double"):
         raise ValueError("check_pressure requires solver='iterative' and precision='double'")
     if nearfield is not None and not iterative:
@@ -705,14 +730,16 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         use_chief = False  # Burton-Miller needs no interior points
     if not isinstance(chief_band, (bool, np.bool_)):
         raise ValueError("chief_band must be a boolean")
-    if chief_band:
-        from .chief import _chief_cutoff, _chief_weights
+    if chief_band or rigid_plane_z is not None:
         from .stl_io import _edge_report
-        if not use_chief or beta or impedance is not None:
-            raise ValueError("chief_band requires CHIEF and a rigid boundary")
         defects, consistent, _ = _edge_report(np.asarray(tris))
         if defects or not consistent or not len(tris):
-            raise ValueError("chief_band requires a closed, consistently oriented mesh")
+            option = "rigid_plane_z" if rigid_plane_z is not None else "chief_band"
+            raise ValueError(f"{option} requires a closed, consistently oriented mesh")
+    if chief_band:
+        from .chief import _chief_cutoff, _chief_weights
+        if not use_chief or beta or impedance is not None:
+            raise ValueError("chief_band requires CHIEF and a rigid boundary")
         cutoff = _chief_cutoff(surface_vertices(verts, tris), c)
         row_weights = _chief_weights(freqs, cutoff)
         use_chief = bool(row_weights.any())
@@ -737,6 +764,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     integration, opposing, tight_pair, contact = panel_integration(
         verts, tris, centroids, normals, areas, integration, direct and precision == "single",
         normal_derivative=bm, check_iterative=rigid_iterative)
+    if rigid_plane_z is not None and plane_gap(verts, tris, rigid_plane_z) and automatic:
+        integration = "near"
     if iterative and integration == "centroid":
         dyn_quad = 1
     if automatic and integration == "near" and verbose:
@@ -825,6 +854,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         panel_indices = panel_indices.astype(np.int64, copy=False)
         positions = np.asarray(centroids, np.float64)[panel_indices]
         mode = "element"
+    if rigid_plane_z is not None:
+        plane_height(rigid_plane_z, centers, doa_grid, positions)
     R = len(positions)
     requested_precision = precision
     source_peak = 0.
@@ -924,6 +955,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                  backend=bk.name,
                  convention=CONVENTION, incidence=incidence, formulation=formulation,
                  adjoint=bool(adjoint))
+    if rigid_plane_z is not None:
+        attrs["rigid_plane_z"] = rigid_plane_z
+        arrays.append(("rigid_plane_z", rigid_plane_z, np.float64))
     lengths = bm_lengths(verts, tris, areas, freqs, c) if bm else None
     if lengths is not None:
         attrs["bm_coupling"] = "shell"
@@ -1039,8 +1073,12 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         """Incident field of the directions d0:d1 at the points."""
         if incidence == "plane":
             d = receiver_doa if pts.dtype == np.float64 else doa_g
-            return plane_waves(k, d[d0:d1], pts, cdt, xp, bm_normals=bm_normals,
+            wave = plane_waves(k, d[d0:d1], pts, cdt, xp, bm_normals=bm_normals,
                                parallel=frequency_workers == 1)
+            if rigid_plane_z is not None:
+                wave += reflected_wave(k, d[d0:d1], pts, rigid_plane_z, cdt, xp,
+                                       parallel=frequency_workers == 1)
+            return wave
         return point_sources(k, src_g[d0:d1], pts, cdt, xp, bm_normals=bm_normals)
 
     interior = bk.asarray(local_chief, dtype=rdt) if use_chief else None
@@ -1107,6 +1145,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             rows[touch_rows[part] - r0, touch_cols[part]] = static[part]
         if coefficient is not None:
             add_single_layer(rows, k, rec64[r0:r1], el_rec, coefficient, budget_mb)
+        if rigid_plane_z is not None:
+            add_image(rows, k, rec64[r0:r1], el_rec, rigid_plane_z, integration, budget_mb)
         return rows if precise else rows.astype(cdt, copy=False)
 
     buf = np.empty((R, n_doa), dtype=np.complex64)
@@ -1450,7 +1490,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 size = min(frequency_workers, len(indices) - 1)
                 factors = _frequency_factors(indices, size, el, interior,
                                              row_weights if chief_band else None, c, freqs,
-                                             integration, budget_mb)
+                                             integration, budget_mb, rigid_plane_z)
                 pending = cleanup.enter_context(closing(factors))
         attempted = 0
         warned_precision = False
@@ -1472,7 +1512,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 if history is not None:
                     history.reset()
                 started = None
-                record(i, 1.0 + 0j, method="dc")
+                record(i, 1.0 if rigid_plane_z is None else 2.0, method="dc")
                 continue
             attempted += 1
             started = time.perf_counter()
@@ -1528,7 +1568,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             # k = 0 (point source, DC): the CBIE is unique
             alpha, bm_normals = _bm_terms(k, lengths, el.normals if bm else None, xp)
             assemble = partial(_assemble_direct, k, el, chief_g, weight, coefficient,
-                               alpha, integration, budget_mb, fused=fused)
+                               alpha, integration, budget_mb, fused=fused, plane=rigid_plane_z)
             if (bk.gpu and adjoint and precision == "double" and coefficient is None
                     and incidence == "plane" and N >= 1024 and 0 < count <= 32 and R <= 16
                     and integration in ("analytic", "near") and dyn_quad <= 3):

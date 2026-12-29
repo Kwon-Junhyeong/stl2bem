@@ -19,6 +19,7 @@ from ._field import check_field_points
 from ._inputs import (axis_value, check_source_distance, frequencies, material_table,
                       operator_frame, panel_integration, point_solve_precision,
                       surface_vertices, workspace_mb)
+from ._plane import plane_gap, plane_height, plane_options
 from ._table_io import frequency_status, krylov_failure, new_output, precision_failure
 from .bem_core import (_SolveBudget, _format_size, FrequencyLimitReached, TimeLimitReached,
                        direction_grid, estimate_cost, solve_table, write_free_field)
@@ -138,7 +139,8 @@ def build_parser():
                     help="elevations above the xy plane, e.g. -30 0 30")
     el.add_argument("--n_el", type=_positive_int,
                     help="elevations from -90 to 90 deg, or 1 for the horizontal plane "
-                         "(default 181, or 1 with --azimuths)")
+                         "(default 181, 0 to 90 deg in 91 steps with --rigid_plane_z, "
+                         "or 1 with --azimuths)")
     g.add_argument("--frequencies", "--freqs", type=float, nargs="+", metavar="HZ",
                    help="solve only these frequencies in Hz, e.g. 500 1000 2000")
     g.add_argument("--source_distance", type=float, default=None,
@@ -147,6 +149,9 @@ def build_parser():
     g.add_argument("--source_edge_ratio", type=float, metavar="R",
                    help="limit each triangle edge to R times the distance from the triangle "
                         "to the nearest point source (requires --source_distance)")
+    g.add_argument("--rigid_plane_z", type=float, metavar="M",
+                   help="height in metres of a rigid reflecting plane after recentering "
+                        "(rigid body, plane waves from above, double precision)")
     g.add_argument("--fs", type=float,
                    help="sampling rate for an FFT grid [Hz] (default 16000)")
     g.add_argument("--nfft", type=_positive_int,
@@ -231,7 +236,7 @@ def build_parser():
     g = p.add_argument_group("output")
     g.add_argument("--out", default="out", help="output folder, or a .h5 file path")
     g.add_argument("--free_field", action="store_true",
-                   help="also write the table without the body")
+                   help="also write the direct wave without the body or reflecting plane")
     g.add_argument("--sofa", action="store_true",
                    help="also write the table(s) as SOFA (GeneralTF; needs sofar)")
     existing = g.add_mutually_exclusive_group()
@@ -407,8 +412,9 @@ def _sampling(args):
         az = np.linspace(0, 360, args.n_az or 360, endpoint=False)
     el = args.elevations
     if el is None:
-        n_el = args.n_el or (1 if args.azimuths is not None else 181)
-        el = np.linspace(-90, 90, n_el) if n_el > 1 else [0.]
+        first = 0 if args.rigid_plane_z is not None else -90
+        n_el = args.n_el or (1 if args.azimuths is not None else 91 - first)
+        el = np.linspace(first, 90, n_el) if n_el > 1 else [0.]
     args.n_az, args.n_el = len(az), len(el)
     return freqs, direction_grid(az, el)
 
@@ -478,8 +484,11 @@ def _run(args):
                              "rigid plane waves in double precision without --time_limit")
         args.backend = "numpy"
         precision = "double"
-    precise = coated or args.check_pressure or args.reuse_adjoint
+    precise = coated or args.check_pressure or args.reuse_adjoint or args.rigid_plane_z is not None
     precision = precision or ("double" if precise else "single")
+    if args.rigid_plane_z is not None:
+        plane_options(args.source_distance is not None, args.solver == "iterative",
+                      args.formulation, coated, precision, args.integration)
     if args.reuse_adjoint:
         if (args.solver != "iterative" or args.solve_per == "direction"
                 or precision == "single"):
@@ -560,6 +569,16 @@ def _run(args):
         args.integration, direct and precision == "single",
         normal_derivative=args.formulation == "burton-miller",
         check_iterative=args.solver == "iterative" and not coated)
+    if args.rigid_plane_z is not None:
+        if mesh.info["open_edges"] or not mesh.info["winding_consistent"]:
+            raise SystemExit("--rigid_plane_z requires a closed, consistently oriented mesh")
+        z_plane = plane_height(args.rigid_plane_z, used, doa_grid)
+        narrow = plane_gap(mesh.verts, mesh.tris, z_plane,
+                           warn=False)
+        print(f"  plane    : rigid at z = {z_plane:g} m, "
+              f"minimum gap {(used[:, 2].min() - z_plane) * 1000:.4g} mm")
+        if automatic and narrow:
+            args.integration = "near"
     if automatic and args.integration == "near":
         faces = "close panels" if args.formulation == "burton-miller" else "close opposing panels"
         print(f"  integration: near for {faces}. Check mesh convergence.")
@@ -610,6 +629,8 @@ def _run(args):
             mesh, targets, args.receivers, args.max_receiver_dist, offset=args.surface_offset,
             resolve_seams=args.resolve_seams is not False, verbose=True)
 
+    if args.rigid_plane_z is not None:
+        plane_height(z_plane, used, doa_grid, positions)
     n_chief = len(pts) if use_chief else 0
     if not n_chief and not coated and args.formulation == "chief":
         bound = _interior_bound(used, args.c_sound)
@@ -721,6 +742,8 @@ def _run(args):
     if args.frequency_workers > 1:
         print(f"             up to {args.frequency_workers} simultaneous factorizations, "
               "time estimate for one worker")
+    if args.rigid_plane_z is not None:
+        print("             time and memory estimates exclude the reflected field and image rows")
     if wide and single:
         print("             time estimate excludes the cost of double precision coordinates")
     uses_gmres = gmres_possible and (
@@ -827,6 +850,8 @@ def _run(args):
             tag += "_impedance"
         if args.source_edge_ratio is not None:
             tag += f"_ratio{args.source_edge_ratio}"
+        if args.rigid_plane_z is not None:
+            tag += f"_plane{z_plane}m"
         if args.integration == "near":
             tag += f"_near{args.dyn_quad}"
         out_path = out / (f"p_total_{name}_az{args.n_az}el{args.n_el}{dist}_{tag}_"
@@ -857,6 +882,8 @@ def _run(args):
                                  "use --overwrite to replace existing files.")
 
     if args.dry_run and not (args.resume and out_path.exists()):
+        if args.rigid_plane_z is not None and narrow:
+            plane_gap(mesh.verts, mesh.tris, z_plane)
         if args.receivers == "field":
             try:
                 with microphone_errors(inputs, cli=True):
@@ -907,6 +934,7 @@ def _run(args):
             nearfield=nearfield, check_pressure=args.check_pressure, time_limit=budget,
             max_frequencies=args.max_frequencies, save_adjoint=args.save_adjoint,
             reuse_adjoint=args.reuse_adjoint, frequency_workers=args.frequency_workers,
+            rigid_plane_z=args.rigid_plane_z,
             **receiver_args, **material)
     if args.dry_run:
         labels, counts = np.unique(result, return_counts=True)

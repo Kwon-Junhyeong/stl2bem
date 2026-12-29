@@ -10,8 +10,9 @@ import numpy as np
 from ._inputs import (axis_value, check_separation, check_source_distance, coordinates,
                       directions, elevation_groups, frequencies, positive_count,
                       unit_directions)
-from ._table_io import (frequency_status, krylov_failure, precision_failure, pressure_axes,
-                        previous_precision_notice, read_pressure, warn_unverified_solve)
+from ._table_io import (frequency_status, krylov_failure, plane_wave_dc, precision_failure,
+                        pressure_axes, previous_precision_notice, read_pressure,
+                        warn_unverified_solve)
 from .bem_core import direction_grid
 
 
@@ -229,7 +230,8 @@ class Table:
         The optional rational fit uses all channels and directions together.
         At stored frequencies both methods return the original samples.
         Check intermediate frequencies against independent solves. A resonance
-        between two samples can go undetected.
+        between two samples can go undetected. A finer interpolated grid
+        cannot recover arrivals lost to coarse frequency sampling.
         """
         from scipy.interpolate import CubicSpline
 
@@ -258,11 +260,17 @@ class Table:
                 _rational_estimate(f, p, missing, order, result, ~stored)
 
         keys = ("c_sound", "origin_shift", "convention", "incidence", "azimuth_step_deg",
-                "normalized_directions", "explicit_ranges")
+                "normalized_directions", "explicit_ranges", "rigid_plane_z")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
         attrs["frequency_nodes_hz"] = f.copy()
+        gap = self.attrs.get("interpolation_spacing_hz", 0.)
+        if missing.size:
+            gap = max(gap, float(np.diff(f).max()))
+            _warn_direct_delay(self, gap, interpolating=True)
+        if gap:
+            attrs["interpolation_spacing_hz"] = gap
         if rational_order is not None:
             attrs["frequency_rational_order"] = order
         sources = None if self.sources is None else self.sources.copy()
@@ -425,7 +433,8 @@ class Table:
                 raise ValueError("complex pressure at the Nyquist frequency. Increase "
                                  "sample_rate or set taper_from to end the band at zero")
 
-        _warn_direct_delay(self, spacing)
+        gap = self.attrs.get("interpolation_spacing_hz", 0.)
+        _warn_direct_delay(self, max(spacing, gap), interpolating=gap > spacing)
         time = (np.arange(n) - n // 2) / rate
         response = np.empty((*p.shape[:2], n))
         for i, channel in enumerate(p):
@@ -516,7 +525,7 @@ class Table:
         """Keep the acoustic reference and frequency provenance on a new direction grid."""
         keys = ("c_sound", "origin_shift", "convention", "incidence", "normalized_directions",
                 "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated",
-                "explicit_ranges")
+                "explicit_ranges", "rigid_plane_z", "interpolation_spacing_hz")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -903,7 +912,7 @@ def _ring_disagreement(alt, ref, scales):
     return score
 
 
-def _warn_direct_delay(table, spacing):
+def _warn_direct_delay(table, spacing, *, interpolating=False):
     """Check geometric delays relative to the incident wave at the phase origin."""
     speed = np.asarray(table.attrs.get("c_sound"))
     if speed.ndim or speed.dtype.kind not in "iuf" or not np.isfinite(speed) or speed <= 0:
@@ -931,13 +940,20 @@ def _warn_direct_delay(table, spacing):
                 # Rationalize the difference for distant sources.
                 path = (x @ x - 2 * (sources @ x)) / (distance + reference)
             delay = path / speed
-            outside = (delay < -half - tol) | (delay >= half - tol)
+            outside = (np.abs(delay) >= half - tol if interpolating else
+                       (delay < -half - tol) | (delay >= half - tol))
             if outside.any():
                 j = np.argmax(outside)
-                warnings.warn(f"The {name} at microphone {i + 1} from source {j + 1} "
-                              f"({delay[j] * 1000:.6g} ms relative to the origin) falls outside "
-                              f"the centred {2000 * half:.6g} ms period and wraps in time. "
-                              "Use a smaller frequency spacing.", stacklevel=3)
+                which = (f"The {name} at microphone {i + 1} from source {j + 1} "
+                         f"({delay[j] * 1000:.6g} ms relative to the origin)")
+                if interpolating:
+                    warnings.warn(f"{which} spans at least half a cycle across a {spacing:g} Hz "
+                                  "gap in the input table. Interpolation can miss this arrival. "
+                                  "Solve at a smaller frequency spacing.", stacklevel=3)
+                else:
+                    warnings.warn(f"{which} falls outside the centred {2000 * half:.6g} ms "
+                                  "period and wraps in time. Use a smaller frequency spacing.",
+                                  stacklevel=3)
                 return
 
 
@@ -1240,7 +1256,7 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
         if not np.isfinite(p).all():
             raise ValueError("selected pressures contain non-finite values")
         if ("setup_sha256" in attrs and attrs.get("incidence") == "plane"
-                and not np.all(p[:, :, freqs[f_idx] == 0] == 1)):
+                and not np.all(p[:, :, freqs[f_idx] == 0] == plane_wave_dc(attrs))):
             raise ValueError("inconsistent plane-wave pressure at 0 Hz")
         src = sources[d_idx] if sources is not None else None
         if notice := previous_precision_notice(f, freqs[f_idx], pos[r_idx], src):

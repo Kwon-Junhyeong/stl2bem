@@ -14,8 +14,8 @@ import numpy as np
 
 from ._inputs import axis_value, coordinates, directions, frequencies
 from ._metadata import file_error, file_label
-from ._table_io import (frequency_labels, frequency_status, new_output, pressure_axes,
-                        previous_precision_notice, previous_solves, read_pressure,
+from ._table_io import (frequency_labels, frequency_status, new_output, plane_wave_dc,
+                        pressure_axes, previous_precision_notice, previous_solves, read_pressure,
                         warn_unverified_solve)
 from .chief import _interior_notice
 from .analysis import Table, _load_table, _ring_indices, _rms_magnitude
@@ -124,6 +124,10 @@ def _mesh_summary(f):
     if "n_full_mesh" not in f.attrs:
         return ""
     fields = [f"{int(f.attrs['n_full_mesh'])} triangles"]
+    if "rigid_plane_z" in f.attrs:
+        fields.append(f"rigid plane at z = {f.attrs['rigid_plane_z']:g} m")
+    if "source_edge_ratio" in f.attrs:
+        fields.append(f"source edge ratio {f.attrs['source_edge_ratio']:g}")
     if "target_edge_m" in f.attrs:
         fields.append(f"target edge {1000 * f.attrs['target_edge_m']:.5g} mm")
     if "min_circle_segments" in f.attrs:
@@ -375,7 +379,7 @@ def _spectrum(args):
             band = np.arange(start, min(start + step, len(hz)))
             p = read_pressure(f["p"], np.array([mic - 1]), indices, band)
             if (sources is None and "setup_sha256" in f.attrs
-                    and not np.all(p[:, :, hz[band] == 0] == 1)):
+                    and not np.all(p[:, :, hz[band] == 0] == plane_wave_dc(f.attrs))):
                 raise ValueError("inconsistent plane-wave pressure at 0 Hz")
             rms[band] = _rms_magnitude(p)[0]
     with np.errstate(divide="ignore"):
@@ -531,7 +535,7 @@ def _export_csv(table, path, angles, *, original_microphones=False, ring=False):
             for i in np.argsort(hz):
                 p = pressure[:, indices, i:i + 1]
                 if (hz[i] == 0 and sources is None and "setup_sha256" in f.attrs
-                        and not np.all(p == 1)):
+                        and not np.all(p == plane_wave_dc(f.attrs))):
                     raise ValueError("inconsistent plane-wave pressure at 0 Hz")
                 yield Table(p, grid, hz[i:i + 1], pos, attrs=attrs, sources=sources)
 

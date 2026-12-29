@@ -25,6 +25,7 @@ CONVENTION = ("engineering e^{+jwt}; p_inc = exp(+jk d.r), d = unit vector towar
 
 _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", "n_doa", "n_freq",
                    "coordinate_precision", "matrix_precision", "normalized_directions",
+                   "rigid_plane_z",
                    "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention",
                    "incidence", "formulation", "adjoint", "setup_sha256", "solve_seconds", "solver",
                    "solver_precision", "solver_method", "solver_tol", "solver_maxiter",
@@ -452,6 +453,11 @@ def frequency_labels(table, done, failed, mismatch):
     return labels
 
 
+def plane_wave_dc(attrs):
+    """Zero-frequency pressure relative to the direct incident wave."""
+    return 2. if "rigid_plane_z" in attrs else 1.
+
+
 def pressure_axes(f):
     """Read the coordinate axes and completion flags without reading any pressures."""
     hz = frequencies(f["freqs"][:])
@@ -469,6 +475,11 @@ def pressure_axes(f):
     expected = "point" if sources is not None else "plane"
     if f.attrs.get("incidence", expected) not in (expected, expected.encode()):
         raise ValueError("source_positions and incidence disagree")
+    if "rigid_plane_z" in f.attrs:
+        from ._plane import plane_height
+        if sources is not None:
+            raise ValueError("rigid_plane_z requires plane waves")
+        plane_height(f.attrs["rigid_plane_z"], pos, grid)
     return hz, grid, pos, sources, done
 
 
@@ -696,6 +707,8 @@ def _resume_settings(table, data, attrs, fingerprint, extra):
             raise ValueError(f"cannot resume: {key} differs from the existing table")
     if attrs["integration"] != "centroid" and _attribute(table, "dyn_quad") != attrs["dyn_quad"]:
         raise ValueError("cannot resume: dyn_quad differs from the existing table")
+    if _attribute(table, "rigid_plane_z") != attrs.get("rigid_plane_z"):
+        raise ValueError("cannot resume: rigid_plane_z differs from the existing table")
     if _attribute(table, "save_adjoint") != attrs.get("save_adjoint"):
         raise ValueError("cannot resume: save_adjoint differs from the existing table")
     if _attribute(table, "reuse_adjoint") != attrs.get("reuse_adjoint"):
@@ -838,7 +851,7 @@ def resume_table(table, data, attrs, fingerprint, buffer, verbose, extra=None):
         table["p"].read_direct(buffer, source_sel=np.s_[:, :, i])
         if (not np.isfinite(buffer).all()
                 or (data["freqs"][i] == 0 and attrs["incidence"] == "plane"
-                    and not np.all(buffer == 1))):
+                    and not np.all(buffer == plane_wave_dc(attrs)))):
             done[i] = False
     if repeat.any():
         table["solver_iterations"][repeat] = -1

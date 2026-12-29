@@ -280,7 +280,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
              solver="direct", tol=1e-5, maxiter=None, time_limit=None, resume=False,
              chief_band=False, integration="auto", dyn_quad=1, max_frequencies=None,
              save_adjoint=False, check_pressure=False,
-             reuse_adjoint=False, frequency_workers=1,
+             reuse_adjoint=False, frequency_workers=1, rigid_plane_z=None,
              source_edge_ratio=None) -> Table | np.ndarray:
     """Compute microphone transfer functions for selected frequencies and angles.
 
@@ -330,6 +330,10 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Subdivide triangles until the longest edge is at most this multiple of
         the distance to the nearest source. Requires source_distance. Smaller
         ratios give finer meshes. Use max_triangles to limit the mesh size.
+    rigid_plane_z : float, optional
+        Height of a rigid reflecting plane in metres after recentering. Leave an
+        air gap below the body and all microphones. Requires nonnegative elevations,
+        plane waves, a rigid body and the direct solver in double precision.
     c : float
         Speed of sound in m/s.
     impedance : complex or array_like, optional
@@ -420,7 +424,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
                        source_distance, out=out, budget=budget, resume=resume,
                        max_frequencies=max_frequencies, save_adjoint=save_adjoint,
                        check_pressure=check_pressure, reuse_adjoint=reuse_adjoint, c=c,
-                       frequency_workers=frequency_workers,
+                       frequency_workers=frequency_workers, rigid_plane_z=rigid_plane_z,
                        backend=backend, precision=precision, solver=solver, tol=tol,
                        maxiter=maxiter, impedance=impedance, rho=rho, chief_band=chief_band,
                        integration=integration, dyn_quad=dyn_quad)

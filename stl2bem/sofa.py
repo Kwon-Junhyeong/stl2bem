@@ -125,7 +125,7 @@ def to_sofa(table, title: str = "", author_contact: str = "", organization: str 
         method = f"{quantity.capitalize()} computed by the boundary element method. "
     s.GLOBAL_Comment = method + comment + (COMMENT_PLANE if t.sources is None else COMMENT_POINT)
     s.GLOBAL_Origin = f"stl2bem {__version__}"
-    keys = ("receiver_mode", "integration", "precision", "convention")
+    keys = ("receiver_mode", "integration", "precision", "convention", "rigid_plane_z")
     history = [f"{k}={t.attrs[k]}" for k in keys if k in t.attrs]
     if sample_rate is not None:
         history.append(f"last_frequency_hz={t.freqs[-1]}")
