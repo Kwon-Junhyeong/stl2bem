@@ -1662,32 +1662,41 @@ def _steering_roundoff(model, band, best, other, method):
         phase = np.exp(1j * (path[:, :, None] * w))
         return phase[:, :1] * phase[:, 1:].conj()
 
-    if model.sources is not None:
-        # Mirrored point sources are equidistant from each receiver. Their
-        # distances to the normalization point can differ.
-        sources = np.vstack([model.sources[best], model.sources[other]])
-        path, r, _ = _point_paths(pos, sources)
-        scale = np.linalg.norm(pos, axis=1)[:, None] + np.linalg.norm(sources, axis=1)
-        close = (abs(r[:, :1] - r[:, 1:]) <= eps * (scale[:, :1] + scale[:, 1:])).all(axis=0)
-        if not close.any():
-            return None
-        shift = rotation(path, k)
-        if method == "music":
-            # Small absolute distance errors can change the amplitude near a source.
-            shift *= (r[:, 1:] / r[:, :1])[:, :, None]
-    else:
-        x = pos - pos[0]
-        wave = model._wave_directions
-        a, b = wave[best], wave[other]
-        scale = (abs(pos) + abs(pos[0]) + abs(x)) @ (abs(a) + abs(b)).T
-        delta = x @ (a - b).T
+    def matching_phases(delta, scale):
         close = (abs(delta) <= eps * scale).all(axis=0)
         if not close.all():
             # A nonzero delay can span whole cycles at every selected frequency.
             rate = hz / model.attrs["c_sound"]
             cycles = delta[:, ~close, None] * rate
             error = abs(cycles - np.rint(cycles))
-            close[~close] = (error <= eps * scale[:, ~close, None] * rate).all(axis=(0, 2))
+            bound = eps * np.broadcast_to(scale, delta.shape)[:, ~close, None] * rate
+            close[~close] = (error <= bound).all(axis=(0, 2))
+        return close
+
+    if model.sources is not None:
+        sources = np.vstack([model.sources[best], model.sources[other]])
+        path, r, _ = _point_paths(pos, sources)
+        # Only delays between microphones affect the steering vector up to scale.
+        relative = path - path[:1]
+        radius = np.linalg.norm(pos, axis=1)[:, None]
+        close = matching_phases(relative[:, :1] - relative[:, 1:], 4 * (radius + radius[:1]))
+        if method == "music":
+            # Amplitudes are proportional if the distance ratios are constant.
+            farthest = r.max(axis=0)
+            scaled = r / farthest
+            error = 2 * eps * (radius.max() + np.linalg.norm(sources, axis=1)) / farthest
+            close &= (abs(scaled[:, :1] - scaled[:, 1:]) <= error[:1] + error[1:]).all(axis=0)
+        if not close.any():
+            return None
+        shift = rotation(path, k)
+        if method == "music":
+            shift *= (r[:, 1:] / r[:, :1])[:, :, None]
+    else:
+        x = pos - pos[0]
+        wave = model._wave_directions
+        a, b = wave[best], wave[other]
+        scale = (abs(pos) + abs(pos[0]) + abs(x)) @ (abs(a) + abs(b)).T
+        close = matching_phases(x @ (a - b).T, scale)
         if not close.any():
             return None
         shift = np.ones((len(pos), len(other), len(k)), dtype=np.complex128)
@@ -1796,7 +1805,7 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``"ambiguous"`` marks ties between distinct directions. This includes directions
         with indistinguishable relative microphone responses at the stored precision,
         even if roundoff changes the score. For free-field sources, this includes
-        rounding of equal path differences and whole cycles of plane wave delay.
+        rounding in relative delays and in the distance ratios of point sources.
         SRP-PHAT compares phases only.
         ``"angle_bounds"`` gives the minimum and maximum great-circle errors [deg] among
         the tied directions, shape (S, 2). ``"elevation_bounds"`` gives the corresponding
