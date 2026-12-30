@@ -279,6 +279,31 @@ def test_mirror_directions_with_shifted_origin(height, step, count, offset):
     tilted = free_field(model, positions=pos, doa=grid)
     result = doa_error(tilted, tilted, method="music", search="full")
     assert not result["ambiguous"].any()
+@pytest.mark.parametrize("name", ["freqs", "doa", "positions", "source_distance", "c"])
+def test_missing_free_field_coordinates(table, name):
+    t = load_table(table)
+    args = dict(source_distance=5., c=343.)
+    if name in args:
+        args[name] = np.ma.array(args[name], mask=True)
+    else:
+        setattr(t, name, np.ma.array(getattr(t, name), mask=True))
+    with pytest.raises(ValueError, match="masked"):
+        free_field(t, **args)
+
+
+@pytest.mark.parametrize("method", ["music", "srp-phat"])
+def test_masked_steering_data(table, method):
+    truth = load_table(table)
+    model = free_field(truth)
+    expected = doa_error(truth, model, method=method, search="full")
+    for t in (model, truth):
+        for name in ("p", "freqs", "doa", "positions"):
+            setattr(t, name, np.ma.array(getattr(t, name), mask=False))
+    result = doa_error(truth, model, method=method, search="full")
+    np.testing.assert_array_equal(result["angle"], expected["angle"])
+    model.p[0, 0, 1] = np.ma.masked
+    with pytest.raises(ValueError, match="masked"):
+        doa_error(truth, model, method=method, search="full")
 
 
 def test_mirror_directions_after_frequency_join(tmp_path):
