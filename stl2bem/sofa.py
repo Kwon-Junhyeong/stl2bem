@@ -17,7 +17,8 @@ import warnings
 import h5py
 import numpy as np
 
-from ._inputs import check_source_distance, coordinates, directions, frequencies, source_positions
+from ._inputs import (check_source_distance, coordinates, directions, frequencies,
+                      source_positions, unmasked)
 from ._metadata import file_error, file_label, table_attribute
 from ._table_io import new_output, pressure_axes, previous_precision_notice
 from .analysis import (Table, _check_impulse_edges, _impulse_samples, _require_complete,
@@ -64,7 +65,8 @@ def _export_axes(table):
         check_source_distance(sources, pos)
         dist = np.linalg.norm(sources, axis=1)
         doa = unit
-    return Table(table.p, doa, freqs, pos, table.attrs, sources), dist
+    p = unmasked(table.p, "pressure")
+    return Table(p, doa, freqs, pos, table.attrs, sources), dist
 
 
 def to_sofa(table, title: str = "", author_contact: str = "", organization: str = "",

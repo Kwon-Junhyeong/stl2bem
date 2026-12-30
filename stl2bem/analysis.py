@@ -65,7 +65,7 @@ class Table:
     @property
     def az_el(self):
         """Azimuth and elevation of every direction, in degrees."""
-        x, y, z = np.asarray(self.doa, dtype=np.float64).T
+        x, y, z = np.asarray(unmasked(self.doa, "directions"), dtype=np.float64).T
         az = np.degrees(np.arctan2(y, x)) % 360
         el = np.degrees(np.arctan2(z, np.hypot(x, y)))
         return az, el
@@ -76,7 +76,8 @@ class Table:
 
         The level is 20 log10(abs(p)) in dB. Zero pressure gives negative infinity.
         """
-        level = np.hypot(self.p.real, self.p.imag, dtype=np.float64)
+        p = unmasked(self.p, "pressure")
+        level = np.hypot(p.real, p.imag, dtype=np.float64)
         with np.errstate(divide="ignore"):
             np.log10(level, out=level)
         level *= 20
@@ -156,6 +157,7 @@ class Table:
 
     def _matching_sources(self, azimuth, elevation, distance):
         """Find all stored samples on the requested ray and at the requested range."""
+        unmasked((self.doa, self.sources, self.freqs, self.p), "pressure table")
         az = _scalar(azimuth, "azimuth") % 360
         el = _scalar(elevation, "elevation")
         direction = direction_grid(az, el)[0]
@@ -244,7 +246,7 @@ class Table:
         f, p = _pressure_grid(self)
         if f.size < 4 or (np.diff(f) <= 0).any():
             raise ValueError("interpolation requires at least four increasing frequencies")
-        target = frequencies(np.atleast_1d(freqs))
+        target = frequencies(np.atleast_1d(unmasked(freqs, "freqs")))
         if target.min() < f[0] or target.max() > f[-1]:
             raise ValueError("requested frequencies must be within "
                              f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
@@ -367,7 +369,7 @@ class Table:
         minimum = max(order or 0, other or 0) + 4
         if len(f) < minimum or (np.diff(f) <= 0).any():
             raise ValueError(f"frequency checks require at least {minimum} increasing samples")
-        candidates = np.unique(frequencies(np.atleast_1d(freqs)))
+        candidates = np.unique(frequencies(np.atleast_1d(unmasked(freqs, "freqs"))))
         if candidates[0] < f[0] or candidates[-1] > f[-1]:
             raise ValueError("requested frequencies must be within "
                              f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
@@ -490,7 +492,7 @@ class Table:
         """
         indices = _ring_indices(self.doa, self.sources, elevation, distance,
                                 explicit=self.attrs.get("explicit_ranges", False))
-        return _rms_magnitude(self.p[:, indices, :])
+        return _rms_magnitude(unmasked(self.p, "pressure")[:, indices, :])
 
     def interpolate_azimuths(self, azimuths, elevation=0, *, distance=None,
                              normalize=False) -> "Table":
@@ -594,8 +596,8 @@ class Table:
         if not isinstance(normalize, (bool, np.bool_)):
             raise ValueError("normalize must be a boolean")
         grid = direction_grid(azimuths, elevations)
-        az = np.atleast_1d(azimuths).astype(float)
-        el = np.atleast_1d(elevations).astype(float)
+        az = np.atleast_1d(unmasked(azimuths, "azimuths")).astype(float)
+        el = np.atleast_1d(unmasked(elevations, "elevations")).astype(float)
         table = self
         if self.sources is not None:
             ids = _source_indices(self.sources, np.arange(len(self.doa)), distance,
@@ -672,8 +674,9 @@ def _axis_index(item, name, size):
     if item is None:
         return slice(None)
     if isinstance(item, slice):
+        unmasked((item.start, item.stop, item.step), name)
         return item
-    index = np.atleast_1d(item)
+    index = np.atleast_1d(unmasked(item, name))
     if index.ndim != 1 or (index.size and index.dtype.kind not in "iub"):
         raise ValueError(f"{name} must be a one-dimensional array of indices")
     _check_bounds(index, name, size)
@@ -728,7 +731,8 @@ def _azimuth_axis(grid, ids, azimuths):
     if not np.allclose(offsets, origin, rtol=0, atol=_ANGLE_TOL):
         raise ValueError("expected a full circle of equally spaced azimuths")
     closed = ids[np.r_[order, order[0]]]
-    target = (np.atleast_1d(azimuths).astype(float) - origin) % 360
+    angles = np.atleast_1d(unmasked(azimuths, "azimuths")).astype(float)
+    target = (angles - origin) % 360
     index = np.rint(target / step).astype(np.intp)
     on_grid = abs(target - step * index) <= _ANGLE_TOL
     target[on_grid] = step * index[on_grid]
@@ -1041,6 +1045,7 @@ def _impulse_samples(p, n, weight):
 
 
 def _pressure_grid(table):
+    unmasked((table.doa, table.sources, table.positions), "table coordinates")
     f = frequencies(table.freqs)
     p = np.asarray(unmasked(table.p, "pressure"))
     if p.shape != (len(table.positions), len(table.doa), f.size) or p.dtype.kind not in "iufc":
@@ -1059,6 +1064,7 @@ def _scalar(value, name):
 
 def _ring_indices(grid, sources, elevation, distance, *, explicit=False):
     """Select one stored elevation and, for point sources, one range."""
+    unmasked((grid, sources), "source grid")
     el = _scalar(elevation, "elevation")
     if not -90 <= el <= 90:
         raise ValueError("elevation must be between -90 and 90 degrees")
@@ -1338,7 +1344,7 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
         if ring is not None:
             d_idx = _ring_indices(doa, sources, *ring)
         elif elevations is not None:
-            requested = np.atleast_1d(elevations)
+            requested = np.atleast_1d(unmasked(elevations, "elevations"))
             if requested.ndim != 1 or not len(requested) or not np.isfinite(requested).all():
                 raise ValueError("elevations must contain finite angles")
             levels, groups = elevation_groups(doa)
@@ -1601,7 +1607,7 @@ def _permuted_microphones(truth, model):
 def _steering_inputs(table):
     """Strip empty masks without modifying the caller's table."""
     fields = {}
-    for name in ("freqs", "doa", "positions", "p"):
+    for name in ("freqs", "doa", "positions", "p", "sources"):
         values = getattr(table, name)
         data = unmasked(values, name)
         if data is not values:

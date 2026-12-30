@@ -12,7 +12,7 @@ from typing import NamedTuple
 import h5py
 import numpy as np
 
-from ._inputs import axis_value, coordinates, directions, frequencies
+from ._inputs import axis_value, coordinates, directions, frequencies, unmasked
 from ._metadata import file_error, file_label
 from ._table_io import (frequency_labels, frequency_status, new_output, plane_wave_dc,
                         pressure_axes, previous_precision_notice, previous_solves, read_pressure,
@@ -494,6 +494,7 @@ def write_csv(table, path, *, azimuth=None, elevation=0, distance=None,
     ValueError
         If the selection is invalid or the requested input rows are unknown.
     """
+    unmasked((azimuth, elevation, distance), "source selection")
     if azimuth is None and (elevation != 0 or distance is not None):
         raise ValueError("elevation and distance require azimuth")
     return _export_csv(table, path, _Selection(azimuth, elevation, distance),
@@ -506,7 +507,8 @@ def _export_csv(table, path, angles, *, original_microphones=False, ring=False):
         if isinstance(f, Table):
             hz, grid = frequencies(f.freqs), directions(f.doa, stored=True)
             pos = coordinates(f.positions, "receivers")
-            sources, pressure = f.sources, f.p
+            sources = unmasked(f.sources, "sources")
+            pressure = unmasked(f.p, "pressure")
             if pressure.shape != (len(pos), len(grid), len(hz)):
                 raise ValueError("pressure dimensions differ from the table axes")
         else:
