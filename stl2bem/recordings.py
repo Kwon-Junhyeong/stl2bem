@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._inputs import directions, frequencies, source_positions
+from ._inputs import directions, frequencies, source_positions, unmasked
 from .comparison import _open, _pressure, _same, _warn_selected
 
 
 def _threshold(value, name):
-    x = np.asarray(value)
+    x = np.asarray(unmasked(value, name))
     if x.ndim or x.dtype.kind not in "iuf" or not np.isfinite(x) or x < 0:
         raise ValueError(f"{name} must be a finite nonnegative number")
     return float(x)
@@ -19,7 +19,7 @@ def _channels(indices, rows, count):
         if count != rows:
             raise ValueError("give channels to select one recording channel per microphone")
         return np.arange(rows)
-    indices = np.asarray(indices)
+    indices = np.asarray(unmasked(indices, "channels"))
     if indices.shape != (rows,) or indices.dtype.kind not in "iu":
         raise ValueError("channels must contain one integer per model microphone")
     if (indices < 0).any() or (indices >= count).any():
@@ -27,6 +27,11 @@ def _channels(indices, rows, count):
     if len(np.unique(indices)) != rows:
         raise ValueError("a recording channel cannot be assigned to several microphones")
     return indices.astype(np.intp, copy=False)
+
+
+def _selected(values, order, name):
+    rows = unmasked(values[order], name)
+    return np.asarray(rows, dtype=np.complex128)
 
 
 def _normalize(values):
@@ -79,6 +84,7 @@ def compare_recordings(model, spectra, *, freqs, doa=None, sources=None, channel
     spectra : array_like, shape (C, D, F)
         Synchronized spectra in recording channel order, using the sign of numpy.fft.rfft.
         All channels must share the same time origin for each source.
+        Selected channels must have no missing samples or calibration values.
     freqs : array_like, shape (F,)
         Frequencies of the recordings [Hz], in model order.
     doa : array_like, shape (D, 3), optional
@@ -123,23 +129,23 @@ def compare_recordings(model, spectra, *, freqs, doa=None, sources=None, channel
         rows, count, bins = table.p.shape
         if rows < 2:
             raise ValueError("comparison requires at least two microphones")
-        ref = np.asarray(reference)
+        ref = np.asarray(unmasked(reference, "reference"))
         if ref.ndim or ref.dtype.kind not in "iu" or not 0 <= ref < rows:
             raise ValueError("reference must be a zero-based model row")
         ref = int(ref)
-        x = np.asarray(spectra)
+        x = np.ma.asarray(spectra)
         if x.ndim != 3 or x.shape[1:] != (count, bins) or x.dtype.kind not in "iufc":
             raise ValueError("expected numeric spectra of shape (channels, sources, frequencies)")
         order = _channels(channels, rows, len(x))
-        y = x[order].astype(np.complex128, copy=False)
+        y = _selected(x, order, "selected spectra")
         if not np.isfinite(y).all():
             raise ValueError("non-finite spectrum in a selected channel")
         strong = abs(y) > floor
         if channel_response is not None:
-            gains = np.asarray(channel_response)
+            gains = np.ma.asarray(channel_response)
             if gains.shape != (len(x), bins) or gains.dtype.kind not in "iufc":
                 raise ValueError("channel_response must have shape (channels, frequencies)")
-            gains = gains[order].astype(np.complex128, copy=False)
+            gains = _selected(gains, order, "selected channel responses")
             if not np.isfinite(gains).all() or (gains == 0).any():
                 raise ValueError("selected channel responses must be finite and nonzero")
             active = y != 0

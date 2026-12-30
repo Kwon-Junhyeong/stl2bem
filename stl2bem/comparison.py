@@ -11,7 +11,7 @@ import h5py
 import numpy as np
 
 from ._inputs import (axis_value, coordinates, directions, elevation_groups, frequencies,
-                      positive_count, source_positions)
+                      positive_count, source_positions, unmasked)
 from ._metadata import file_error, file_label
 from ._table_io import (plane_wave_dc, pressure_axes, previous_precision_notice, read_pressure,
                         warn_unverified_solve)
@@ -22,6 +22,7 @@ from .report import _azimuths, _csv_output, _mesh_summary
 @contextmanager
 def _open(table):
     if isinstance(table, Table):
+        unmasked(table.p, "pressure")
         hz = frequencies(table.freqs)
         grid = directions(table.doa, stored=True)
         pos = coordinates(table.positions, "receivers")
