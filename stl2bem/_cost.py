@@ -288,35 +288,13 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
 
     Notes
     -----
-    Memory of the direct solver in bytes, in single precision (double precision doubles the
-    single-precision arrays), with B = min(doa_chunk, D) directions at a time and M = N + n_chief
-    rows. Per receiver `solve_table` frees the factorization before it evaluates the directions, so
-    the peak is the larger of the two phases; per direction both are held together.
+    The direct solver estimate accounts for matrix assembly, factorization and
+    evaluation. Solves per receiver can release the factors before evaluating
+    directions. Small temporaries are omitted. Timing estimates depend on the
+    hardware and the numerical libraries.
 
-    GPU: 0.7 GB for the context, the libraries and the workspace of the solver, plus
-
-    - per receiver, the larger of the matrix phase (the system matrix 8 M N, factorized in place,
-      the QR workspace and the receiver rows 16 R N) and
-      the direction phase (W, 8 R M, and a block of incident fields with their temporaries,
-      ``PLANE_FIELD_BYTES`` N B or the point-source block and coordinates);
-    - per direction, the matrix, the QR workspace, the right-hand sides 24 M B, the receiver rows
-      8 R N and the point-source fields.
-
-    The CPU estimate includes 0.5 GB of overhead and 8 R D bytes for one frequency.
-    For a few CHIEF rows the CPU factors the N by N matrix in place and
-    stores the extra rows and a small Cholesky factor separately. The estimate
-    allows for rebuilding the full matrix for pivoted QR. Other CHIEF solves
-    reserve 16 M N + 16 N^2 bytes for the matrix and its Gram matrix.
-    Conversion from single precision uses at most 64 temporary columns.
-    A square system uses in-place LU. Burton-Miller assembly includes
-    temporary storage for CPU row tiles or GPU quadrature and diagonal entries.
-
-    Small temporaries are not counted. The time per frequency is that of the assembly and the
-    factorization plus a part per direction: a product of N terms per receiver when solving per
-    receiver, a solve when solving per direction. Point sources add their fields and, once per
-    table, the check that no source lies inside the body. The constants of the time were fitted to
-    timing runs on one machine, and other machines scale accordingly; the runs and the accuracy of
-    the estimate are given in docs/validation.md, "Accuracy of the resource estimate".
+    See "Memory and time" in docs/method.md and "Accuracy of the resource
+    estimate" in docs/validation.md.
     """
     budget_mb = workspace_mb(budget_mb)
     if integration not in ("analytic", "near", "centroid"):
@@ -604,9 +582,8 @@ def _inside_check_seconds(N, D, gpu):
 def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
     """Rough number of LSQR iterations of one solve with the near-field preconditioner.
 
-    The count is 12 + 3 ka at ``tol = 1e-5`` and proportional to log(1 / tol). It is a guide only:
-    a sphere needs about half, and bodies with thin walls need several times more (docs/method.md,
-    "Iterative solver").
+    The estimate is 12 + 3 ka at ``tol = 1e-5`` and scales with log(1 / tol).
+    See "Iterative solver" in docs/method.md.
 
     Parameters
     ----------
@@ -628,37 +605,10 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
                         gpu_multiprocessors=None):
     """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
 
-    Memory in bytes, with M = N + n_chief rows, K columns per solve (a block of receivers
-    or directions chosen as in `solve_table`) and s = 1 in single
-    and 2 in double precision:
-
-    - Krylov vectors and products: 16 (3 M + 5 N) K + 16 s (M + N + R) K. GMRES adds
-      16 N K (min(restart, maxiter) + 1) for its basis and 16 N K for the current
-      conjugated vectors. Each block uses its own restart length;
-    - GPU workspace: the larger of the partial sums and the paired LSQR block.
-      Partial sums take 8 s times the pass width (16 or 17) times max(M, 3 * 10^5);
-      on the CPU, tiles of rows of `budget_mb`;
-    - per receiver, the receiver rows and W = t A^+: 8 s R (N + M);
-    - per receiver, one block of incident fields and receiver products.
-      Point sources on the GPU also use double precision coordinates and one norm per source;
-    - on the CPU, 8 R D for the output at one frequency, also used for the pressure check;
-    - 0.3 GB (GPU) or 0.5 GB (CPU) for the libraries.
-
-    The near-field preconditioner is held in RAM on the CPU, about 2 kB per 38 entries
-    (``"nearfield_gb"``). Double precision LSQR allows an extra complex value and
-    row index per entry for the second factorization. No N x N array is formed.
-
-    The time per frequency is that of the setup (the near-field entries and their ILU), of the
-    iterations (two products per iteration for LSQR; one per GMRES step
-    and one per restart cycle to check the residual, with a one-column probe for CHIEF),
-    each with an application of the preconditioner, summed over the blocks of directions,
-    and of the products W b per direction as in the direct solve per receiver. The iterations are
-    estimated by `iterations_estimate` at the mean ka of a band from 0 to `ka_max`, at most
-    `maxiter`, unless `iterations` gives a count. The real count depends on the body and on the
-    interior resonances; `solve_table` stores it (``solver_iterations``). The constants were
-    fitted to timing runs on one machine (docs/validation.md, "Accuracy of the resource
-    estimate"); those of the compiled CPU products (Numba installed, analytic integration) to
-    runs on 20 threads.
+    The near-field matrix and factors use additional CPU RAM (``nearfield_gb``).
+    Unless `iterations` is supplied, the estimate uses half of `ka_max` and
+    caps the count at `maxiter`. See ``solver_iterations`` in the saved table
+    for the actual count.
     """
     s = itemsize / 8
     M = N + n_chief
