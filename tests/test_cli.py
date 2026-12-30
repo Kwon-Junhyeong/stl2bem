@@ -6,6 +6,28 @@ from stl2bem.analysis import load_table
 from stl2bem.shapes import icosphere
 
 
+@pytest.mark.parametrize("options", [["--rigid_plane_z", "-.5"],
+                                     ["--formulation", "burton-miller"]])
+def test_direct_solver_memory_warning(tmp_path, monkeypatch, capsys, options):
+    from stl2bem import run, write_stl
+    from stl2bem.shapes import box
+
+    v, t = box(.1, .1, .1, 2)
+    model = write_stl(tmp_path / "box.stl", v[t])
+    estimate = run.estimate_cost
+
+    def gpu_estimate(*args, **kwargs):
+        return dict(estimate(*args, **kwargs), gpu_gb=2.)
+
+    monkeypatch.setattr(run, "estimate_cost", gpu_estimate)
+    monkeypatch.setattr(run.Backend, "free_memory_gb", lambda self: 1.)
+    run.main(["--stl", str(model), "--units", "m", "--azimuths", "0", "--frequencies", "500",
+              "--backend", "numpy", "--dry_run", *options])
+    warning = capsys.readouterr().out.split("free GPU memory")[1].splitlines()[0]
+    assert "--backend numpy --dry_run" in warning
+    assert "--solver iterative" not in warning
+
+
 def test_precision_failure_on_resume(tmp_path, capsys):
     from stl2bem import write_stl
     from stl2bem.run import main

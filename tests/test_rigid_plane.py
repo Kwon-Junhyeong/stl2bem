@@ -174,7 +174,16 @@ def test_cli_and_simulation(device, tmp_path, capsys):
             "--rigid_plane_z", "-.1", "--n_el", "3", "--n_az", "2", "--backend", "numpy",
             "--frequencies", "0", "500", "1500", "--out", str(dest)]
     main(args + ["--dry_run"])
-    assert "minimum gap 70 mm" in capsys.readouterr().out
+    preview = capsys.readouterr().out
+    assert "minimum gap 70 mm" in preview
+    assert "near for" not in preview
+    close = args.copy()
+    close[close.index("--rigid_plane_z") + 1] = "-.031"
+    with pytest.warns(RuntimeWarning, match="Rigid plane gap"):
+        main(close + ["--dry_run"])
+    preview = capsys.readouterr().out
+    assert "near for a narrow gap above the rigid plane" in preview
+    assert "close opposing panels" not in preview
     assert not dest.exists()
     main(args)
     table = bem.simulate(model, mics, units="m", freqs=[0, 500, 1500], azimuths=[0, 180],
