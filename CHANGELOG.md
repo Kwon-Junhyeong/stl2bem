@@ -27,11 +27,13 @@
 - `simulate_vented` includes the exterior radiation load in the cavity
   and port calculation. Pressures can change near resonances for the
   same input.
-- `simulate` and `inspect_microphones` warn when microphones project to
-  the same point. They reject microphones on sealed inner walls.
+- In surface mode, `simulate` and `inspect_microphones` warn when distinct
+  microphone positions project to the same point. They reject microphones
+  on sealed inner walls.
 - `Table.impulse_response` warns when a direct or reflected arrival
   falls outside the time window.
-- `write_sofa` exports spectra and impulse responses in blocks.
+- `write_sofa` exports spectra and impulse responses in blocks when given
+  an HDF5 path and a version of `sofar` that supports stream verification.
   Pressure tables use less HDF5 padding on large direction grids.
 
 ### Fixed
@@ -48,8 +50,8 @@
 - `Table.select` rejects masked indices. `write_csv` and `write_sofa`
   reject masked pressures.
 - `join_frequencies` preserves explicit point source distances.
-- Memory estimates account for `--max_frequencies`. If the solver switches
-  between receiver and direction solves, `--resume` reports the mismatch.
+- Memory estimates account for `--max_frequencies`. The `--resume` option
+  reports a switch between receiver and direction solves.
 
 ## 0.10.0 - 2026-12-29
 
