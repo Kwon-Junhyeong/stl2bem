@@ -1452,8 +1452,13 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
             # pressures, even after excluding the original first receiver.
             if positions is None and t.attrs.get("mesh_type") == "free_field":
                 reference = t.attrs.get("plane_reference_m")
-            if reference is None:
-                reference = tuple(float(v) for v in pos[0])
+            default = tuple(float(v) for v in pos[0])
+            if isinstance(reference, dict):
+                # A file or an interpolated band can lack a reference for some bins.
+                reference = {f: reference[f] if reference.get(f) is not None else default
+                             for f in hz}
+            elif reference is None:
+                reference = default
             attrs["plane_reference_m"] = reference
         nr, nd, _ = pressure_tile(len(pos), len(d))
         for band, point in _reference_blocks(reference, hz):
