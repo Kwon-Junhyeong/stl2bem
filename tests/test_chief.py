@@ -219,11 +219,7 @@ def test_chief_parts_rule_reports_no_points(capsys):
 
 
 def test_chief_parts_rule_removes_coinciding_eigenvalues(tmp_path):
-    """Two equal spheres have every interior eigenvalue twice: at the 5-fold one of j_2
-    (ka = 5.7635) the default rule with n = 5 places 5 points (2-3 per sphere) and fails (33 %),
-    rule="parts" counts each sphere (20 points, 10 per sphere) and removes it (1.5 %; reference:
-    Burton-Miller on the same mesh).
-    """
+    """Compare both CHIEF rules with Burton-Miller near a shared resonance of two spheres."""
     from stl2bem import surface_receivers
     a = 0.1
     m = _two_spheres(a, 0.05, 3)

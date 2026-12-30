@@ -41,7 +41,7 @@ def test_translated_port(tmp_path):
 
     verts, tris = _surface(_solid())
     vertices = verts * 1000
-    # One edge of the port spans exactly one interval, the other three.
+    # The 6 mm and 18 mm port edges span one and three intervals, respectively.
     vertices[:, 0] *= 1.5
     vertices[:, 1] *= 2.
     vertices[:, 2] = np.interp(vertices[:, 2], [-2.5, -1.5, 1.5, 2.5], [0., 2., 40., 43.])

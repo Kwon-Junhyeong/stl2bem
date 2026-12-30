@@ -302,10 +302,7 @@ def test_centroid_rule_matches_original_formula():
 
 @pytest.mark.parametrize("mode,tol", [("surface", 0.008), ("representation", 0.03)])
 def test_rigid_sphere_receivers(tmp_path, mode, tol):
-    """Random points of the exact sphere on a 1280-element mesh against the series solution. The
-    corrected surface evaluation is second-order accurate (< 0.8 %); the plain representation keeps
-    a first-order term (< 3 %).
-    """
+    """Compare corrected and uncorrected receiver pressures with the sphere solution."""
     a = 0.1
     v, t = icosphere(a, 3)
     m = mesh_from_arrays(v, t)
