@@ -683,6 +683,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             adjoint = True
     if max_frequencies is not None:
         max_frequencies = positive_count(max_frequencies, "max_frequencies")
+    normalized_admittance = unmasked(normalized_admittance, "normalized_admittance")
     if np.ndim(normalized_admittance) != 0:
         raise ValueError("normalized_admittance must be a scalar")
     try:
@@ -857,6 +858,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 raise ValueError("surface receivers require integration='auto', "
                                  "'analytic' or 'near'")
             mode = "surface"
+            unmasked(receiver_elements, "receiver_elements")
             if isinstance(receiver_elements, tuple):
                 # (index (R, K), weight (R, K)) of panels.surface_receivers
                 r_idx = np.asarray(receiver_elements[0])
@@ -880,7 +882,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
             check_field_points(positions, verts, tris, use_gpu=bk.gpu)
             mode = "representation"
     else:
-        panel_indices = np.asarray(panel_indices)
+        panel_indices = np.asarray(unmasked(panel_indices, "panel_indices"))
         if (panel_indices.ndim != 1 or panel_indices.size == 0
                 or panel_indices.dtype.kind not in "iu"):
             raise ValueError("panel_indices must be a nonempty vector of integer indices")

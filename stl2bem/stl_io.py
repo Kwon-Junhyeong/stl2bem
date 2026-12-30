@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ._inputs import surface_vertices, triangle_arrays
+from ._inputs import surface_vertices, triangle_arrays, unmasked
 from ._metadata import file_label
 
 
@@ -117,7 +117,7 @@ def write_stl(path: str | Path, tri_verts: np.ndarray, header: str = "stl2bem"):
     -------
     path : Path
     """
-    tri = np.asarray(tri_verts, dtype=np.float64)
+    tri = np.asarray(unmasked(tri_verts, "tri_verts"), dtype=np.float64)
     n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-30
     rec = np.zeros(len(tri), dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))

@@ -6,7 +6,7 @@ from threading import Lock
 
 import numpy as np
 
-from ._inputs import TriangleLimitError, positive_count
+from ._inputs import TriangleLimitError, positive_count, unmasked
 from .stl_io import Mesh, _check_disjoint, mesh_from_arrays
 
 
@@ -251,7 +251,7 @@ def mesh_from_step(path, *, target_edge, units="mm", max_triangles=None, verbose
     if units not in ("mm", "cm", "m"):
         raise ValueError("units must be 'mm', 'cm' or 'm'")
     scale = {"mm": 0.001, "cm": 0.01, "m": 1.0}[units]
-    edge = np.asarray(target_edge)
+    edge = np.asarray(unmasked(target_edge, "target_edge"))
     if edge.ndim or edge.dtype.kind not in "iuf" or not np.isfinite(edge) or edge <= 0:
         raise ValueError("target_edge must be positive and finite")
     if max_triangles is not None:

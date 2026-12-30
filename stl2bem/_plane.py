@@ -4,13 +4,13 @@ import warnings
 
 import numpy as np
 
-from ._inputs import longest_edges
+from ._inputs import longest_edges, unmasked
 from .kernels import double_layer, plane_waves
 
 
 def plane_height(z, vertices, directions=None, receivers=None):
     """Check the air gap and the incoming hemisphere in model coordinates."""
-    height = np.asarray(z)
+    height = np.asarray(unmasked(z, "rigid_plane_z"))
     if height.ndim or height.dtype.kind not in "iuf" or not np.isfinite(height):
         raise ValueError("rigid_plane_z must be a finite height in metres")
     height = float(height)

@@ -9,7 +9,7 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 from ._duct import _intervals, port_modes
-from ._inputs import frequencies, positive_count, surface_vertices
+from ._inputs import frequencies, positive_count, surface_vertices, unmasked
 from ._port_coupling import _receiver_map, _solve_rows
 from ._prism import sections
 from ._table_io import CONVENTION, create_table, new_output, table_axes, write_frequency
@@ -193,7 +193,7 @@ def simulate_vented(model, mics, *, units, freqs, azimuths, max_edge, section_ed
     if units not in ("mm", "cm", "m"):
         raise ValueError("units must be mm, cm or m")
     for label, value in (("max_edge", max_edge), ("section_edge", section_edge)):
-        a = np.asarray(value)
+        a = np.asarray(unmasked(value, label))
         if a.ndim or a.dtype.kind not in "fiu" or not np.isfinite(a) or a <= 0:
             raise ValueError(f"{label} must be positive and finite")
     if out is not None and Path(out).exists():

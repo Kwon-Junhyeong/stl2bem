@@ -76,7 +76,7 @@ def microphone_errors(inputs, *, cli=False):
 def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=True,
                    verbose=False, projections=None):
     """Return evaluation points, solver inputs and placement distances in metres."""
-    limit = np.asarray(max_dist)
+    limit = np.asarray(unmasked(max_dist, "max_receiver_dist"))
     if limit.ndim or limit.dtype.kind not in "iuf" or not np.isfinite(limit) or limit < 0:
         raise ValueError("max_receiver_dist must be finite and nonnegative")
     if mode == "surface":
@@ -168,7 +168,7 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
     if max_edge is not None:
         from .prep import refine_mesh
 
-        edge = np.asarray(max_edge)
+        edge = np.asarray(unmasked(max_edge, "max_edge"))
         if edge.ndim or edge.dtype.kind not in "iuf" or not np.isfinite(edge) or edge <= 0:
             raise ValueError("max_edge must be positive and finite")
         limit = float(edge) * mesh.info["scale_to_m"]

@@ -25,8 +25,8 @@ class ReceiverError(ValueError):
 
 def triangle_arrays(verts, tris):
     """Validate coordinates and indices before indexing the vertex array."""
-    verts = np.asarray(verts, np.float64)
-    tris = np.asarray(tris)
+    verts = np.asarray(unmasked(verts, "verts"), np.float64)
+    tris = np.asarray(unmasked(tris, "tris"))
     if not tris.size:
         raise ValueError("mesh contains no triangles")
     if not verts.size or not np.isfinite(verts).all():
@@ -269,7 +269,9 @@ def element_arrays(verts, tris, centroids, normals, areas):
     """Require one centroid, normal and positive area per triangle."""
     verts, tris = triangle_arrays(verts, tris)
     n = len(tris)
-    centroids, normals, areas = map(np.asarray, (centroids, normals, areas))
+    centroids = np.asarray(unmasked(centroids, "centroids"))
+    normals = np.asarray(unmasked(normals, "normals"))
+    areas = np.asarray(unmasked(areas, "areas"))
     for name, arr, shape in (("centroids", centroids, (n, 3)), ("normals", normals, (n, 3)),
                              ("areas", areas, (n,))):
         if arr.shape != shape or arr.dtype.kind not in "iuf" or not np.isfinite(arr).all():
@@ -364,6 +366,7 @@ def workspace_mb(value):
 
 def positive_count(value, name):
     """Require a positive integer number of points or columns."""
+    value = unmasked(value, name)
     try:
         count = 0 if isinstance(value, (bool, np.bool_)) else operator.index(value)
     except TypeError:
@@ -432,14 +435,14 @@ def frequencies(freqs, c=343.0):
 def material_table(impedance, material_ids, rho, c, freqs, n):
     """Validate Z (M, F) and element IDs (N,), and tabulate jk beta (F, M+1) including rigid."""
     for name, value in (("rho", rho), ("c", c)):
-        value = np.asarray(value)
+        value = np.asarray(unmasked(value, name))
         if (value.ndim or value.dtype.kind not in "iuf" or not np.isfinite(value)
                 or value <= 0):
             raise ValueError(f"{name} must be a positive finite scalar")
     if (freqs.ndim != 1 or not freqs.size or not np.all(np.isfinite(freqs))
             or np.any(freqs < 0)):
         raise ValueError("impedance requires finite nonnegative frequencies")
-    z = np.asarray(impedance)
+    z = np.asarray(unmasked(impedance, "impedance"))
     if z.dtype.kind not in "iufc":
         raise ValueError("impedance must contain numeric values in Pa s/m")
     if z.ndim == 0:
@@ -451,7 +454,8 @@ def material_table(impedance, material_ids, rho, c, freqs, n):
     z = np.asarray(z, np.complex128)
     if not np.isfinite(z).all() or (z.real < 0).any() or (z == 0).any():
         raise ValueError("impedance must be finite and nonzero with nonnegative real part")
-    ids = np.ones(n, np.int64) if material_ids is None else np.asarray(material_ids)
+    ids = (np.ones(n, np.int64) if material_ids is None
+           else np.asarray(unmasked(material_ids, "material_ids")))
     if ids.shape != (n,) or ids.dtype.kind not in "iu":
         raise ValueError("material_ids must give one integer per final triangle")
     if (ids < 0).any() or (ids > len(z)).any():

@@ -14,7 +14,7 @@ import warnings
 
 import numpy as np
 
-from ._inputs import ReceiverError, coordinates, surface_vertices
+from ._inputs import ReceiverError, coordinates, surface_vertices, unmasked
 from ._metadata import file_label
 
 
@@ -177,7 +177,7 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
     ValueError
         If a position is farther than `max_dist` from the closest free centroid.
     """
-    targets = coordinates(np.atleast_2d(targets), "targets")
+    targets = coordinates(np.atleast_2d(unmasked(targets, "targets")), "targets")
     if len(targets) > len(mesh.centroids):
         raise ValueError("snap needs a distinct element for each receiver")
     d = np.linalg.norm(targets[:, None, :] - mesh.centroids[None, :, :], axis=2)
@@ -351,7 +351,7 @@ def receiver_projections(points, mesh) -> list[ReceiverProjection]:
     """
     from scipy.spatial import cKDTree
 
-    points = coordinates(np.atleast_2d(points), "points")
+    points = coordinates(np.atleast_2d(unmasked(points, "points")), "points")
     tol = _projection_tolerance(mesh)
     tree = cKDTree(mesh.centroids)
     rows = []
@@ -792,7 +792,7 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
 
 def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
     """Collect ties from the same triangle distances used for the evaluation points."""
-    points = coordinates(np.atleast_2d(points), "points")
+    points = coordinates(np.atleast_2d(unmasked(points, "points")), "points")
     if not np.isfinite(offset) or offset <= 0:
         raise ValueError("surface receivers require a positive finite offset")
     if projections is not None:

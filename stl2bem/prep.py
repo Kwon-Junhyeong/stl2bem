@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage
 
-from ._inputs import TriangleLimitError, coordinates
+from ._inputs import TriangleLimitError, coordinates, unmasked
 from ._metadata import file_error, file_label
 from .panels import closest_points_on_triangles, solid_angle
 from .stl_io import (_edge_hits_face, _edge_report, _weld, build_mesh, mesh_from_arrays,
@@ -233,10 +233,12 @@ def refine_mesh(mesh, max_edge=None, *, centers=None, local_edge=None, radius=No
 
     if mesh.info.get("open_edges") or not mesh.info.get("winding_consistent"):
         raise ValueError("refinement requires a closed mesh with consistent winding")
+    unmasked((max_edge, f_max, c, centers, local_edge, radius, spans, edges_per_span),
+             "refinement settings")
     if sources is not None or source_edge_ratio is not None:
         from ._field import _triangle_distances, check_field_points
         sources = coordinates(sources, "sources")
-        ratio = np.asarray(source_edge_ratio)
+        ratio = np.asarray(unmasked(source_edge_ratio, "source_edge_ratio"))
         if (ratio.ndim or ratio.dtype.kind not in "iuf" or not np.isfinite(ratio)
                 or ratio <= 0):
             raise ValueError("source_edge_ratio must be positive and finite")
