@@ -693,9 +693,13 @@ across all microphones. The fit removes any common gain and delay.
 
 Pass the measured spectra in channel, source, frequency order. For plane
 waves, supply the measured directions as unit vectors in `doa`. For point
-sources, pass their coordinates in metres in `sources`. The source and
-frequency axes must match the table. If the recorder channels differ from
-the microphone order, supply their zero-based indices in model order.
+sources, pass their coordinates in metres in `sources`, relative to the
+table's phase origin. The source and frequency axes must match the table.
+If the recorder channels differ from the microphone order, supply their
+zero-based indices in model order. Pass any calibration spectra in
+`channel_response` in recording order, one row per channel. Missing or
+masked values in selected channels cause an error. Unused channels may
+contain missing samples.
 
 For the four microphones in [the grid example](#frequencies-and-source-directions),
 save your spectra, frequencies in Hz and directions as `spectra`, `freqs` and
@@ -711,8 +715,9 @@ with np.load("recordings.npz") as data:
 print(np.nanmedian(result["relative_error"], axis=0))
 ```
 
-Here microphone 0 uses recording channel 1. The other channels are
-compared with that reference. `level_db` and `phase_deg` give measured
+Here `reference=0` selects the first model microphone, which uses
+recording channel 1. The other channels are compared with that
+reference. `level_db` and `phase_deg` give measured
 minus predicted differences. Set `min_amplitude` to the recording noise
 floor and check `valid` before using these ratios. The vector error
 `relative_error` includes weak channels even when the reference is silent.
