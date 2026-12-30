@@ -1,4 +1,4 @@
-"""Save the complex horizontal response of a head or speaker array at 5 degree intervals."""
+"""Save the complex horizontal response of a head or speaker array every 5 degrees."""
 import argparse
 from pathlib import Path
 
