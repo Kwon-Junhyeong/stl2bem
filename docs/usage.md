@@ -797,20 +797,25 @@ array and its reflection below. `errors["ambiguous"]` marks tied directions.
 `errors["angle_bounds"]` gives the smallest and largest 3D errors in degrees
 among them. `errors["elevation_error"]` is positive when the estimate lies
 above the source. `errors["elevation_bounds"]` gives the minimum and maximum
-signed elevation errors in degrees. The estimate uses the first maximum.
-Scores within `1e-14 + 1e-12 * abs(peak)` of the maximum count as tied.
-Rounding a pressure table for storage can break a tie. The bounds also
+signed elevation errors in degrees.
+
+The estimate uses the first maximum. Scores within
+`1e-14 + 1e-12 * abs(peak)` of the maximum count as tied. Rounding a
+pressure table for storage can break a tie. The bounds also
 include directions whose relative microphone responses match the winner
-to storage precision at every selected frequency. In free space, two
-point sources reflected across the microphone plane have the same
-distance to each microphone. Their pressures can differ by a common
-factor at each frequency because the origin need not lie in that plane.
+to storage precision at every selected frequency. Rounding can still
+affect the estimate and, when `min_separation` is set, `score_gap`.
+These bounds do not estimate the effects of noise.
+
+In free space, two point sources reflected across the microphone plane
+have the same distance to each microphone. Their pressures can differ
+by a common factor at each frequency because the origin need not lie
+in that plane.
 Two plane waves can also give the same relative phases if the delays
 between microphones differ by whole cycles at every selected frequency.
 The comparison accounts for rounding in distances and delays, including
 after a frequency join. SRP-PHAT compares relative phases. MUSIC also
-compares relative amplitudes. The reported scores and `score_gap` retain
-any rounding differences. These bounds do not estimate the effects of noise.
+compares relative amplitudes.
 
 To check interpolation at the same elevation, keep every other direction
 and estimate the pressures at the six omitted azimuths. The input to
