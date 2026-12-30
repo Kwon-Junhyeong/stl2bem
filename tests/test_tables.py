@@ -279,6 +279,54 @@ def test_mirror_directions_with_shifted_origin(height, step, count, offset):
     tilted = free_field(model, positions=pos, doa=grid)
     result = doa_error(tilted, tilted, method="music", search="full")
     assert not result["ambiguous"].any()
+
+
+@pytest.mark.parametrize("scale", [.0625, .125, .25])
+def test_mirror_directions_on_inclined_plane(scale):
+    from stl2bem.analysis import azimuth_ring
+
+    pos = scale * np.array([[-1, -1, -1], [1, -1, -1], [1, 1, 1], [-1, 1, 1]])
+    pos += [.5, 1.25, -.75]
+    ring = azimuth_ring(8, 53)
+    # The microphones lie in y - z = 2. Reflection exchanges y and z.
+    grid = np.vstack([ring, ring[:, [0, 2, 1]]])
+    freq = np.arange(1, 9) * 3000.
+    base = bem.Table(np.empty((4, 16, 8)), grid, freq, pos)
+    model = free_field(base, doa=grid)
+    truth = free_field(model, doa=azimuth_ring(8, 52.9999))
+    result = doa_error(truth, model, method="music", search="full", min_separation=5.)
+    assert result["ambiguous"].all()
+    np.testing.assert_allclose(result["angle_bounds"][:, 0], .0001, atol=1e-8)
+    np.testing.assert_allclose(result["angle_bounds"][:, 1], angle_between(truth.doa, grid[8:]),
+                               atol=1e-8)
+
+
+def test_rotated_mirror_pair():
+    from scipy.spatial.transform import Rotation
+    from stl2bem.analysis import azimuth_ring
+
+    rot = Rotation.from_euler("xyz", [24, -31, 53], degrees=True).as_matrix()
+    pos = np.array([[-.09, -.04, 0.], [.09, -.04, 0.], [.09, .04, 0.], [-.09, .04, 0.]])
+    pos = pos @ rot + 1.25
+    ring = azimuth_ring(16, 53)
+    grid = np.vstack([ring, azimuth_ring(16, -53)]) @ rot
+    freq = np.arange(1, 9) * 3000.
+    base = bem.Table(np.empty((4, 32, 8)), grid, freq, pos)
+    model = free_field(base)
+    truth = free_field(model, doa=azimuth_ring(16, 52.9999) @ rot)
+    result = doa_error(truth, model, method="music", search="full")
+    assert result["ambiguous"].all()
+    np.testing.assert_allclose(result["angle_bounds"][:, 1], 105.9999, atol=1e-8)
+    subset = [3, 1, 2]
+    selected = model.select(receivers=subset).interpolate_frequencies(freq)
+    result = doa_error(truth.select(receivers=subset), selected, method="music", search="full")
+    assert result["ambiguous"].all()
+    # The same geometry cannot explain a measured change in one channel.
+    model.p[1, 16:, 3] *= np.exp(1.e-9j)
+    result = doa_error(truth, model, method="music", search="full")
+    assert not result["ambiguous"].any()
+
+
 @pytest.mark.parametrize("name", ["freqs", "doa", "positions", "source_distance", "c"])
 def test_missing_free_field_coordinates(table, name):
     t = load_table(table)
