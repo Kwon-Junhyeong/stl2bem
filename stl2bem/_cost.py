@@ -321,7 +321,8 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     if frequency_workers > 1 and (gpu or itemsize != 16 or mixed or solver != "direct"
                                   or formulation != "chief" or incidence != "plane"):
         raise ValueError("frequency_workers > 1 requires direct CPU solves for "
-                         "plane waves on a rigid body in double precision")
+                         "plane waves on a rigid body in double precision "
+                         "with formulation='chief'")
     wide = double_coordinates and itemsize == 8
     extra = 0
     if wide:

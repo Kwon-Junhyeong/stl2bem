@@ -783,7 +783,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 or impedance is not None or sources is not None or budget):
             raise ValueError("frequency_workers > 1 requires direct CPU solves for "
                              "plane waves on a rigid body in double precision "
-                             "without time_limit")
+                             "with formulation='chief' and no time_limit")
         if backend == "auto":
             backend = "numpy"
     bk = Backend(backend)

@@ -523,7 +523,7 @@ def _run(args):
             option = "--cpu_band_threads" if cpu_band else "--frequency_workers above 1"
             raise SystemExit(f"{option} requires direct CPU solves for "
                              "plane waves on a rigid body in double precision "
-                             "without --time_limit")
+                             "with --formulation chief and no --time_limit")
         args.backend = "numpy"
         precision = "double"
     if cpu_band:
