@@ -417,11 +417,19 @@ def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None, parallel=
     return out
 
 
-def _free_field_spectrum(out, k, positions, grid, sources):
+def _plane_origin(positions):
+    """Use the same nearby phase reference for every receiver block."""
+    x = np.asarray(positions, dtype=np.float64)
+    origin = np.clip(0., x.min(axis=0), x.max(axis=0))
+    return origin if origin.any() else None
+
+
+def _free_field_spectrum(out, k, positions, grid, sources, origin):
     """Fill a complex128 block for all its frequencies using one set of distances."""
     x = np.asarray(positions, dtype=np.float64)
     if sources is None:
-        path = x @ grid.T
+        # Keep a large common phase out of the relative microphone delays.
+        path = (x if origin is None else x - origin) @ grid.T
     else:
         s = np.asarray(sources, dtype=np.float64)
         r = np.linalg.norm(x[:, None] - s[None], axis=2)
@@ -437,6 +445,12 @@ def _free_field_spectrum(out, k, positions, grid, sources):
     np.exp(out, out=out)
     if sources is not None:
         out *= (r0 / r)[:, :, None]
+    elif origin is not None:
+        shift = grid @ origin
+        step = max(1, 65536 // len(grid))
+        for start in range(0, len(k), step):
+            band = slice(start, start + step)
+            out[:, :, band] *= np.exp(1j * shift[:, None] * k[band])
 
 
 def point_sources(k: float, sources, points, cdtype, xp, *, bm_normals=None, fused=True):

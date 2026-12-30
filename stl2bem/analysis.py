@@ -9,7 +9,7 @@ import numpy as np
 
 from ._inputs import (axis_value, check_source_distance, coordinates, directions,
                       elevation_groups, frequencies, positive_count, unit_directions)
-from .kernels import _free_field_spectrum
+from .kernels import _free_field_spectrum, _plane_origin
 from ._table_io import (frequency_status, krylov_failure, plane_wave_dc, precision_failure,
                         pressure_axes, pressure_tile, previous_precision_notice, read_pressure,
                         warn_unverified_solve)
@@ -1422,12 +1422,13 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
             attrs["normalized_directions"] = True
     p = np.empty((len(pos), len(d), len(k)), np.complex128)
     if p.size:
+        origin = _plane_origin(pos) if s is None else None
         nr, nd, _ = pressure_tile(len(pos), len(d))
         for r in range(0, len(pos), nr):
             for j in range(0, len(d), nd):
                 src = None if s is None else s[j:j + nd]
                 _free_field_spectrum(p[r:r + nr, j:j + nd], k, pos[r:r + nr],
-                                     wave[j:j + nd], src)
+                                     wave[j:j + nd], src, origin)
     if s is not None:
         return Table(p, d.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
     return Table(p, d, t.freqs.copy(), pos, attrs, _input_rows=rows)

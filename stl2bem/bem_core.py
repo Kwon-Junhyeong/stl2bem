@@ -35,8 +35,9 @@ from ._plane import (add_image, image_boundary, plane_gap, plane_height, plane_o
 from .backend import Backend
 from .panels import _contact_angles
 from .kernels import (Elements, _CollapsedTriangle, _assemble_hypersingular, _bm_terms,
-                      _correct_burton_miller, _free_field_spectrum, _quadrature_rule,
-                      add_single_layer, double_layer, hypersingular, plane_waves, point_sources)
+                      _correct_burton_miller, _free_field_spectrum, _plane_origin,
+                      _quadrature_rule, add_single_layer, double_layer, hypersingular,
+                      plane_waves, point_sources)
 
 C_SOUND = 343.0
 
@@ -245,6 +246,7 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
         check_source_distance(sources, panel_pos)
     doa_grid = directions(doa_grid)
     wave_grid = unit_directions(doa_grid) if sources is None else doa_grid
+    origin = _plane_origin(panel_pos) if sources is None else None
     N, G, F = len(panel_pos), len(doa_grid), len(freqs)
     kk = 2.0 * np.pi * freqs / c
     with h5py.File(out_h5_path, "w") as f:
@@ -267,7 +269,7 @@ def write_free_field(panel_pos, doa_grid, freqs, out_h5_path, c=C_SOUND,
                     grid = wave_grid[d:d + width]
                     src = None if sources is None else sources[d:d + width]
                     block = np.empty((len(receivers), len(grid), f1 - f0), np.complex128)
-                    _free_field_spectrum(block, kk[f0:f1], receivers, grid, src)
+                    _free_field_spectrum(block, kk[f0:f1], receivers, grid, src, origin)
                     block = block.astype(np.complex64)
                     if not np.isfinite(block).all():
                         raise FloatingPointError("non-finite free-field pressure")
