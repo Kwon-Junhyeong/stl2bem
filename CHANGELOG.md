@@ -38,9 +38,10 @@
 - Fixed changes in the port mesh when translating a housing.
 - `doa_error` accounts for directions that become indistinguishable
   at the precision of the stored table.
-- Fixed missed mirror directions in `doa_error` when a planar microphone
-  array is far from the origin in a free field.
-- `simulate` rejects masked microphone positions, frequencies and angles.
+- Fixed missed mirror directions for plane waves and point sources in
+  free space, including after joining frequency bands.
+- Fixed handling of masked inputs in mesh and boundary data, microphone
+  coordinates, frequency and direction selection, and CSV and SOFA export.
 - `join_frequencies` preserves explicit point source distances.
 - Fixed memory estimates for partial sweeps and solver checks when
   resuming a pressure table.

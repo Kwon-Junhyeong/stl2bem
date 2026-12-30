@@ -801,9 +801,12 @@ signed elevation errors in degrees. The estimate uses the first maximum.
 Scores within `1e-14 + 1e-12 * abs(peak)` of the maximum count as tied.
 Rounding a pressure table for storage can break a tie. The bounds also
 include directions whose relative microphone responses match the winner
-to storage precision at every selected frequency. For free-field plane
-waves, the comparison accounts for rounding when two directions give the
-same path differences across the array. SRP-PHAT compares relative
+to storage precision at every selected frequency. In free space, two
+point sources reflected across the microphone plane have the same
+distance to each microphone. Their pressures can differ by a common
+factor at each frequency because the origin need not lie in that plane.
+The comparison accounts for rounding in these distances and in plane
+wave delays, including after a frequency join. SRP-PHAT compares relative
 phases. MUSIC also compares relative amplitudes. The reported
 scores and `score_gap` retain any rounding differences. These bounds
 do not estimate the effects of noise.
@@ -1576,6 +1579,8 @@ distances, specify `--distance` in metres.
 
 In Python, `bem.write_csv(table, "sweep.csv")` accepts a table or an HDF5 path.
 Add `azimuth=0` to export one direction across the frequency sweep.
+CSV and SOFA exports reject masked pressures. A zero pressure is a
+valid sample and gives a level of negative infinity in the CSV file.
 The `microphone` column starts at 1 in the exported table. If you change the
 channel order, use `original_microphones=True` to include the input row as well.
 
