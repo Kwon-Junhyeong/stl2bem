@@ -701,6 +701,11 @@ zero-based indices in model order. Pass any calibration spectra in
 masked values in selected channels cause an error. Unused channels may
 contain missing samples.
 
+NumPy drops the mask when it saves a masked array to an NPZ file.
+For floating-point or complex spectra, use `np.ma.filled(spectra, np.nan)`
+before saving. Do the same for calibration data. The comparison then
+rejects missing samples even after reloading the file.
+
 For the four microphones in [the grid example](#frequencies-and-source-directions),
 save your spectra, frequencies in Hz and directions as `spectra`, `freqs` and
 `doa` in `recordings.npz`.
@@ -796,8 +801,10 @@ signed elevation errors in degrees. The estimate uses the first maximum.
 Scores within `1e-14 + 1e-12 * abs(peak)` of the maximum count as tied.
 Rounding a pressure table for storage can break a tie. The bounds also
 include directions whose relative microphone responses match the winner
-to storage precision at every selected frequency. SRP-PHAT compares
-relative phases. MUSIC also compares relative amplitudes. The reported
+to storage precision at every selected frequency. For free-field plane
+waves, the comparison accounts for rounding when two directions give the
+same path differences across the array. SRP-PHAT compares relative
+phases. MUSIC also compares relative amplitudes. The reported
 scores and `score_gap` retain any rounding differences. These bounds
 do not estimate the effects of noise.
 
