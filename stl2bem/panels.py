@@ -612,7 +612,8 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
         Evaluation points, `offset` outside the surface [m].
     weights : tuple of ndarray
         ``(index, weight)``, both of shape (R, K): touching elements and their weights w_j,
-        including nearby coplanar elements with `resolve_seams`. Short rows have zero padding.
+        including nearby coplanar elements with `resolve_seams`. Short rows repeat the
+        first index with zero weight.
     distance : ndarray, shape (R,)
         Distance of each given position from the surface [m].
 
@@ -629,21 +630,12 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
 
     Notes
     -----
-    Just outside a surface point q the plain representation rep = (p_inc - M p)(x) differs from
-    the true pressure by sum_j s_j (p_j - p(q)) over the elements j that touch q, s_j being the
-    fraction of the full solid angle that each subtends from x. Solving for the pressure,
+    For solid angle fractions s_j and their sum S, the weights are
+    w_j = s_j / (1 - S). See "Discretization" in docs/method.md.
 
-        p(q) = (rep - sum_j s_j p_j) / (1 - S),   S = sum_j s_j,
-
-    which the weights w_j = s_j / (1 - S) express as p = (1 + sum_j w_j) rep - sum_j w_j p_j.
-    Inside an element, and on an edge or a vertex between elements of one flat face, S = 1/2. On
-    an edge or a vertex of the body S differs: 1/4 on a convex edge of 90 degrees, 3/4 on a concave
-    one.
-
-    The evaluation point lies `offset` along the normal of the closest element. Where that point
-    would lie on one of the touching elements, as on a concave edge or vertex, it lies along the
-    normalized sum of the distinct normals of the touching elements. The sum S does not depend on
-    that direction; only its split into the s_j does. See docs/method.md, "Discretization".
+    The offset follows the normal of the closest element. If this puts
+    the point on a touching element, the direction is the normalized sum
+    of the distinct normals of the touching elements.
     """
     return _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams)
 

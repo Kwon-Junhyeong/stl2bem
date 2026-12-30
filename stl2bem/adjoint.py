@@ -208,7 +208,8 @@ def evaluate_directions(path, azimuths, elevations=0, *, band=None, backend="num
     azimuths : float or array_like
         Angles in degrees from +x towards +y.
     elevations : float or array_like
-        Angles in degrees above the xy plane.
+        Angles in degrees above the xy plane. With a rigid reflecting plane,
+        elevations must be nonnegative.
     band : tuple of float, optional
         Inclusive frequency limits [Hz]. By default use the full table.
     backend : {"numpy", "cupy", "auto"}

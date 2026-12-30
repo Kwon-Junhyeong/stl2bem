@@ -486,8 +486,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     backend : {"auto", "cupy", "numpy"}
         GPU if one can be used, GPU, or CPU.
     integration : {"auto", "analytic", "near", "centroid"}
-        The default uses "near" for closely spaced opposing panels and, with
-        Burton-Miller, for nearby tilted edges. Otherwise it uses "analytic".
+        The default uses "near" for close opposing panels or a narrow gap above a rigid
+        plane. Burton-Miller also checks nearby tilted edges. Otherwise the default
+        is "analytic".
         ``"near"`` adds a correction for close triangles to analytic integration.
         Surface receivers accept ``"auto"``, ``"analytic"`` and ``"near"``.
     dyn_quad : {1, 3, 7}
@@ -581,14 +582,16 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         the direct solver with the CHIEF formulation. At DC the pressure is two.
     frequency_workers : int, optional
         Maximum number of simultaneous CPU factorizations. Values above one
-        require double precision, rigid plane waves and direct solves
+        require a rigid body, plane waves and double precision direct solves
         without a time limit. Each worker needs its own matrix. Set BLAS to
         one thread per worker before starting Python. The default is one.
     cpu_band_threads : int or None, optional
         Use 1 to 64 C++ threads for boundary assembly in a double precision CPU
-        direct solve. Requires rigid plane waves, the conventional boundary integral
-        equation and one or three quadrature points. The cached geometry and
-        matrices together use up to budget_mb MiB in addition to solver workspace.
+        direct solve for plane waves incident on a rigid body in free space.
+        Requires the conventional equation, one frequency worker, analytic or
+        near integration with one or three quadrature points and no time limit.
+        The cached geometry and matrices together use up to `budget_mb` MiB
+        in addition to solver workspace.
         The default uses the Python solver without the extension.
     overwrite : bool, optional
         Allow replacing an existing file when starting a new solve. Set to False
@@ -641,20 +644,12 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     Point sources are normalized to the free-field pressure that each produces at the origin. The
     table then stores the direction of every source in ``doa_grid``.
 
-    Just outside an element the representation formula returns, up to second-order terms, the
-    mean of the true pressure and the constant value of the element, so the plain representation
-    is first-order accurate on the surface. For receivers on the surface the elements j that
-    touch the point subtend the fractions s_j of the full solid angle, S = sum_j s_j, and the
-    value is (p_inc - M p)(x) / (1 - S) - sum_j s_j p_j / (1 - S), which is second-order accurate
-    at smooth points. With the weights w_j = s_j / (1 - S) of `surface_receivers` it reads
-    (1 + sum_j w_j) (p_inc - M p)(x) - sum_j w_j p_j; one element per receiver means weight 1.
-    With surface impedance, M here includes the single layer V diag(jk beta). This term
-    is continuous through the surface, so only the double layer supplies the jump weights.
+    Surface receivers use the solid-angle weights from `surface_receivers`.
+    For impedance boundaries only the double layer contributes to the jump.
 
-    The receiver values are linear in the surface solution, t x with t (R, N) and x = A^+ b. Per
-    direction every right-hand side b is solved, O(N^2) each. Per receiver the transposed system
-    is solved once for the R rows of t, W = t A^+, and every direction then costs the product
-    W b, O(R N). The results agree up to rounding.
+    A solve per receiver gives one row to apply to all incident directions.
+    Differences from solves per direction depend on the working precision,
+    conditioning and, for iterative solves, convergence tolerances.
 
     See docs/method.md for the formulation, the CHIEF points and the iterative solver.
     """
@@ -1150,12 +1145,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     scale_g = bk.asarray(r_scale, dtype=rdt) if mode == "surface" else None
     incident_scale = (bk.asarray(r_scale, dtype=np.float64)
                       if wide_phase and mode == "surface" else scale_g)
-    # The receiver rows are computed from double-precision geometry: a surface receiver is evaluated
-    # a nanometre above its element (panels.surface_receivers), far below the rounding of
-    # single-precision coordinates, and the corrected surface value
-    # (1 + sum w) (p_inc - M p) - sum w p_j holds in the limit of zero height, with an error that
-    # grows linearly with the height. These are only R x N entries; in double precision they are
-    # the arrays of the system.
+    # A small surface offset can vanish in single precision.
     if mode != "element" and (rdt != np.float64 or shifted):
         el_rec = Elements(bk, verts, tris, centroids, normals, areas, dyn_quad=dyn_quad,
                           real_dtype=np.float64)

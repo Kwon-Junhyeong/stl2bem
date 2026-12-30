@@ -256,7 +256,8 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
         Apply the same local subdivision as in `simulate`. Give the distance
         from the origin in metres and the same source directions.
     azimuths, elevations : float or array_like, optional
-        Source angles in degrees. Azimuths are required for local source refinement.
+        Source angles in degrees. Specify azimuths when setting `source_distance`
+        or `source_edge_ratio`.
     rigid_plane_z : float, optional
         Verify the clearance above a rigid plane in metres after recentering.
     receivers : {"surface", "field", "snap"}
@@ -406,7 +407,8 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Mixed precision uses single precision factors for direct refinement or
         single precision GMRES products with double precision residuals. See `solve_table`.
     integration : {"auto", "analytic", "near", "centroid"}
-        By default, close opposing panels trigger near integration.
+        By default, close opposing panels or a narrow gap above a rigid plane
+        trigger near integration.
         Surface receivers cannot use ``"centroid"``.
     dyn_quad : {1, 3, 7}
         Number of quadrature points per triangle for the dynamic term.
