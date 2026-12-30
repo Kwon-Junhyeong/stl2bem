@@ -1643,8 +1643,8 @@ def _steering_inputs(table):
     return replace(table, **fields) if fields else table
 
 
-def _mirror_shift(model, band, best, other):
-    """Reconstruct phase roundoff only for geometrically indistinguishable sources."""
+def _steering_roundoff(model, band, best, other, method):
+    """Reconstruct roundoff for geometrically indistinguishable sources."""
     pos = np.asarray(model.positions, dtype=np.float64)
     hz = model.freqs[band].astype(np.float64)
     k = 2 * np.pi * hz / model.attrs["c_sound"]
@@ -1662,14 +1662,25 @@ def _mirror_shift(model, band, best, other):
         path, r, _ = _point_paths(pos, sources)
         scale = np.linalg.norm(pos, axis=1)[:, None] + np.linalg.norm(sources, axis=1)
         close = (abs(r[:, :1] - r[:, 1:]) <= eps * (scale[:, :1] + scale[:, 1:])).all(axis=0)
+        if not close.any():
+            return None
         shift = rotation(path, k)
+        if method == "music":
+            # Small absolute distance errors can change the amplitude near a source.
+            shift *= (r[:, 1:] / r[:, :1])[:, :, None]
     else:
         x = pos - pos[0]
         wave = model._wave_directions
         a, b = wave[best], wave[other]
-        # A reflection changes every path by the same amount.
         scale = (abs(pos) + abs(pos[0]) + abs(x)) @ (abs(a) + abs(b)).T
-        close = (abs(x @ (a - b).T) <= eps * scale).all(axis=0)
+        delta = x @ (a - b).T
+        close = (abs(delta) <= eps * scale).all(axis=0)
+        if not close.all():
+            # A nonzero delay can span whole cycles at every selected frequency.
+            rate = hz / model.attrs["c_sound"]
+            cycles = delta[:, ~close, None] * rate
+            error = abs(cycles - np.rint(cycles))
+            close[~close] = (error <= eps * scale[:, ~close, None] * rate).all(axis=(0, 2))
         if not close.any():
             return None
         shift = np.ones((len(pos), len(other), len(k)), dtype=np.complex128)
@@ -1705,9 +1716,9 @@ def _stored_aliases(steering, method, model=None, band=None):
         with np.errstate(over="ignore", under="ignore"):
             return np.all(z == z.astype(np.complex64), axis=0)
 
-    mirror = (model is not None and model.attrs.get("mesh_type") == "free_field"
-              and "c_sound" in model.attrs and steering.dtype == np.complex128
-              and (model.sources is not None or "plane_reference_m" in model.attrs))
+    analytic = (model is not None and model.attrs.get("mesh_type") == "free_field"
+                and "c_sound" in model.attrs and steering.dtype == np.complex128
+                and (model.sources is not None or "plane_reference_m" in model.attrs))
     columns = max(1, _SRP_BLOCK_BYTES // (128 * count * bins))
 
     def matches(best):
@@ -1732,10 +1743,10 @@ def _stored_aliases(steering, method, model=None, band=None):
             right = b * a[ref, f]
             limit = tol * np.maximum(abs(left), abs(right))
             same = abs(left - right) <= limit
-            if mirror and not same.all():
-                shift = _mirror_shift(model, band, best, other[rows])
+            if analytic and not same.all():
+                shift = _steering_roundoff(model, band, best, other[rows], method)
                 if shift is not None:
-                    shift *= shift[ref, :, f].T.conj()
+                    shift /= shift[ref, :, f].T
                     same |= abs(left - right * shift) <= limit
             same &= (a[:, None, :] == 0) == (b == 0)
             keep[rows] = same.all(axis=(0, 2))
@@ -1778,7 +1789,8 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``"ambiguous"`` marks ties between distinct directions. This includes directions
         with indistinguishable relative microphone responses at the stored precision,
         even if roundoff changes the score. For free-field sources, this includes
-        rounding of equal path differences. SRP-PHAT compares phases only.
+        rounding of equal path differences and whole cycles of plane wave delay.
+        SRP-PHAT compares phases only.
         ``"angle_bounds"`` gives the minimum and maximum great-circle errors [deg] among
         the tied directions, shape (S, 2). ``"elevation_bounds"`` gives the corresponding
         range of signed elevation errors. The estimate uses the first maximum.
