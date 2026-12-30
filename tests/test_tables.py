@@ -257,6 +257,30 @@ def test_stored_mirror_directions(tmp_path, method):
                 assert not out["ambiguous"].any()
 
 
+@pytest.mark.parametrize("height, step, count, offset", [
+    (1.35, 100., 20, .001), (-350., 100., 20, .001), (1.2, 1000., 8, .0001),
+])
+def test_mirror_directions_with_shifted_origin(height, step, count, offset):
+    from stl2bem.analysis import azimuth_ring
+
+    pos = np.array([[-23, -11, 0], [23, -11, 0], [23, 11, 0], [-23, 11, 0]]) * .001
+    pos[:, 2] = height
+    grid = np.vstack([azimuth_ring(32, 53), azimuth_ring(32, -53)])
+    freq = np.arange(1, count + 1) * step
+    base = bem.Table(np.empty((4, 64, count)), grid, freq, pos)
+    model = free_field(base, doa=grid)
+    truth = free_field(model, doa=azimuth_ring(32, 53 - offset))
+    result = doa_error(truth, model, method="music", search="full", min_separation=45.)
+    assert result["ambiguous"].all()
+    np.testing.assert_allclose(result["angle_bounds"][:, 0], offset, atol=1e-8)
+    np.testing.assert_allclose(result["angle_bounds"][:, 1], 106 - offset, atol=1e-8)
+    pos = pos.copy()
+    pos[1, 2] += 1.e-7
+    tilted = free_field(model, positions=pos, doa=grid)
+    result = doa_error(tilted, tilted, method="music", search="full")
+    assert not result["ambiguous"].any()
+
+
 def test_mirror_directions_after_frequency_join(tmp_path):
     grid = bem.direction_grid(np.arange(0., 360., 45.), [-43., 43.])
     freqs = np.arange(1, 17) * 500.
@@ -1046,6 +1070,8 @@ def test_free_field_blocks(point, tmp_path, monkeypatch):
     d = 16385
     directions = bem.direction_grid(np.arange(d) * (360. / d), [0.])
     microphones = np.array([[0., 0., 0.], [.01, .01, 0.], [.05, 0., .02], [0., .01, 0.]])
+    if not point:
+        microphones += [1.2, -.8, .25]
     sources = directions * np.geomspace(.1, 1e6, d)[:, None] if point else None
     frequencies = np.r_[0., 31.25, np.linspace(90., 24000., 15)]
     path = tmp_path / "field.h5"
