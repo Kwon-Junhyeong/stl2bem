@@ -64,10 +64,17 @@ def body_size(verts) -> float:
     return float(pdist(v).max())
 
 
+class _HelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
+    def _get_help_string(self, action):
+        if action.default is None or action.default is False:
+            return action.help
+        return super()._get_help_string(action)
+
+
 def build_parser():
     """Argument parser of ``stl2bem``."""
     p = argparse.ArgumentParser(
-        "stl2bem", formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        "stl2bem", formatter_class=_HelpFormatter,
         description="Compute microphone transfer functions from STL or STEP geometry.",
         epilog="Read a saved table with stl2bem inspect table.h5. "
                "Compare responses with stl2bem compare table.h5 reference.h5. "
@@ -123,7 +130,8 @@ def build_parser():
                         "snap: nearest unused element centroid in input order")
     g.add_argument("--max_receiver_dist", "--max_panel_dist", dest="max_receiver_dist", type=float,
                    default=0.05,
-                   help="largest allowed distance between a given receiver and the surface [m]")
+                   help="maximum distance to the surface or, for snap, to the assigned "
+                        "triangle center [m]. Unused for field receivers")
     g.add_argument("--surface_offset", type=float, default=1e-9,
                    help="evaluation height above the surface [m]")
     seams = g.add_mutually_exclusive_group()
@@ -178,20 +186,21 @@ def build_parser():
     g.add_argument("--chief_oversample", type=int, default=60,
                    help="candidate points per CHIEF point")
     g.add_argument("--chief_rule", default="depth", choices=["depth", "parts"],
-                   help="depth: count from the depth of the body (default); parts: count per thick "
+                   help="depth: count from the depth of the body; parts: count per thick "
                         "part, from its volume (bodies with several thick parts, see "
                         "docs/method.md)")
     g.add_argument("--no_chief", action="store_true",
                    help="CBIE only (wrong near the irregular frequencies)")
     g.add_argument("--integration", default="auto",
                    choices=["auto", "analytic", "near", "centroid"],
-                   help="auto selects near for close opposing panels and also checks tilted "
-                        "edges with Burton-Miller. Otherwise it selects analytic. "
+                   help="auto selects near for close opposing panels, a narrow gap above "
+                        "a rigid plane or nearby tilted edges with Burton-Miller. "
+                        "Otherwise it selects analytic. "
                         "Analytic integrates the static term exactly, near also "
                         "corrects the dynamic term on close triangles, centroid samples "
                         "the whole kernel once per triangle")
     g.add_argument("--dyn_quad", type=int, default=1, choices=[1, 3, 7],
-                   help="points per triangle for the dynamic term (default 1)")
+                   help="points per triangle for the dynamic term")
     g.add_argument("--backend", default="auto", choices=["auto", "cupy", "numpy"],
                    help="auto: CPU for impedance, parallel frequencies or --cpu_band_threads, "
                         "otherwise GPU if available")
@@ -199,11 +208,11 @@ def build_parser():
                    help="mixed uses single precision LU or GPU QR factors for direct "
                         "refinement or single precision GMRES products with double precision "
                         "residuals for rigid bodies "
-                        "(default: double for impedance, --check_pressure, --reuse_adjoint, "
-                        "parallel frequencies or --cpu_band_threads, "
+                        "(default: double for impedance, --rigid_plane_z, --check_pressure, "
+                        "--reuse_adjoint, --frequency_workers above 1 or --cpu_band_threads, "
                         "single otherwise)")
     g.add_argument("--dtype", default=None, choices=["c64", "c128"],
-                   help="older name of --precision")
+                   help="c64 selects single precision and c128 selects double")
     g.add_argument("--doa_chunk", type=_positive_int, default=4096,
                    help="directions solved at once (memory)")
     g.add_argument("--budget_mb", type=float, default=256.0,
@@ -211,12 +220,12 @@ def build_parser():
     g.add_argument("--save_adjoint", action="store_true",
                    help="save receiver rows for additional plane-wave directions")
     g.add_argument("--frequency_workers", type=_positive_int, default=1, metavar="N",
-                   help="concurrent CPU factorizations for rigid plane waves "
-                        "(direct, double precision, default: 1)")
+                   help="concurrent CPU factorizations for plane waves incident on a rigid "
+                        "body (direct, double precision)")
     g.add_argument("--cpu_band_threads", type=_positive_int, metavar="N",
                    help="1 to 64 threads for the optional C++ band extension "
-                        "(direct CPU, double precision, rigid plane waves in free space, "
-                        "one frequency worker, --dyn_quad 1 or 3, no time limit)")
+                        "(direct CPU, double precision, plane waves incident on a rigid body "
+                        "in free space, one frequency worker, --dyn_quad 1 or 3, no time limit)")
     g.add_argument("--reuse_adjoint", action="store_true",
                    help="start from previous receiver solutions at equally spaced "
                         "frequencies (iterative solver, double or mixed precision)")
@@ -610,6 +619,7 @@ def _run(args):
         args.integration, direct and precision == "single",
         normal_derivative=args.formulation == "burton-miller",
         check_iterative=args.solver == "iterative" and not coated)
+    narrow = False
     if args.rigid_plane_z is not None:
         if mesh.info["open_edges"] or not mesh.info["winding_consistent"]:
             raise SystemExit("--rigid_plane_z requires a closed, consistently oriented mesh")
@@ -621,8 +631,13 @@ def _run(args):
         if automatic and narrow:
             args.integration = "near"
     if automatic and args.integration == "near":
-        faces = "close panels" if args.formulation == "burton-miller" else "close opposing panels"
-        print(f"  integration: near for {faces}. Check mesh convergence.")
+        if narrow:
+            reason = "a narrow gap above the rigid plane"
+        elif args.formulation == "burton-miller":
+            reason = "close panels"
+        else:
+            reason = "close opposing panels"
+        print(f"  integration: near for {reason}. Check mesh convergence.")
     if precision == "single":
         _, wide, promote = operator_frame(mesh.verts, mesh.tris, mesh.centroids, mesh.areas,
                                          2 * np.pi * f_max / args.c_sound, opposing, tight_pair)
@@ -912,8 +927,12 @@ def _run(args):
               f"preconditioner ~ {size_text} of additional RAM")
     free = bk.free_memory_gb()
     if free is not None and est["gpu_gb"] > free:
-        advice = ("Try a smaller mesh or a smaller --doa_chunk." if args.solver == "iterative"
-                  else "Check --solver iterative before allocating the dense matrix.")
+        if args.solver == "iterative":
+            advice = "Try a smaller mesh or a smaller --doa_chunk."
+        elif args.rigid_plane_z is not None or args.formulation == "burton-miller":
+            advice = "Estimate CPU memory use with --backend numpy --dry_run."
+        else:
+            advice = "Check --solver iterative before allocating the dense matrix."
         print(f"  [WARN] free GPU memory {free:.1f} GB < estimate {est['gpu_gb']:.1f} GB. {advice}")
 
     out = Path(args.out)
