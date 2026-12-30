@@ -315,12 +315,13 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
                 or solver != "direct" or formulation != "chief" or incidence != "plane"
                 or integration == "centroid" or dyn_quad not in (1, 3)):
             raise ValueError("cpu_band_threads requires 1 to 64 threads, one frequency worker, "
-                             "a direct CPU solve in double precision for rigid plane waves, "
-                             "CHIEF or CBIE and analytic or near integration with 1 or 3 points.")
+                             "a direct CPU solve in double precision for plane waves on a "
+                             "rigid body, CHIEF or CBIE and analytic or near integration "
+                             "with 1 or 3 points.")
     if frequency_workers > 1 and (gpu or itemsize != 16 or mixed or solver != "direct"
                                   or formulation != "chief" or incidence != "plane"):
         raise ValueError("frequency_workers > 1 requires direct CPU solves for "
-                         "rigid plane waves in double precision")
+                         "plane waves on a rigid body in double precision")
     wide = double_coordinates and itemsize == 8
     extra = 0
     if wide:
@@ -606,9 +607,9 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
     """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
 
     The near-field matrix and factors use additional CPU RAM (``nearfield_gb``).
-    Unless `iterations` is supplied, the estimate uses half of `ka_max` and
-    caps the count at `maxiter`. See ``solver_iterations`` in the saved table
-    for the actual count.
+    Unless `iterations` is supplied, the estimate uses half of `ka_max`.
+    In both cases, `maxiter` caps the count. See ``solver_iterations`` in
+    the saved table for the actual count.
     """
     s = itemsize / 8
     M = N + n_chief

@@ -442,9 +442,9 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         sweep with double or mixed precision.
     frequency_workers : int, optional
         Factor up to this many frequencies concurrently on the CPU. Values
-        above one require direct solves for rigid plane waves in
-        double precision and require a separate matrix per worker. Use
-        single-threaded BLAS and omit `time_limit`. Default is one.
+        above one require plane waves on a rigid body and a direct
+        solver in double precision. Each worker needs a separate matrix.
+        Use single-threaded BLAS and omit `time_limit`. Default is one.
     cpu_band_threads : int or None, optional
         Use 1 to 64 threads in the optional C++ extension to assemble boundary
         matrices. Requires a direct CPU solve in double precision, a rigid body

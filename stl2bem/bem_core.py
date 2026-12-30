@@ -772,9 +772,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 or precision != "double" or backend not in ("numpy", "auto")
                 or integration == "centroid" or dyn_quad not in (1, 3)):
             raise ValueError("cpu_band_threads requires 1 to 64 threads, one frequency worker, "
-                             "rigid plane waves in free space, a double precision direct CPU "
-                             "solve with 1 or 3 quadrature points, CHIEF or CBIE, analytic or "
-                             "near integration and no time limit.")
+                             "plane waves on a rigid body in free space, a double precision "
+                             "direct CPU solve with 1 or 3 quadrature points, CHIEF or CBIE, "
+                             "analytic or near integration and no time limit.")
         from ._band import _extension
         _extension()
         backend = "numpy"
@@ -782,7 +782,8 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         if (backend == "cupy" or precision != "double" or iterative or bm or beta
                 or impedance is not None or sources is not None or budget):
             raise ValueError("frequency_workers > 1 requires direct CPU solves for "
-                             "rigid plane waves in double precision without time_limit")
+                             "plane waves on a rigid body in double precision "
+                             "without time_limit")
         if backend == "auto":
             backend = "numpy"
     bk = Backend(backend)
@@ -803,7 +804,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     if iterative and integration == "centroid":
         dyn_quad = 1
     if automatic and integration == "near" and verbose:
-        print("  Close panels. Using near integration. Check mesh convergence.")
+        print("  Using near integration. Check mesh convergence.")
     if precision == "single" or (precision == "mixed" and iterative):
         k_max = 2 * math.pi * float(np.max(freqs)) / c
         origin, wide, promote = operator_frame(verts, tris, centroids, areas, k_max, opposing,
