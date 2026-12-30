@@ -311,8 +311,12 @@ For each triangle of area S, the solver looks for another centroid within
 opposite direction. It measures distance to the triangle itself, including
 its edges. For the conventional equation, at least 1% of the triangles
 in one component must meet this test to select `near` for the whole sweep.
-For Burton-Miller, a single pair suffices. The solver also checks tilted
-edges. Within the same distance limit it accepts any angle if the distance
+With a rigid plane, a gap smaller than half the longest edge of any
+triangle also selects `near`. The gap for each triangle is the height of
+its lowest vertex above the plane.
+
+For Burton-Miller, a single opposing pair suffices. The solver also checks
+tilted edges. Within the same distance limit it accepts any angle if the distance
 is less than a quarter of the shortest altitude of the triangle containing
 the target centroid. The default elsewhere is `analytic`. Choosing `near`
 explicitly keeps the rule fixed when comparing meshes.
@@ -1221,6 +1225,20 @@ then add preconditioning, orthogonalization, residual checks and the
 O(R M D) application to the incident fields. Iteration counts can vary
 with frequency even on a fixed mesh. The near matrix and its factors
 can grow faster than N when many panels are close together.
+
+The memory estimates include fixed allowances for libraries and workspace.
+For direct solves these are 0.7 GB on the GPU and 0.5 GB on the CPU.
+For iterative solves they are 0.3 GB and 0.5 GB respectively. The CPU
+estimate also includes 8 R D bytes for the output at one frequency.
+Actual peaks depend on the libraries and temporary allocations.
+
+The [iterative solver](#iterative-solver) estimates include product
+buffers and, for GMRES, the basis for each restart cycle. On a GPU,
+the workspace estimate uses the larger requirement of partial sums
+and paired LSQR products. The CPU uses row tiles. The near-field matrix
+and its factors use additional CPU memory, reported as `nearfield_gb`.
+Double precision LSQR adds 20 bytes per nonzero entry to that estimate
+for the second factorization.
 
 For `simulate_vented`, let C and P count the degrees of freedom in
 the cavity and port cross sections. The two dense eigenproblems cost

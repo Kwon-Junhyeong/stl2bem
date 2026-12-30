@@ -115,10 +115,12 @@ stl2bem --stl housing.stl --units mm --mics mics.csv --fs 4000 --nfft 8 --n_az 1
 For a full horizontal sweep, use `--n_az 360 --n_el 1`. To sample the direction
 straight below the origin, use `--elevations -90`.
 
-For a rigid body, the CLI defaults to single precision unless you request
-`--check_pressure` or `--reuse_adjoint`. `bem.simulate` defaults to double
-precision. Use `--precision double` with the CLI to match the Python example.
-Both store complex64 pressures.
+The CLI defaults to single precision for a rigid body in free space.
+It defaults to double precision for impedance boundaries, a reflecting
+plane (`--rigid_plane_z`), `--check_pressure`, `--reuse_adjoint`,
+`--frequency_workers` above 1 or `--cpu_band_threads`.
+`bem.simulate` defaults to double precision. Use `--precision double`
+to match the Python example. Both store complex64 pressures.
 
 With `--solve_per auto`, the solver normally solves per receiver when there
 are fewer receivers than directions and the receiver rows fit the workspace
@@ -142,8 +144,9 @@ runs, `stl2bem inspect FILE --progress` marks these frequencies with
 `Rebuilt` set to 1. The CSV field is `matrix_rebuilt`. Use the original
 mesh and interior coordinates when resuming such a table.
 
-The default `--integration auto` selects `near` for close opposing faces
-and `analytic` otherwise. The table records the rule used. For narrow gaps,
+The default `--integration auto` selects `near` for close opposing faces or
+a narrow gap above a rigid plane. Otherwise it selects `analytic` for the
+conventional equation. The table records the rule used. For narrow gaps,
 compare `--integration near --dyn_quad 3` with the same settings on a
 [finer mesh](#refining-a-closed-mesh). More digits in the matrix cannot
 resolve features missing from the mesh.
@@ -490,8 +493,9 @@ uses the frame of `table.positions`. `max_receiver_dist` limits the surface
 or centroid distance in metres (default 0.05). When comparing meshes, check
 both the projected coordinates and the shift. Opposite sides of a port
 can have the same distance. Also compare `evaluated` across microphones.
-Two distinct input points can project to the same spot. In that case
-both channels sample the same pressure even if neither projection has a tie.
+In `surface` mode, two input points that project to the same spot sample
+the same pressure even if neither projection has a tie. In `field` and
+`snap` modes, the evaluation points can differ even when `projected` agrees.
 
 For a CLI preview, run the following command in [examples/array](../examples/array).
 

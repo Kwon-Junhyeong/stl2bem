@@ -24,7 +24,8 @@ also covers edges and vertices, CHIEF points, point sources and resource estimat
 ## Numerical checks and scale
 
 A comparison with an exact solution tests both the mesh and the solver.
-Comparing two solvers on the same mesh isolates differences in the linear solve.
+To isolate differences in the linear solve, use the same discrete equations
+and evaluate the pressure at the same receivers.
 The historical runs below use the settings of the stated releases. The
 [archived examples](https://github.com/Kwon-Junhyeong/stl2bem/tree/v0.9.0/examples)
 include the inputs, scripts and results. For a new model, check the
