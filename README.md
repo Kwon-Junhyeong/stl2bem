@@ -8,7 +8,7 @@ stl2bem computes microphone array transfer functions and head-related transfer
 functions (HRTFs) from a closed STL mesh or STEP model and microphone coordinates.
 For each source direction it gives the complex response of every microphone
 across a frequency band. Use the responses for beamforming or
-[direction finding](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#free-field-steering).
+[direction finding](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#free-field-steering).
 
 <a href="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/ed0ca9c7ab1b97c41454b4d24a5c7ff0b170e07e/docs/img/boat-wide.png">
   <picture>
@@ -21,7 +21,7 @@ The mesh and the pressure map show the same hull. Orange marks pressure
 magnitudes above the incident wave and blue marks lower ones.
 For a microphone array you can compute just the responses at the microphones.
 
-[Quick start](#quick-start) and [validation results](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/validation.md)
+[Quick start](#quick-start) and [validation results](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/validation.md)
 
 ## Install
 
@@ -31,7 +31,7 @@ With Python 3.10 or later, run
 python -m pip install stl2bem
 ```
 
-The default installation runs on a CPU. [Optional packages](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#optional-packages)
+The default installation runs on a CPU. [Optional packages](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#optional-packages)
 add compiled CPU kernels, NVIDIA GPU support, STEP meshing and SOFA export.
 
 ## Quick start
@@ -63,8 +63,8 @@ Its rows follow `mics.csv` and its columns follow `table.freqs` in Hz.
 Each value is the total pressure relative to the incident pressure at the
 phase origin. The CSV contains the same 80 samples.
 
-For your own design, [check the microphone positions](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#microphone-coordinates)
-before solving. The [spacing example](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#comparing-two-microphone-layouts)
+For your own design, [check the microphone positions](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#microphone-coordinates)
+before solving. The [spacing example](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#comparing-two-microphone-layouts)
 shows how a housing resonance can change which layout gives smaller direction errors.
 
 ## Directivity
@@ -84,12 +84,12 @@ For sound from the robot’s right, the peak at the left microphone arrives
 0.56 ms later and is about 37% lower. The simulation uses an upper-body
 mesh adapted from [Booster Robotics](https://github.com/BoosterRobotics/booster_assets/tree/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1) ([BSD-3-Clause](https://github.com/BoosterRobotics/booster_assets/blob/12a97516f57469078707afb587a5f84c1cb110d1/LICENSE)).
 
-The [direction-finding example](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/examples/array/t1_head.py) uses the
-[T1 head](https://raw.githubusercontent.com/BoosterRobotics/booster_assets/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1/meshes/H2.STL) alone and [six virtual microphones](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/examples/array/t1_mics.csv).
+The [direction-finding example](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/examples/array/t1_head.py) uses the
+[T1 head](https://raw.githubusercontent.com/BoosterRobotics/booster_assets/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1/meshes/H2.STL) alone and [six virtual microphones](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/examples/array/t1_mics.csv).
 
 ## Computing many directions
 
-At each frequency the [adjoint solver](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/method.md#solves-per-receiver)
+At each frequency the [adjoint solver](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/method.md#solves-per-receiver)
 computes surface weights once per microphone and reuses them for all
 directions. The pulse responses below combine 35 frequencies from 100 Hz to
 3.5 kHz at the right microphone.
@@ -107,19 +107,19 @@ pulse from a different direction. The first and last both show the front.
 
 ## Documentation
 
-- [STL and STEP input](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#preparing-cad) and [surface impedance](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#surface-materials)
-- [Reflections from a rigid plane](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#reflection-from-a-rigid-plane) and [comparison with recordings](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#comparing-a-table-with-recordings)
-- [Pressure tables](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#output) and [complete table timings](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/validation.md#complete-microphone-tables)
-- [Impulse responses](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#impulse-response) and [SOFA export](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#sofa-export)
-- [Rigid sphere up to 24 kHz](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/validation.md#frequency-response-up-to-24-khz) and [example models](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/validation.md#gallery)
-- [Tests and development](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/docs/usage.md#contributing) and [changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/CHANGELOG.md)
+- [STL and STEP input](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#preparing-cad) and [surface impedance](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#surface-materials)
+- [Reflections from a rigid plane](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#reflection-from-a-rigid-plane) and [comparison with recordings](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#comparing-a-table-with-recordings)
+- [Pressure tables](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#output) and [complete table timings](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/validation.md#complete-microphone-tables)
+- [Impulse responses](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#impulse-response) and [SOFA export](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#sofa-export)
+- [Rigid sphere up to 24 kHz](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/validation.md#frequency-response-up-to-24-khz) and [example models](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/validation.md#gallery)
+- [Tests and development](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/docs/usage.md#contributing) and [changelog](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/CHANGELOG.md)
 
 ## Citation
 
 Kwon, J. *stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries.*
 [Zenodo](https://doi.org/10.5281/zenodo.24376763) lists the releases.
-See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/CITATION.cff).
+See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/CITATION.cff).
 
 ## License
 
-[MIT](https://github.com/Kwon-Junhyeong/stl2bem/blob/ff606498e88697169ae2e4e30f79c3b5693d52a3/LICENSE)
+[MIT](https://github.com/Kwon-Junhyeong/stl2bem/blob/4d1a27c72ce3e57b0ec2af00c17c07f85e95c1be/LICENSE)
