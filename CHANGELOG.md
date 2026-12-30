@@ -42,11 +42,12 @@
 - `doa_error` accounts for directions that become indistinguishable
   at the precision of the stored table.
 - `doa_error` detects mirror directions for plane waves and point sources
-  in free space, including after joining frequency bands. It also detects
-  plane waves whose delays between microphones differ by whole cycles
-  at every selected frequency.
+  in free space, including after joining frequency bands. It also checks
+  delays that differ by whole cycles and point sources with proportional
+  distances to the microphones.
 - `simulate` rejects masked microphone positions, frequencies and angles.
   `solve_table` rejects masked mesh and boundary data.
+- `azimuth_ring` requires a positive integer count and a finite elevation.
 - `Table.select` rejects masked indices. `write_csv` and `write_sofa`
   reject masked pressures.
 - `join_frequencies` preserves explicit point source distances.
