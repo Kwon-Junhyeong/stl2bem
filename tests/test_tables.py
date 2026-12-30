@@ -405,6 +405,71 @@ def test_masked_steering_data(table, method):
         doa_error(truth, model, method=method, search="full")
 
 
+@pytest.mark.parametrize("split", ["common", "mixed"])
+def test_joined_mirror_directions(split):
+    from scipy.spatial.transform import Rotation
+    from stl2bem.analysis import azimuth_ring
+
+    rot = Rotation.from_euler("xyz", [11, -39, 42], degrees=True).as_matrix()
+    pos = np.array([[-.035, -.014, 3], [.035, -.014, 3], [.035, .014, 3], [-.035, .014, 3]]) @ rot
+    grid = np.vstack([azimuth_ring(12, 47), azimuth_ring(12, -47)]) @ rot
+    f = np.arange(1, 17) * 500.
+    base = bem.Table(np.empty((4, 24, 16)), grid, f, pos)
+    m = free_field(base)
+    x = free_field(base, doa=azimuth_ring(12, 46.9999) @ rot)
+    high = m
+    if split == "mixed":
+        high = free_field(base, positions=pos[::-1]).select(receivers=slice(None, None, -1))
+    joined = bem.join_frequencies(high.select(freqs=slice(1, None, 2)),
+                                  m.select(freqs=slice(None, None, 2)))
+    np.testing.assert_array_equal(joined.p[:, :, 1::2], high.p[:, :, 1::2])
+    for model in (joined, joined.interpolate_frequencies(f)):
+        result = doa_error(x, model, method="music", search="full")
+        assert result["ambiguous"].all()
+        np.testing.assert_allclose(result["angle_bounds"][:, 1], 93.9999, atol=1e-8)
+    joined.p[1, 12:, 3] *= np.exp(1.e-9j)
+    assert not doa_error(x, joined, method="music")["ambiguous"].any()
+
+
+def test_selected_array_angular_reference():
+    from scipy.spatial.transform import Rotation
+    from stl2bem.analysis import azimuth_ring
+
+    rot = Rotation.from_euler("xyz", [28, -47, 12], degrees=True).as_matrix().T
+    pos = np.array([[-.023, -.011, 0], [.023, -.011, 0], [.023, .011, 0], [-.023, .011, 0]])
+    pos = pos @ rot + [.4, -.2, 1.2]
+    f = np.arange(1, 9) * 1000.
+    grid = bem.direction_grid(np.arange(0., 360., 45.), np.arange(-90., 91., 30.))
+    base = bem.Table(np.empty((5, len(grid), 8)), grid, f, np.vstack(([0., 0., 0.], pos)))
+    train = free_field(base).select(receivers=[1, 2, 3, 4])
+    d = np.vstack([azimuth_ring(1, 53), azimuth_ring(1, -53)]) @ rot
+    m = train.interpolate_directions(np.degrees(np.arctan2(d[:, 1], d[:, 0])),
+                                     np.degrees(np.arcsin(d[:, 2])))
+    x = free_field(train, doa=azimuth_ring(1, 52.9999) @ rot)
+    result = doa_error(x, m, method="music", search="full")
+    np.testing.assert_allclose(result["angle_bounds"], [[.0001, 105.9999]], atol=1e-8)
+
+
+@pytest.mark.parametrize("offset", [1.e-6, -1.e-3])
+def test_point_source_mirror(offset):
+    pos = np.array([[-.023, -.011, .5], [.023, -.011, .5], [.023, .011, .5], [-.023, .011, .5]])
+    f = np.arange(1, 9) * 1000.
+    base = bem.Table(np.ones((4, 1, len(f))), np.array([[1., 0., 0.]]), f, pos)
+    # The first two sources are at (.75, 0, 1) and (.75, 0, 0).
+    m = free_field(base, doa=[[.6, 0, .8], [1, 0, 0], [0, 1, 0]], source_distance=[1.25, .75, .75])
+    s = np.array([.75 + offset, 0., 1.])
+    x = free_field(base, doa=[s / np.linalg.norm(s)], source_distance=np.linalg.norm(s))
+    result = doa_error(x, m, method="music", search="full", min_separation=45.)
+    assert result["ambiguous"][0]
+    np.testing.assert_allclose(result["angle_bounds"][0], angle_between(x.doa, m.doa[:2]))
+    moved = pos.copy()
+    moved[0, 2] += 1.e-7
+    shifted = free_field(m, positions=moved)
+    assert not doa_error(x, shifted, method="music")["ambiguous"][0]
+    m.p[2, 0, 3] *= np.exp(1.e-9j)
+    assert not doa_error(x, m, method="music")["ambiguous"][0]
+
+
 def test_mirror_directions_after_frequency_join(tmp_path):
     grid = bem.direction_grid(np.arange(0., 360., 45.), [-43., 43.])
     freqs = np.arange(1, 17) * 500.
