@@ -419,9 +419,23 @@ def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None, parallel=
 
 def _plane_origin(positions):
     """Use the same nearby phase reference for every receiver block."""
-    x = np.asarray(positions, dtype=np.float64)
-    origin = np.clip(0., x.min(axis=0), x.max(axis=0))
+    # A receiver lies in the array plane even if the plane is inclined.
+    origin = np.asarray(positions[0], dtype=np.float64)
     return origin if origin.any() else None
+
+
+def _plane_paths(x, grid):
+    """Sum the three delay components without losing a small difference."""
+    path = x[:, :1] * grid[:, 0]
+    correction = np.zeros_like(path)
+    for j in (1, 2):
+        term = x[:, j:j + 1] * grid[:, j]
+        total = path + term
+        # TwoSum retains the rounding error when the components nearly cancel.
+        part = total - path
+        correction += (path - (total - part)) + (term - part)
+        path = total
+    return path + correction
 
 
 def _free_field_spectrum(out, k, positions, grid, sources, origin):
@@ -429,7 +443,7 @@ def _free_field_spectrum(out, k, positions, grid, sources, origin):
     x = np.asarray(positions, dtype=np.float64)
     if sources is None:
         # Keep a large common phase out of the relative microphone delays.
-        path = (x if origin is None else x - origin) @ grid.T
+        path = _plane_paths(x if origin is None else x - origin, grid)
     else:
         s = np.asarray(sources, dtype=np.float64)
         r = np.linalg.norm(x[:, None] - s[None], axis=2)

@@ -9,7 +9,7 @@ import numpy as np
 
 from ._inputs import (axis_value, check_source_distance, coordinates, directions,
                       elevation_groups, frequencies, positive_count, unit_directions, unmasked)
-from .kernels import _free_field_spectrum, _plane_origin
+from .kernels import _free_field_spectrum, _plane_origin, _plane_paths
 from ._table_io import (frequency_status, krylov_failure, plane_wave_dc, precision_failure,
                         pressure_axes, pressure_tile, previous_precision_notice, read_pressure,
                         warn_unverified_solve)
@@ -267,7 +267,7 @@ class Table:
                 _rational_estimate(f, p, missing, order, result, ~stored, spline_residual)
 
         keys = ("c_sound", "origin_shift", "convention", "incidence", "azimuth_step_deg",
-                "normalized_directions", "explicit_ranges", "rigid_plane_z")
+                "normalized_directions", "explicit_ranges", "rigid_plane_z", "plane_reference_m")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -549,7 +549,7 @@ class Table:
         keys = ("c_sound", "origin_shift", "convention", "incidence", "normalized_directions",
                 "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated",
                 "frequency_spline_residual", "explicit_ranges", "rigid_plane_z",
-                "interpolation_spacing_hz")
+                "interpolation_spacing_hz", "plane_reference_m")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -1426,6 +1426,8 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
     p = np.empty((len(pos), len(d), len(k)), np.complex128)
     if p.size:
         origin = _plane_origin(pos) if s is None else None
+        if s is None:
+            attrs["plane_reference_m"] = tuple(float(v) for v in pos[0])
         nr, nd, _ = pressure_tile(len(pos), len(d))
         for r in range(0, len(pos), nr):
             for j in range(0, len(d), nd):
@@ -1607,7 +1609,30 @@ def _steering_inputs(table):
     return replace(table, **fields) if fields else table
 
 
-def _stored_aliases(steering, method):
+def _mirror_shift(model, band, best, other):
+    """Phase errors from representing a plane and its reflected directions in floats."""
+    pos = np.asarray(model.positions, dtype=np.float64)
+    x = pos - pos[0]
+    wave = model._wave_directions
+    a, b = wave[best], wave[other]
+    # A reflection changes every path by the same amount. Allow for rounding
+    # both endpoints and both directions when projecting a receiver baseline.
+    scale = (abs(pos) + abs(pos[0]) + abs(x)) @ (abs(a) + abs(b)).T
+    close = (abs(x @ (a - b).T) <= 4 * np.finfo(float).eps * scale).all(axis=0)
+    if not close.any():
+        return None
+    # Reproduce the phase calculation before differencing. A real change in
+    # even one channel must still pass the pressure comparison.
+    k = 2 * np.pi * model.freqs[band].astype(np.float64) / model.attrs["c_sound"]
+    # The original reference receiver may be absent after Table.select.
+    origin = model.attrs["plane_reference_m"]
+    path = _plane_paths(pos - origin, np.vstack([a, b]))
+    shift = path[:, :1, None] * k - path[:, 1:, None] * k
+    shift[:, ~close] = 0.
+    return shift
+
+
+def _stored_aliases(steering, method, model=None, band=None):
     """Find directions with matching relative microphone responses."""
     if min(steering.shape[:2]) < 2:
         return None
@@ -1631,6 +1656,9 @@ def _stored_aliases(steering, method):
         with np.errstate(over="ignore", under="ignore"):
             return np.all(z == z.astype(np.complex64), axis=0)
 
+    plane = (model is not None and model.sources is None
+             and model.attrs.get("mesh_type") == "free_field" and "c_sound" in model.attrs
+             and "plane_reference_m" in model.attrs and steering.dtype == np.complex128)
     columns = max(1, _SRP_BLOCK_BYTES // (128 * count * bins))
 
     def matches(best):
@@ -1653,7 +1681,13 @@ def _stored_aliases(steering, method):
                 b = phases(b)
             left = a[:, None, :] * b[ref, :, f].T
             right = b * a[ref, f]
-            same = abs(left - right) <= tol * np.maximum(abs(left), abs(right))
+            limit = tol * np.maximum(abs(left), abs(right))
+            same = abs(left - right) <= limit
+            if plane and not same.all():
+                shift = _mirror_shift(model, band, best, other[rows])
+                if shift is not None:
+                    shift -= shift[ref, :, f].T
+                    same |= abs(left - right * np.exp(1j * shift)) <= limit
             same &= (a[:, None, :] == 0) == (b == 0)
             keep[rows] = same.all(axis=(0, 2))
         return other[keep]
@@ -1694,7 +1728,8 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``"elevation_error"`` is the estimated elevation minus the true elevation [deg].
         ``"ambiguous"`` marks ties between distinct directions. This includes directions
         with indistinguishable relative microphone responses at the stored precision,
-        even if roundoff changes the score. SRP-PHAT compares phases only.
+        even if roundoff changes the score. For free-field plane waves, this includes
+        rounding of equal path differences. SRP-PHAT compares phases only.
         ``"angle_bounds"`` gives the minimum and maximum great-circle errors [deg] among
         the tied directions, shape (S, 2). ``"elevation_bounds"`` gives the corresponding
         range of signed elevation errors. The estimate uses the first maximum.
@@ -1748,7 +1783,7 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         warnings.warn("Microphone positions match in a different order. "
                       "Check the channel order in truth and model.", stacklevel=2)
     S = model.p[:, :, f_sel]
-    aliases = _stored_aliases(S, method)
+    aliases = _stored_aliases(S, method, model, f_sel)
     est = np.empty((len(src), 3))
     bounds = np.empty((len(src), 2))
     elevation_bounds = np.empty_like(bounds)
