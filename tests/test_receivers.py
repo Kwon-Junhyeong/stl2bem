@@ -61,11 +61,9 @@ def test_receivers_on_vertices_and_edges(tmp_path):
 
 
 @pytest.mark.parametrize("adjoint", [True, False])
-def test_surface_receivers_do_not_depend_on_the_evaluation_height(tmp_path, adjoint):
-    """The corrected surface value holds at zero height and its error grows linearly with the
-    height. With the receiver rows from double-precision coordinates a nanometre works in single
-    precision too: the table no longer depends on the height, solved per receiver or per direction.
-    """
+@pytest.mark.parametrize("solver", ["direct", "iterative"])
+def test_surface_receiver_offsets(tmp_path, adjoint, solver):
+    """Compare two evaluation heights with a reference closer to the surface."""
     from stl2bem import spherical_doa_grid, surface_receivers
     a = 0.1
     m = mesh_from_arrays(*icosphere(a, 2))
@@ -80,12 +78,12 @@ def test_surface_receivers_do_not_depend_on_the_evaluation_height(tmp_path, adjo
         fn = tmp_path / f"{precision}{offset}.h5"
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [3000.0], doa, str(fn),
                     receivers=rec, receiver_elements=w, chief_points=pts, backend="numpy",
-                    precision=precision, verbose=False, adjoint=adjoint)
+                    precision=precision, verbose=False, adjoint=adjoint, solver=solver)
         p[precision, offset] = load_table(fn).p
     ref = p["double", 1e-11]
     scale = np.abs(ref).max()
-    assert np.abs(p["double", 1e-9] - ref).max() < 1e-5 * scale  # linear in the height: 1.6e-6 here
-    assert np.abs(p["single", 1e-9] - ref).max() < 3e-5 * scale  # single precision, same height
+    assert np.abs(p["double", 1e-9] - ref).max() < 1e-5 * scale
+    assert np.abs(p["single", 1e-9] - ref).max() < 3e-5 * scale
     assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale
 
 
