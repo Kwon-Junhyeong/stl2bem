@@ -1474,9 +1474,16 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
 
 
 def azimuth_ring(n: int = 360, elevation_deg: float = 0.0) -> np.ndarray:
-    """Unit vectors of `n` equally spaced azimuths at one elevation, shape (n, 3)."""
-    a = np.radians(np.arange(n) * 360.0 / n)
-    e = np.radians(elevation_deg)
+    """Unit vectors at one elevation in degrees, shape (n, 3).
+
+    Supply a positive integer for the number of equally spaced azimuths
+    and a finite scalar for the elevation.
+    """
+    count = _scalar(n, "n")
+    if count < 1 or not count.is_integer():
+        raise ValueError("n must be a positive integer")
+    e = np.radians(_scalar(elevation_deg, "elevation_deg"))
+    a = np.radians(np.arange(int(count)) * 360.0 / count)
     return np.column_stack([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.full(n, np.sin(e))])
 
 
