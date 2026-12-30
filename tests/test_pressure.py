@@ -953,7 +953,11 @@ def test_cli(tmp_path, mesh, monkeypatch, capsys):
             "--n_az", "4", "--n_el", "3", "--n_chief", "1", "--fs", "2600", "--nfft", "2",
             "--backend", "numpy", "--solver", "iterative", "--check_pressure"]
     assert main(args + ["--dry_run"]) == 0
-    assert " MB of RAM" in capsys.readouterr().out
+    report = capsys.readouterr().out
+    line, = (s for s in report.splitlines() if "preconditioner ~" in s)
+    size, unit = line.split("preconditioner ~", 1)[1].strip().split(" ", 1)
+    assert float(size) > 0 and unit == "MB of additional RAM"
+    assert not out.exists()
     with monkeypatch.context() as patch:
         patch.setattr(bem_core, "_pressure_ratio", lambda x, y: 2.)
         with pytest.raises(SystemExit, match="Pressure check failed"):
