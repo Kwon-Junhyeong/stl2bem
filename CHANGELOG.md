@@ -22,8 +22,11 @@
 
 ### Changed
 
-- `simulate_vented` solves for cavity and port flow with the exterior
-  radiation load. Pressures can change near resonances for the same input.
+- `simulate` and `solve_table` compute solid angles more accurately near
+  edges and on thin triangles. Pressures can change for the same mesh.
+- `simulate_vented` includes the exterior radiation load in the cavity
+  and port calculation. Pressures can change near resonances for the
+  same input.
 - `simulate` and `inspect_microphones` warn when microphones project to
   the same point. They reject microphones on sealed inner walls.
 - `Table.impulse_response` warns when a direct or reflected arrival
@@ -33,18 +36,18 @@
 
 ### Fixed
 
-- Corrected solid angles on thin triangles and near edges. This can
-  change pressures from the same mesh.
-- Fixed changes in the port mesh when translating a housing.
+- Fixed changes in the `simulate_vented` port mesh when translating a housing.
 - `doa_error` accounts for directions that become indistinguishable
   at the precision of the stored table.
-- Fixed missed mirror directions for plane waves and point sources in
-  free space, including after joining frequency bands.
-- Fixed handling of masked inputs in mesh and boundary data, microphone
-  coordinates, frequency and direction selection, and CSV and SOFA export.
+- `doa_error` detects mirror directions for plane waves and point sources
+  in free space, including after joining frequency bands.
+- `simulate` rejects masked microphone positions, frequencies and angles.
+  `solve_table` rejects masked mesh and boundary data.
+- `Table.select` rejects masked indices. `write_csv` and `write_sofa`
+  reject masked pressures.
 - `join_frequencies` preserves explicit point source distances.
-- Fixed memory estimates for partial sweeps and solver checks when
-  resuming a pressure table.
+- Memory estimates account for `--max_frequencies`. If the solver switches
+  between receiver and direction solves, `--resume` reports the mismatch.
 
 ## 0.10.0 - 2026-12-29
 
