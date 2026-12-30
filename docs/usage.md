@@ -810,12 +810,16 @@ These bounds do not estimate the effects of noise.
 In free space, two point sources reflected across the microphone plane
 have the same distance to each microphone. Their pressures can differ
 by a common factor at each frequency because the origin need not lie
-in that plane.
-Two plane waves can also give the same relative phases if the delays
-between microphones differ by whole cycles at every selected frequency.
-The comparison accounts for rounding in distances and delays, including
-after a frequency join. SRP-PHAT compares relative phases. MUSIC also
-compares relative amplitudes.
+in that plane. More generally, two point sources give the same relative
+amplitudes if the ratio of their distances is the same at every microphone.
+For example, each source on the axis of a circular array is equally far
+from all its microphones.
+
+Two waves give the same relative phases if the delays between microphones
+differ by whole cycles at every selected frequency. SRP-PHAT compares
+relative phases. MUSIC also compares relative amplitudes. The comparison
+accounts for rounding in distances and delays, including after a
+frequency join.
 
 To check interpolation at the same elevation, keep every other direction
 and estimate the pressures at the six omitted azimuths. The input to
