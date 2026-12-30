@@ -21,6 +21,19 @@ def device(tmp_path):
     return body, mics
 
 
+@pytest.mark.parametrize("name", ["mics", "freqs", "azimuths", "elevations", "source_distance"])
+def test_missing_measurement_coordinates(device, tmp_path, name):
+    args = dict(mics=[[-23, -11, 20], [23, -11, 20]], freqs=[0, 550], azimuths=[0, 30],
+                elevations=[0, 15], source_distance=2.)
+    missing = np.ma.array(args[name], mask=False)
+    missing.mask.flat[-1] = True
+    args[name] = missing
+    path = tmp_path / "missing.h5"
+    with pytest.raises(ValueError, match="masked"):
+        bem.simulate(device[0], units="mm", out=path, **args)
+    assert not path.exists()
+
+
 @pytest.mark.parametrize("origin", ["bbox", "none", "centroid"])
 def test_subdivide_stl(device, tmp_path, origin):
     body, mics = device

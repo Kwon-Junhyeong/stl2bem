@@ -128,3 +128,58 @@ def test_nonfinite_data(model):
     model.p[2, 0, 1] = np.inf
     with pytest.raises(ValueError, match="non-finite pressure"):
         compare_recordings(model, np.ones_like(y), **axes)
+
+
+@pytest.mark.parametrize("name", [
+    "spectra", "channel_response", "freqs", "doa", "channels", "reference",
+    "min_amplitude", "min_pressure",
+])
+def test_masked_recording_inputs(model, name):
+    args = dict(spectra=model.p, freqs=model.freqs, doa=model.doa,
+                channels=[0, 1, 2], reference=0, min_amplitude=0., min_pressure=0.,
+                channel_response=np.ones((3, 2)))
+    missing = np.ma.array(args[name], mask=False)
+    missing.mask.flat[-1] = True
+    args[name] = missing
+    with pytest.raises(ValueError, match="masked"):
+        compare_recordings(model, **args)
+
+
+@pytest.mark.parametrize("name", ["spectra", "channel_response"])
+def test_masked_channel_in_row_list(model, name):
+    args = dict(spectra=model.p, channel_response=np.ones((3, 2)))
+    rows = np.ma.array(args[name], mask=False)
+    rows[1] = np.ma.masked
+    args[name] = list(rows)
+    with pytest.raises(ValueError, match="masked"):
+        compare_recordings(model, freqs=model.freqs, doa=model.doa, **args)
+
+
+@pytest.mark.parametrize("field", ["positions", "freqs", "doa"])
+def test_masked_model_axis(model, field):
+    hz, grid = model.freqs, model.doa
+    setattr(model, field, np.ma.array(getattr(model, field), mask=True))
+    with pytest.raises(ValueError, match="masked"):
+        compare_recordings(model, model.p, freqs=hz, doa=grid)
+
+
+def test_masked_source_and_model(model):
+    model.sources = 2 * model.doa
+    masked = np.ma.array(model.sources, mask=True)
+    with pytest.raises(ValueError, match="masked"):
+        compare_recordings(model, model.p, freqs=model.freqs, sources=masked)
+    spectra = model.p.copy()
+    model.p = np.ma.array(model.p, mask=True)
+    with pytest.raises(ValueError, match="masked"):
+        compare_recordings(model, spectra, freqs=model.freqs, sources=model.sources)
+
+
+def test_unused_masked_channel(model):
+    recorded = np.ma.array(np.concatenate((model.p, model.p[:1])), mask=False)
+    recorded[-1] = np.ma.masked
+    response = np.ma.ones((4, 2))
+    response[-1] = np.ma.masked
+    result = compare_recordings(model, recorded, freqs=np.ma.array(model.freqs), doa=model.doa,
+                                channels=[0, 1, 2], channel_response=response)
+    assert result["valid"].all()
+    np.testing.assert_allclose(result["relative_error"], 0., atol=1e-14)
