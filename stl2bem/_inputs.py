@@ -278,9 +278,19 @@ def element_arrays(verts, tris, centroids, normals, areas):
     return verts, tris, centroids, normals, areas
 
 
+def unmasked(values, name):
+    """Check for missing entries before NumPy discards a mask during conversion."""
+    if isinstance(values, (list, tuple)):
+        for item in values:
+            unmasked(item, name)
+    elif np.ma.is_masked(values):
+        raise ValueError(f"{name} contains masked values")
+    return values.data if isinstance(values, np.ma.MaskedArray) else values
+
+
 def coordinates(points, name):
     """Return real coordinates of shape (n, 3)."""
-    x = np.asarray(points)
+    x = np.asarray(unmasked(points, name))
     if (x.ndim != 2 or x.shape[1] != 3 or not len(x) or x.dtype.kind not in "iuf"
             or not np.isfinite(x).all()):
         raise ValueError(f"{name} must have three finite coordinates per row and at least one row")
@@ -359,7 +369,7 @@ def positive_count(value, name):
 
 def source_positions(sources):
     """Return point-source positions and unit directions, both of shape (S, 3)."""
-    sources = coordinates(np.atleast_2d(sources), "point sources")
+    sources = coordinates(np.atleast_2d(unmasked(sources, "sources")), "point sources")
     r0 = np.linalg.norm(sources, axis=1)
     if (r0 <= 0).any():
         raise ValueError("a point source at the origin cannot be normalized (move the origin "
@@ -403,11 +413,11 @@ def axis_value(value):
 
 def frequencies(freqs, c=343.0):
     """Validate the real frequency grid and wave speed before opening the output."""
-    f = np.asarray(freqs)
+    f = np.asarray(unmasked(freqs, "freqs"))
     if (f.ndim != 1 or not f.size or f.dtype.kind not in "iuf"
             or not np.isfinite(f).all() or (f < 0).any()):
         raise ValueError("frequencies must be a nonempty vector of finite nonnegative values")
-    speed = np.asarray(c)
+    speed = np.asarray(unmasked(c, "c"))
     if speed.ndim or speed.dtype.kind not in "iuf" or not np.isfinite(speed) or speed <= 0:
         raise ValueError("c must be a positive finite scalar")
     return f.astype(np.float64, copy=False)

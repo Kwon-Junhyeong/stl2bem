@@ -12,7 +12,7 @@ import numpy as np
 
 from ._field import check_field_points, warn_resolution
 from ._inputs import (ReceiverError, TriangleLimitError, check_source_distance, coordinates,
-                      frequencies, positive_count)
+                      frequencies, positive_count, unmasked)
 from ._metadata import file_label
 from ._table_io import new_output
 from .analysis import Table, load_table
@@ -38,7 +38,10 @@ def microphone_positions(mesh, mics, units):
             raise ValueError("mic_units must be 'mm', 'cm' or 'm'")
         scale = _UNIT_SCALE[units]
     from_file = isinstance(mics, (str, os.PathLike))
-    rows = load_mic_positions(mics) if from_file else np.atleast_2d(np.asarray(mics))
+    if from_file:
+        rows = load_mic_positions(mics)
+    else:
+        rows = np.atleast_2d(unmasked(mics, "mics"))
     points = coordinates(rows, "mics") * scale - mesh.info["origin_shift"]
     if not np.isfinite(points).all():
         prefix = f"{file_label(mics)}: " if from_file else ""
@@ -92,7 +95,7 @@ def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=T
 def _point_grid(distance, grid):
     if distance is None:
         return None
-    d = np.asarray(distance)
+    d = np.asarray(unmasked(distance, "source_distance"))
     if d.ndim or d.dtype.kind not in "iuf" or not np.isfinite(d) or d <= 0:
         raise ValueError("source_distance must be positive and finite")
     return float(d) * grid
@@ -473,7 +476,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         raise ValueError("save_adjoint requires plane waves and an output path (out)")
     if (resume or budget or max_frequencies is not None) and out is None:
         raise ValueError("time_limit, max_frequencies and resume require an output path (out)")
-    freqs = frequencies(np.atleast_1d(freqs), c)
+    freqs = frequencies(np.atleast_1d(unmasked(freqs, "freqs")), c)
     if np.any(np.diff(freqs) <= 0):
         raise ValueError("freqs must be in increasing order without duplicates")
     grid = direction_grid(azimuths, elevations)

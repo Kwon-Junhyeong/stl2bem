@@ -24,7 +24,8 @@ from ._field import check_field_points, interior_coordinates, warn_resolution
 from ._inputs import (axis_value, bm_lengths, check_source_distance, coordinates, directions,
                       element_arrays, frequencies, material_table, operator_frame,
                       panel_integration, point_solve_precision, positive_count,
-                      source_positions, surface_vertices, unit_directions, workspace_mb)
+                      source_positions, surface_vertices, unit_directions, unmasked,
+                      workspace_mb)
 from ._metadata import file_label
 from ._table_io import (CONVENTION, NORMAL_TOL, ROW_TOL, check_previous_solve, create_table,
                         krylov_failure, pressure_tile, rebuilt_matrices, resume_table,
@@ -180,7 +181,7 @@ def direction_grid(azimuths, elevations=0):
     """
     axes = []
     for name, values in (("azimuths", azimuths), ("elevations", elevations)):
-        angles = np.atleast_1d(values)
+        angles = np.atleast_1d(unmasked(values, name))
         if (angles.ndim != 1 or not angles.size or angles.dtype.kind not in "iuf"
                 or not np.isfinite(angles).all()):
             raise ValueError(f"{name} must contain finite angles in degrees")
