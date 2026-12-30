@@ -495,6 +495,54 @@ def test_free_field_after_band_join(tmp_path, saved):
     np.testing.assert_allclose(result["angle_bounds"][:, 1], 93.9999, atol=1e-8)
 
 
+def test_azimuth_ring_inputs():
+    from stl2bem.analysis import azimuth_ring
+
+    for n, angle in [(np.ma.masked, 0.), (3, np.ma.array(30., mask=True)), (4, np.nan),
+                     (0, 0.), (2.5, 0.)]:
+        with pytest.raises(ValueError):
+            azimuth_ring(n, angle)
+    grid = azimuth_ring(np.int64(12), np.ma.array(30., mask=False))
+    np.testing.assert_allclose(grid, bem.direction_grid(np.arange(0, 360, 30), [30.]), atol=1.e-15)
+
+
+@pytest.mark.parametrize("ring", [True, False])
+def test_proportional_point_source_distances(ring):
+    if ring:
+        # Every microphone is equally far from a given source on the ring axis.
+        c = np.array([.3, .2, .8])
+        pos = c + .0625 * np.array([[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]])
+        src = c + np.array([[0., 0., .5], [0., 0., -.9], [.9, 0., 0.]])
+        f = np.arange(1, 17) * 500.
+        offset = [1.e-3, 0., 0.]
+    else:
+        # The second distance is twice the first. Each difference spans whole cycles.
+        r = np.arange(6., 11.) / 8
+        y = np.sqrt(r**2 - (r**2 - .75)**2) * [1, -1, 1, -1, 1]
+        pos = np.column_stack([r**2, y, np.zeros(5)])
+        src = np.array([[.75, 0., 0.], [-.75, 0., 0.], [0., .75, 0.]])
+        f = np.arange(1, 5) * 2744.
+        offset = [0., 1.e-5, 0.]
+
+    def field(s):
+        d = s / np.linalg.norm(s, axis=1)[:, None]
+        return free_field(bem.Table(np.ones((len(pos), len(s), len(f))), d, f, pos, sources=s))
+
+    m = field(src)
+    x = field(src[:1] + offset)
+    result = doa_error(x, m, method="music", search="full")
+    assert result["ambiguous"][0]
+    np.testing.assert_allclose(result["angle_bounds"][0], angle_between(x.doa, m.doa[:2]))
+    m.p[0, 1, 0] *= 1. + 1.e-8
+    assert not doa_error(x, m, method="music", search="full")["ambiguous"][0]
+    if not ring:
+        f[-1] += 5.
+        assert not doa_error(field(src[:1] + offset), field(src), method="music")["ambiguous"][0]
+        f[-1] -= 5.
+    pos[0, 0] += 1.e-5
+    assert not doa_error(field(src[:1] + offset), field(src), method="music")["ambiguous"][0]
+
+
 def test_nearby_point_sources():
     pos = np.array([[.4, 0, 1.7], [.423, -.011, 1.7], [.423, .011, 1.7], [.377, .011, 1.7]])
     f = np.arange(1, 17) * 500.
