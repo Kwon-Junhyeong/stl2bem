@@ -1,4 +1,6 @@
 """Channel assignment, calibration and source-independent recording errors."""
+from collections import UserList, deque
+
 import h5py
 import numpy as np
 import pytest
@@ -155,6 +157,27 @@ def test_masked_channel_in_row_list(model, name):
         compare_recordings(model, freqs=model.freqs, doa=model.doa, **args)
 
 
+@pytest.mark.parametrize("container", [list, tuple, deque, UserList])
+def test_masked_frequency_in_nested_rows(model, container):
+    data = np.ma.array(np.concatenate((model.p, model.p[:1])), mask=False)
+    data.mask[0, 0, 0] = True
+    spectra = container(container(row) for row in data)
+    with pytest.raises(ValueError, match="masked"):
+        compare_recordings(model, spectra, freqs=model.freqs, doa=model.doa, channels=[0, 1, 2])
+    result = compare_recordings(model, spectra, freqs=model.freqs, doa=model.doa,
+                                channels=[3, 1, 2])
+    np.testing.assert_allclose(result["relative_error"], 0., atol=1e-14)
+
+
+@pytest.mark.parametrize("name", ["spectra", "channel_response"])
+def test_masked_scalar_in_channel(model, name):
+    args = dict(spectra=model.p.tolist(), channel_response=np.ones((3, 2)).tolist())
+    row = args[name][1][0] if name == "spectra" else args[name][1]
+    row[0] = np.ma.array(2., mask=True)
+    with pytest.raises(ValueError, match="masked"):
+        compare_recordings(model, freqs=model.freqs, doa=model.doa, **args)
+
+
 @pytest.mark.parametrize("field", ["positions", "freqs", "doa"])
 def test_masked_model_axis(model, field):
     hz, grid = model.freqs, model.doa
@@ -172,6 +195,13 @@ def test_masked_source_and_model(model):
     model.p = np.ma.array(model.p, mask=True)
     with pytest.raises(ValueError, match="masked"):
         compare_recordings(model, spectra, freqs=model.freqs, sources=model.sources)
+
+
+def test_recording_buffers(model):
+    result = compare_recordings(model, memoryview(model.p), freqs=memoryview(model.freqs),
+                                doa=memoryview(model.doa),
+                                channel_response=memoryview(np.ones((3, 2))))
+    np.testing.assert_allclose(result["relative_error"], 0., atol=1e-14)
 
 
 def test_unused_masked_channel(model):
