@@ -1,14 +1,14 @@
 """Read pressure tables, compute free-field responses and estimate localization errors."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import warnings
 
 import h5py
 import numpy as np
 
 from ._inputs import (axis_value, check_source_distance, coordinates, directions,
-                      elevation_groups, frequencies, positive_count, unit_directions)
+                      elevation_groups, frequencies, positive_count, unit_directions, unmasked)
 from .kernels import _free_field_spectrum, _plane_origin
 from ._table_io import (frequency_status, krylov_failure, plane_wave_dc, precision_failure,
                         pressure_axes, pressure_tile, previous_precision_notice, read_pressure,
@@ -1042,7 +1042,7 @@ def _impulse_samples(p, n, weight):
 
 def _pressure_grid(table):
     f = frequencies(table.freqs)
-    p = np.asarray(table.p)
+    p = np.asarray(unmasked(table.p, "pressure"))
     if p.shape != (len(table.positions), len(table.doa), f.size) or p.dtype.kind not in "iufc":
         raise ValueError("expected one pressure per microphone, direction and frequency")
     if not np.isfinite(p).all():
@@ -1051,7 +1051,7 @@ def _pressure_grid(table):
 
 
 def _scalar(value, name):
-    x = np.asarray(value)
+    x = np.asarray(unmasked(value, name))
     if x.ndim or x.dtype.kind not in "iuf" or not np.isfinite(x):
         raise ValueError(f"{name} must be a finite scalar")
     return float(x)
@@ -1253,6 +1253,7 @@ def _band_mask(freqs, band):
     """Compare both endpoints in the stored frequency precision."""
     if band is None:
         return np.ones(len(freqs), bool)
+    band = unmasked(band, "band")
     if band[0] > band[1]:
         raise ValueError("the lower frequency must not exceed the upper frequency")
     dtype = freqs.dtype if freqs.dtype.kind == "f" else np.float64
@@ -1385,17 +1386,19 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
     table : Table
         Free-field pressure normalized to unity at the origin.
     """
-    pos = t.positions if positions is None else coordinates(positions, "positions")
+    pos = (unmasked(t.positions, "positions") if positions is None
+           else coordinates(positions, "positions"))
+    hz = unmasked(t.freqs, "freqs")
     rows = t._input_rows if positions is None else None
     if c is None:
         c = t.attrs.get("c_sound", 343.0)
     c = _scalar(c, "c")
     if c <= 0:
         raise ValueError("c must be positive and finite")
-    d = t.doa if doa is None else directions(doa)
-    s = t.sources if doa is None else None
+    d = unmasked(t.doa, "directions") if doa is None else directions(doa)
+    s = unmasked(t.sources, "sources") if doa is None and source_distance is None else None
     if source_distance is not None:
-        distance = np.asarray(source_distance)
+        distance = np.asarray(unmasked(source_distance, "source_distance"))
         if (distance.shape not in ((), (len(d),)) or distance.dtype.kind not in "iuf"
                 or not np.isfinite(distance).all() or np.any(distance <= 0)):
             raise ValueError("source_distance must be positive and finite, "
@@ -1411,7 +1414,7 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
         attrs["origin_shift"] = np.array(t.attrs["origin_shift"], copy=True)
     if "convention" in t.attrs:
         attrs["convention"] = t.attrs["convention"]
-    k = 2 * np.pi * t.freqs.astype(np.float64) / c
+    k = 2 * np.pi * hz.astype(np.float64) / c
     if s is not None:
         if source_distance is not None or t.attrs.get("explicit_ranges"):
             attrs["explicit_ranges"] = True
@@ -1593,6 +1596,17 @@ def _permuted_microphones(truth, model):
             and np.unique(order).size == len(truth) and np.any(order != np.arange(len(truth))))
 
 
+def _steering_inputs(table):
+    """Strip empty masks without modifying the caller's table."""
+    fields = {}
+    for name in ("freqs", "doa", "positions", "p"):
+        values = getattr(table, name)
+        data = unmasked(values, name)
+        if data is not values:
+            fields[name] = data
+    return replace(table, **fields) if fields else table
+
+
 def _stored_aliases(steering, method):
     """Find directions with matching relative microphone responses."""
     if min(steering.shape[:2]) < 2:
@@ -1706,6 +1720,8 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         If microphone positions match uniquely within one micrometre but in a
         different order. The calculation uses the supplied channel order.
     """
+    truth = _steering_inputs(truth)
+    model = _steering_inputs(model)
     if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
             or not np.array_equal(truth.freqs, model.freqs)):
         raise ValueError("truth and model need the same receivers and frequencies")
@@ -1717,11 +1733,12 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     if search not in ("azimuth", "full"):
         raise ValueError("search must be 'azimuth' or 'full'")
     if min_separation is not None:
-        gap = np.asarray(min_separation)
+        gap = np.asarray(unmasked(min_separation, "min_separation"))
         if gap.ndim or gap.dtype.kind not in "iuf" or not 0 < gap <= 180:
             raise ValueError("min_separation must be an angle in (0, 180] degrees")
         gap = float(gap)
-    src = np.arange(len(truth.doa)) if sources is None else np.asarray(sources)
+    src = (np.arange(len(truth.doa)) if sources is None
+           else np.asarray(unmasked(sources, "sources")))
     if src.ndim != 1 or (src.size and src.dtype.kind not in "iu"):
         raise ValueError("sources must be a one-dimensional array of integer indices")
     _check_bounds(src, "sources", len(truth.doa))
