@@ -34,6 +34,25 @@ def test_missing_measurement_coordinates(device, tmp_path, name):
     assert not path.exists()
 
 
+@pytest.mark.parametrize("name", ["impedance", "rho", "rigid_plane_z", "max_edge",
+                                   "source_edge_ratio"])
+def test_missing_boundary_inputs(device, tmp_path, name):
+    if name in ("impedance", "rho"):
+        settings = {"impedance": [880., 300.], "rho": 1.2}
+    elif name == "source_edge_ratio":
+        settings = {"source_distance": 2., "source_edge_ratio": .1}
+    else:
+        settings = {name: -.05 if name == "rigid_plane_z" else 21.}
+    value = np.ma.array(settings[name], mask=False)
+    value.mask.flat[-1] = True
+    settings[name] = value
+    path = tmp_path / "missing.h5"
+    with pytest.raises(ValueError, match="masked"):
+        bem.simulate(*device, units="mm", out=path, freqs=[500, 1000], azimuths=[0, 90],
+                     backend="numpy", **settings)
+    assert not path.exists()
+
+
 @pytest.mark.parametrize("origin", ["bbox", "none", "centroid"])
 def test_subdivide_stl(device, tmp_path, origin):
     body, mics = device

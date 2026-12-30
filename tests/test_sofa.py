@@ -19,6 +19,17 @@ def table():
     return Table(p, np.eye(3), np.array([0., 500.]), np.eye(3)[:2] * .02)
 
 
+def test_missing_pressure(table, tmp_path):
+    table.p = np.ma.array(table.p, mask=False)
+    table.p[1, 0, 1] = np.ma.masked
+    with pytest.raises(ValueError, match="masked"):
+        to_sofa(table)
+    target = tmp_path / "missing.sofa"
+    with pytest.raises(ValueError, match="masked"):
+        write_sofa(table, target)
+    assert not target.exists()
+
+
 def test_transfer_function_description(table):
     assert "boundary element" not in to_sofa(table).GLOBAL_Comment
     comment = to_sofa(free_field(table)).GLOBAL_Comment

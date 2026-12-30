@@ -19,6 +19,57 @@ def table(tmp_path):
     return path
 
 
+@pytest.mark.parametrize("name", ["verts", "tris", "centroids", "normals", "areas",
+                                   "material_ids", "panel_indices", "normalized_admittance",
+                                   "receiver_elements"])
+def test_missing_boundary_data(tmp_path, name):
+    mesh = mesh_from_arrays(*icosphere(.05, 0))
+    args = {key: getattr(mesh, key) for key in ("verts", "tris", "centroids", "normals", "areas")}
+    if name == "receiver_elements":
+        args.update(receivers=mesh.centroids[:1], receiver_elements=[0])
+    else:
+        args["panel_indices"] = [0]
+    if name == "material_ids":
+        args.update(material_ids=np.ones(len(mesh.tris), int), impedance=880., rho=1.2)
+    if name == "normalized_admittance":
+        args[name] = .1
+    data = np.ma.array(args[name], mask=False)
+    data.mask.flat[0] = True
+    args[name] = data
+    path = tmp_path / "missing.h5"
+    with pytest.raises(ValueError, match="masked"):
+        solve_table(**args, freqs=[500, 1000], doa_grid=[[1., 0., 0.]], out_h5_path=path,
+                    backend="numpy", precision="double", use_chief=False, verbose=False)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("name", ["receivers", "doa", "freqs"])
+def test_missing_indices(table, name):
+    missing = np.ma.array([0, 1], mask=[False, True])
+    model = load_table(table)
+    with pytest.raises(ValueError, match="masked"):
+        model.select(**{name: missing})
+    if name == "receivers":
+        with pytest.raises(ValueError, match="masked"):
+            load_table(table, receivers=missing)
+        with pytest.raises(ValueError, match="masked"):
+            load_table(table, elevations=missing)
+    selected = model.select(**{name: np.ma.array([0, 1], mask=False)})
+    np.testing.assert_array_equal(selected.p, model.select(**{name: [0, 1]}).p)
+
+
+def test_missing_pressure_csv(tmp_path, table):
+    model = load_table(table)
+    model.p = np.ma.array(model.p, mask=False)
+    model.p[1, 0, 0] = np.ma.masked
+    target = tmp_path / "pressure.csv"
+    with pytest.raises(ValueError, match="masked"):
+        bem.write_csv(model, target)
+    assert not target.exists()
+    model.p[1, 0, 0] = 0.
+    assert bem.write_csv(model, target) == model.p.size
+
+
 def test_receiver_coordinate_names(table):
     with h5py.File(table) as f:
         assert f["positions"].id == f["centroids"].id
