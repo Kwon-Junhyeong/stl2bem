@@ -381,6 +381,16 @@ def join_frequencies(*tables):
             attrs["origin_shift"] = np.array(attrs["origin_shift"], copy=True)
         if _free_field(first):
             attrs["mesh_type"] = "free_field"
+            refs = {}
+            for table, _ in opened:
+                origin = table.attrs.get("plane_reference_m")
+                if origin is not None:
+                    for f in table.freqs:
+                        refs[f] = origin.get(f) if isinstance(origin, dict) else origin
+            if refs:
+                common = next(iter(refs.values()))
+                attrs["plane_reference_m"] = (common if len(refs) == len(hz)
+                                              and all(r == common for r in refs.values()) else refs)
         sources = None if first.sources is None else first.sources.copy()
         rows = first._input_rows
         for table, _ in opened[1:]:

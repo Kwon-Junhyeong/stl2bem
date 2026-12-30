@@ -438,6 +438,19 @@ def _plane_paths(x, grid):
     return path + correction
 
 
+def _point_paths(x, sources):
+    """Point source delays in metres and radii at the receivers and origin."""
+    s = np.asarray(sources, dtype=np.float64)
+    r = np.linalg.norm(x[:, None] - s[None], axis=2)
+    r0 = np.linalg.norm(s, axis=1)[None]
+    check_separation(r, r0)
+    if (r0 == 0).any():
+        raise ValueError("a point source at the origin cannot be normalized")
+    # Rationalize r0 - r for sources far from the receiver array.
+    path = (2 * _plane_paths(x, s) - (x * x).sum(1)[:, None]) / (r + r0)
+    return path, r, r0
+
+
 def _free_field_spectrum(out, k, positions, grid, sources, origin):
     """Fill a complex128 block for all its frequencies using one set of distances."""
     x = np.asarray(positions, dtype=np.float64)
@@ -445,14 +458,7 @@ def _free_field_spectrum(out, k, positions, grid, sources, origin):
         # Keep a large common phase out of the relative microphone delays.
         path = _plane_paths(x if origin is None else x - origin, grid)
     else:
-        s = np.asarray(sources, dtype=np.float64)
-        r = np.linalg.norm(x[:, None] - s[None], axis=2)
-        r0 = np.linalg.norm(s, axis=1)[None]
-        check_separation(r, r0)
-        if (r0 == 0).any():
-            raise ValueError("a point source at the origin cannot be normalized")
-        # Rationalize r0 - r for sources far from the receiver array.
-        path = (2 * (x @ s.T) - (x * x).sum(1)[:, None]) / (r + r0)
+        path, r, r0 = _point_paths(x, sources)
 
     out.real.fill(0.)
     np.multiply(path[:, :, None], k, out=out.imag)

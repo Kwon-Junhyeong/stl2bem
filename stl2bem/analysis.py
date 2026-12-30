@@ -9,7 +9,7 @@ import numpy as np
 
 from ._inputs import (axis_value, check_source_distance, coordinates, directions,
                       elevation_groups, frequencies, positive_count, unit_directions, unmasked)
-from .kernels import _free_field_spectrum, _plane_origin, _plane_paths
+from .kernels import _free_field_spectrum, _plane_origin, _plane_paths, _point_paths
 from ._table_io import (frequency_status, krylov_failure, plane_wave_dc, precision_failure,
                         pressure_axes, pressure_tile, previous_precision_notice, read_pressure,
                         warn_unverified_solve)
@@ -1367,6 +1367,21 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
     return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src, _input_rows=rows)
 
 
+def _reference_blocks(reference, hz):
+    """Group contiguous frequencies with the same plane wave phase reference."""
+    if not isinstance(reference, dict):
+        yield slice(None), reference
+        return
+    start = 0
+    origin = reference.get(hz[0])
+    for i in range(1, len(hz)):
+        current = reference.get(hz[i])
+        if current != origin:
+            yield slice(start, i), origin
+            start, origin = i, current
+    yield slice(start, None), origin
+
+
 def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
                source_distance=None) -> Table:
     """Compute free-field pressures at the receiver positions.
@@ -1431,15 +1446,23 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
             attrs["normalized_directions"] = True
     p = np.empty((len(pos), len(d), len(k)), np.complex128)
     if p.size:
-        origin = _plane_origin(pos) if s is None else None
+        reference = None
         if s is None:
-            attrs["plane_reference_m"] = tuple(float(v) for v in pos[0])
+            # Normalize angular samples using the same reference as the stored
+            # pressures, even after excluding the original first receiver.
+            if positions is None and t.attrs.get("mesh_type") == "free_field":
+                reference = t.attrs.get("plane_reference_m")
+            if reference is None:
+                reference = tuple(float(v) for v in pos[0])
+            attrs["plane_reference_m"] = reference
         nr, nd, _ = pressure_tile(len(pos), len(d))
-        for r in range(0, len(pos), nr):
-            for j in range(0, len(d), nd):
-                src = None if s is None else s[j:j + nd]
-                _free_field_spectrum(p[r:r + nr, j:j + nd], k, pos[r:r + nr],
-                                     wave[j:j + nd], src, origin)
+        for band, point in _reference_blocks(reference, hz):
+            origin = None if point is None else _plane_origin([point])
+            for r in range(0, len(pos), nr):
+                for j in range(0, len(d), nd):
+                    src = None if s is None else s[j:j + nd]
+                    _free_field_spectrum(p[r:r + nr, j:j + nd, band], k[band], pos[r:r + nr],
+                                         wave[j:j + nd], src, origin)
     if s is not None:
         return Table(p, d.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
     return Table(p, d, t.freqs.copy(), pos, attrs, _input_rows=rows)
@@ -1616,25 +1639,40 @@ def _steering_inputs(table):
 
 
 def _mirror_shift(model, band, best, other):
-    """Phase errors from representing a plane and its reflected directions in floats."""
+    """Reconstruct phase roundoff only for geometrically indistinguishable sources."""
     pos = np.asarray(model.positions, dtype=np.float64)
-    x = pos - pos[0]
-    wave = model._wave_directions
-    a, b = wave[best], wave[other]
-    # A reflection changes every path by the same amount. Allow for rounding
-    # both endpoints and both directions when projecting a receiver baseline.
-    scale = (abs(pos) + abs(pos[0]) + abs(x)) @ (abs(a) + abs(b)).T
-    close = (abs(x @ (a - b).T) <= 4 * np.finfo(float).eps * scale).all(axis=0)
-    if not close.any():
-        return None
-    # Reproduce the phase calculation before differencing. A real change in
-    # even one channel must still pass the pressure comparison.
-    k = 2 * np.pi * model.freqs[band].astype(np.float64) / model.attrs["c_sound"]
-    # The original reference receiver may be absent after Table.select.
-    origin = model.attrs["plane_reference_m"]
-    path = _plane_paths(pos - origin, np.vstack([a, b]))
-    shift = path[:, :1, None] * k - path[:, 1:, None] * k
-    shift[:, ~close] = 0.
+    hz = model.freqs[band].astype(np.float64)
+    k = 2 * np.pi * hz / model.attrs["c_sound"]
+    eps = 4 * np.finfo(float).eps
+
+    def rotation(path, w):
+        # Subtracting two large angles would introduce another rounding error.
+        phase = np.exp(1j * (path[:, :, None] * w))
+        return phase[:, :1] * phase[:, 1:].conj()
+
+    if model.sources is not None:
+        # Mirrored point sources are equidistant from each receiver. Their
+        # distances to the normalization point can differ.
+        sources = np.vstack([model.sources[best], model.sources[other]])
+        path, r, _ = _point_paths(pos, sources)
+        scale = np.linalg.norm(pos, axis=1)[:, None] + np.linalg.norm(sources, axis=1)
+        close = (abs(r[:, :1] - r[:, 1:]) <= eps * (scale[:, :1] + scale[:, 1:])).all(axis=0)
+        shift = rotation(path, k)
+    else:
+        x = pos - pos[0]
+        wave = model._wave_directions
+        a, b = wave[best], wave[other]
+        # A reflection changes every path by the same amount.
+        scale = (abs(pos) + abs(pos[0]) + abs(x)) @ (abs(a) + abs(b)).T
+        close = (abs(x @ (a - b).T) <= eps * scale).all(axis=0)
+        if not close.any():
+            return None
+        shift = np.ones((len(pos), len(other), len(k)), dtype=np.complex128)
+        for block, origin in _reference_blocks(model.attrs["plane_reference_m"], hz):
+            if origin is not None:
+                path = _plane_paths(pos - origin, np.vstack([a, b]))
+                shift[:, :, block] = rotation(path, k[block])
+    shift[:, ~close] = 1.
     return shift
 
 
@@ -1662,9 +1700,9 @@ def _stored_aliases(steering, method, model=None, band=None):
         with np.errstate(over="ignore", under="ignore"):
             return np.all(z == z.astype(np.complex64), axis=0)
 
-    plane = (model is not None and model.sources is None
-             and model.attrs.get("mesh_type") == "free_field" and "c_sound" in model.attrs
-             and "plane_reference_m" in model.attrs and steering.dtype == np.complex128)
+    mirror = (model is not None and model.attrs.get("mesh_type") == "free_field"
+              and "c_sound" in model.attrs and steering.dtype == np.complex128
+              and (model.sources is not None or "plane_reference_m" in model.attrs))
     columns = max(1, _SRP_BLOCK_BYTES // (128 * count * bins))
 
     def matches(best):
@@ -1689,11 +1727,11 @@ def _stored_aliases(steering, method, model=None, band=None):
             right = b * a[ref, f]
             limit = tol * np.maximum(abs(left), abs(right))
             same = abs(left - right) <= limit
-            if plane and not same.all():
+            if mirror and not same.all():
                 shift = _mirror_shift(model, band, best, other[rows])
                 if shift is not None:
-                    shift -= shift[ref, :, f].T
-                    same |= abs(left - right * np.exp(1j * shift)) <= limit
+                    shift *= shift[ref, :, f].T.conj()
+                    same |= abs(left - right * shift) <= limit
             same &= (a[:, None, :] == 0) == (b == 0)
             keep[rows] = same.all(axis=(0, 2))
         return other[keep]
@@ -1734,7 +1772,7 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``"elevation_error"`` is the estimated elevation minus the true elevation [deg].
         ``"ambiguous"`` marks ties between distinct directions. This includes directions
         with indistinguishable relative microphone responses at the stored precision,
-        even if roundoff changes the score. For free-field plane waves, this includes
+        even if roundoff changes the score. For free-field sources, this includes
         rounding of equal path differences. SRP-PHAT compares phases only.
         ``"angle_bounds"`` gives the minimum and maximum great-circle errors [deg] among
         the tied directions, shape (S, 2). ``"elevation_bounds"`` gives the corresponding
