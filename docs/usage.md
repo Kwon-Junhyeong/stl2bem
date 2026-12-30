@@ -805,11 +805,12 @@ to storage precision at every selected frequency. In free space, two
 point sources reflected across the microphone plane have the same
 distance to each microphone. Their pressures can differ by a common
 factor at each frequency because the origin need not lie in that plane.
-The comparison accounts for rounding in these distances and in plane
-wave delays, including after a frequency join. SRP-PHAT compares relative
-phases. MUSIC also compares relative amplitudes. The reported
-scores and `score_gap` retain any rounding differences. These bounds
-do not estimate the effects of noise.
+Two plane waves can also give the same relative phases if the delays
+between microphones differ by whole cycles at every selected frequency.
+The comparison accounts for rounding in distances and delays, including
+after a frequency join. SRP-PHAT compares relative phases. MUSIC also
+compares relative amplitudes. The reported scores and `score_gap` retain
+any rounding differences. These bounds do not estimate the effects of noise.
 
 To check interpolation at the same elevation, keep every other direction
 and estimate the pressures at the six omitted azimuths. The input to
