@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._inputs import directions, frequencies, source_positions, unmasked
+from ._inputs import directions, frequencies, is_sequence, source_positions, unmasked
 from .comparison import _open, _pressure, _same, _warn_selected
 
 
@@ -29,8 +29,15 @@ def _channels(indices, rows, count):
     return indices.astype(np.intp, copy=False)
 
 
-def _selected(values, order, name):
-    rows = unmasked(values[order], name)
+def _selected(values, order, shape, name):
+    # Array conversion can discard masks inside a list of frequency vectors.
+    if is_sequence(values) and len(values) == shape[0]:
+        for i in order:
+            unmasked(values[i], name)
+    data = np.asanyarray(values)
+    if data.shape != shape or data.dtype.kind not in "iufc":
+        raise ValueError(f"{name} must be numeric with shape {shape}")
+    rows = unmasked(data[order], name)
     return np.asarray(rows, dtype=np.complex128)
 
 
@@ -133,19 +140,18 @@ def compare_recordings(model, spectra, *, freqs, doa=None, sources=None, channel
         if ref.ndim or ref.dtype.kind not in "iu" or not 0 <= ref < rows:
             raise ValueError("reference must be a zero-based model row")
         ref = int(ref)
-        x = np.ma.asarray(spectra)
-        if x.ndim != 3 or x.shape[1:] != (count, bins) or x.dtype.kind not in "iufc":
-            raise ValueError("expected numeric spectra of shape (channels, sources, frequencies)")
-        order = _channels(channels, rows, len(x))
-        y = _selected(x, order, "selected spectra")
+        if not is_sequence(spectra):
+            spectra = np.asanyarray(spectra)
+            if spectra.ndim != 3:
+                raise ValueError("spectra must have shape (channels, sources, frequencies)")
+        size = len(spectra)
+        order = _channels(channels, rows, size)
+        y = _selected(spectra, order, (size, count, bins), "spectra")
         if not np.isfinite(y).all():
             raise ValueError("non-finite spectrum in a selected channel")
         strong = abs(y) > floor
         if channel_response is not None:
-            gains = np.ma.asarray(channel_response)
-            if gains.shape != (len(x), bins) or gains.dtype.kind not in "iufc":
-                raise ValueError("channel_response must have shape (channels, frequencies)")
-            gains = _selected(gains, order, "selected channel responses")
+            gains = _selected(channel_response, order, (size, bins), "channel_response")
             if not np.isfinite(gains).all() or (gains == 0).any():
                 raise ValueError("selected channel responses must be finite and nonzero")
             active = y != 0

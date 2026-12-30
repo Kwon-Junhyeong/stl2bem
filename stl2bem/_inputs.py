@@ -1,6 +1,7 @@
 """Coordinate, frequency and material inputs to the acoustic solvers."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import operator
 from typing import NamedTuple
 
@@ -278,13 +279,18 @@ def element_arrays(verts, tris, centroids, normals, areas):
     return verts, tris, centroids, normals, areas
 
 
+def is_sequence(values):
+    return isinstance(values, Sequence) and not isinstance(
+        values, (str, bytes, bytearray, memoryview, range))
+
+
 def unmasked(values, name):
     """Check for missing entries before NumPy discards a mask during conversion."""
-    if isinstance(values, (list, tuple)):
+    if is_sequence(values):
         for item in values:
             unmasked(item, name)
     elif np.ma.is_masked(values):
-        raise ValueError(f"{name} contains masked values")
+        raise ValueError(f"masked values in {name}")
     return values.data if isinstance(values, np.ma.MaskedArray) else values
 
 
