@@ -394,10 +394,10 @@ This threshold is a heuristic. For a single precision input the CPU
 reassembles A from the original geometry in double precision. The incident
 fields and receiver rows keep their requested precision.
 
-For rigid plane waves, the GPU can also use the row formula above in
-double precision. This applies to direct receiver solves with at least
-1,024 elements, 1 to 32 CHIEF rows, at most 16 receivers and analytic or
-near integration with one or three dynamic quadrature points.
+For plane waves incident on a rigid body, the GPU can also use the row
+formula above in double precision. This applies to direct receiver solves
+with at least 1,024 elements, 1 to 32 CHIEF rows, at most 16 receivers
+and analytic or near integration with one or three dynamic quadrature points.
 
 Let T contain the receiver rows and W the computed rows of T A⁺. The GPU
 reassembles B in its original storage and checks both W A = T and A Z = Wᴴ.
