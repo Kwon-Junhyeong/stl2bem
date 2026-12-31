@@ -7,7 +7,7 @@ authors:
     given-names: "Junhyeong"
 version: 0.11.0
 doi: 10.5281/zenodo.24376763
-date-released: 2026-12-30
+date-released: 2026-12-31
 license: MIT
 repository-code: "https://github.com/Kwon-Junhyeong/stl2bem"
 keywords:
