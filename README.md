@@ -1,4 +1,4 @@
-<h1 align="center"><img src="docs/img/stl2bem.png" width="312" alt="stl2bem"></h1>
+<h1 align="center"><img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/img/stl2bem.png" width="312" alt="stl2bem"></h1>
 
 <p align="center">
   <a href="https://pypi.org/project/stl2bem/">PyPI</a>
@@ -13,19 +13,19 @@
 
 <p align="center">
   <span><a href="#install">Install</a>&nbsp;&nbsp;&nbsp;<a href="#quick-start">Quick start</a></span> &ensp;
-  <span><a href="#gallery">Gallery</a>&nbsp;&nbsp;&nbsp;<a href="#validation">Validation</a>&nbsp;&nbsp;&nbsp;<a href="docs/usage.md">Guide</a></span>
+  <span><a href="#gallery">Gallery</a>&nbsp;&nbsp;&nbsp;<a href="#validation">Validation</a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md">Guide</a></span>
 </p>
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px) and (prefers-reduced-motion: no-preference)" srcset="docs/art/impeller-small.gif">
-    <source media="(max-width: 650px)" srcset="docs/art/impeller-small.png">
-    <source media="(prefers-reduced-motion: no-preference)" srcset="docs/art/impeller.gif">
-    <img src="docs/art/impeller.png" width="896" alt="A fixed impeller, its surface mesh and the moving pressure maxima as the incident wave changes direction.">
+    <source media="(max-width: 650px) and (prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/impeller-small.gif">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/impeller-small.png">
+    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/impeller.gif">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/impeller.png" width="896" alt="A fixed impeller, its surface mesh and the moving pressure maxima as the incident wave changes direction.">
   </picture>
 </p>
 
-The impeller stays still. The orange marker shows the direction of the incoming plane wave. As it moves, the high-pressure regions move between blades. Violet and blue mark low pressure magnitude, while yellow and red mark high. [Explore the impeller](docs/impeller.md) or [check the solver against measurements](docs/validation.md#comparisons-with-measurements).
+The impeller stays still. The orange marker shows the direction of the incoming plane wave. As it moves, the high-pressure regions move between blades. Violet and blue mark low pressure magnitude, while yellow and red mark high. [Explore the impeller](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/impeller.md) or [check the solver against measurements](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/validation.md#comparisons-with-measurements).
 
 ## Install
 
@@ -35,11 +35,11 @@ With Python 3.10 or later, run
 python -m pip install stl2bem
 ```
 
-The default installation runs on the CPU. The ring above a rigid floor in the [gallery](docs/experiments.md#model-and-solver) requires 0.11.0 or later. See the [installation options](docs/usage.md#optional-packages) for STEP meshing, compiled CPU kernels, NVIDIA GPUs and SOFA export.
+The default installation runs on the CPU. The ring above a rigid floor in the [gallery](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/experiments.md#model-and-solver) requires 0.11.0 or later. See the [installation options](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#optional-packages) for STEP meshing, compiled CPU kernels, NVIDIA GPUs and SOFA export.
 
 ## Quick start
 
-Download [sensor.stl](examples/scenes/sensor.stl) into an empty folder. Run the following code there to write `sensor.h5`. The two rows in `points` give the coordinates of microphones A and B in millimetres. Each snaps to the nearest triangle centre.
+Download [sensor.stl](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/examples/scenes/sensor.stl) into an empty folder. Run the following code there to write `sensor.h5`. The two rows in `points` give the coordinates of microphones A and B in millimetres. Each snaps to the nearest triangle centre.
 
 ```python
 import numpy as np
@@ -66,7 +66,7 @@ i = difference.argmin()
 print(angles[i], round(difference[i], 2))
 ```
 
-The complex array has shape `(2, 72, 1)`, ordered by microphone, source azimuth and frequency. The second line prints `240 -5.45`. At that angle, the pressure level at B is **5.45 dB lower** than at A. [Compare all 72 directions](docs/sensor.md#direction-samples).
+The complex array has shape `(2, 72, 1)`, ordered by microphone, source azimuth and frequency. The second line prints `240 -5.45`. At that angle, the pressure level at B is **5.45 dB lower** than at A. [Compare all 72 directions](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/sensor.md#direction-samples).
 
 ## From geometry to sound pressure
 
@@ -74,14 +74,14 @@ The boundary element method (BEM) divides the surface into triangles. Solve for 
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px)" srcset="docs/art/geometry-small.png">
-    <img src="docs/art/geometry.png" width="896" alt="The same sensor housing as a solid, a triangular mesh and a map of pressure magnitude.">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/geometry-small.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/geometry.png" width="896" alt="The same sensor housing as a solid, a triangular mesh and a map of pressure magnitude.">
   </picture>
 </p>
 
 The raised fins and four recesses are part of the same sensor housing. At 2 kHz a plane wave arrives from the right. Orange marks surface pressure above the incident amplitude and grey marks pressure below it. The microphones in the quick start sample two triangles hidden at the bottoms of the recesses. A microphone away from the housing samples the surrounding field.
 
-[Prepare a STEP model](docs/usage.md#preparing-cad) or [inspect the housing](docs/sensor.md).
+[Prepare a STEP model](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#preparing-cad) or [inspect the housing](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/sensor.md).
 
 ## Gallery
 
@@ -90,17 +90,17 @@ Choose a shape to inspect the results and run the Python example. On the T1, tre
 The shaded previews interpolate surface values. The 3D viewer shows the original value on each triangle.
 
 <p align="center">
-  <a href="docs/t1.md"><picture><source media="(max-width: 650px)" srcset="docs/art/case-t1.png 1.6x"><source srcset="docs/art/case-t1.png 2.2x"><img width="427" src="docs/art/case-t1.png" alt="Booster T1. Explore how turning the head changes pressure."></picture></a>
-  <a href="docs/wells.md"><picture><source media="(max-width: 650px)" srcset="docs/art/case-wells.png 1.6x"><source srcset="docs/art/case-wells.png 2.2x"><img width="427" src="docs/art/case-wells.png" alt="Seven cavities. Explore resonance."></picture></a>
-  <a href="docs/sensor.md"><picture><source media="(max-width: 650px)" srcset="docs/art/case-sensor.png 1.6x"><source srcset="docs/art/case-sensor.png 2.2x"><img width="427" src="docs/art/case-sensor.png" alt="Sensor housing. Explore directivity."></picture></a>
-  <a href="docs/reflection.md"><picture><source media="(max-width: 650px)" srcset="docs/art/case-reflection.png 1.6x"><source srcset="docs/art/case-reflection.png 2.2x"><img width="427" src="docs/art/case-reflection.png" alt="Rigid floor. Explore reflection and point sources separately."></picture></a>
-  <a href="docs/knot.md"><picture><source media="(max-width: 650px)" srcset="docs/art/case-knot.png 1.6x"><source srcset="docs/art/case-knot.png 2.2x"><img width="427" src="docs/art/case-knot.png" alt="Trefoil. Explore boundary conditions."></picture></a>
-  <a href="docs/lattice.md"><picture><source media="(max-width: 650px)" srcset="docs/art/case-lattice.png 1.6x"><source srcset="docs/art/case-lattice.png 2.2x"><img width="427" src="docs/art/case-lattice.png" alt="Post array. Explore scattering."></picture></a>
-  <a href="docs/impeller.md"><picture><source media="(max-width: 650px)" srcset="docs/art/case-impeller.png 1.6x"><source srcset="docs/art/case-impeller.png 2.2x"><img width="427" src="docs/art/case-impeller.png" alt="Stationary impeller. Explore surface pressure."></picture></a>
-  <a href="docs/wing.md"><picture><source media="(max-width: 650px)" srcset="docs/art/case-wing.png 1.6x"><source srcset="docs/art/case-wing.png 2.2x"><img width="427" src="docs/art/case-wing.png" alt="Swept test wing. Explore frequency response."></picture></a>
+  <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/t1.md"><picture><source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-t1.png 1.6x"><source srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-t1.png 2.2x"><img width="427" src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-t1.png" alt="Booster T1. Explore how turning the head changes pressure."></picture></a>
+  <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/wells.md"><picture><source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-wells.png 1.6x"><source srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-wells.png 2.2x"><img width="427" src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-wells.png" alt="Seven cavities. Explore resonance."></picture></a>
+  <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/sensor.md"><picture><source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-sensor.png 1.6x"><source srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-sensor.png 2.2x"><img width="427" src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-sensor.png" alt="Sensor housing. Explore directivity."></picture></a>
+  <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/reflection.md"><picture><source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-reflection.png 1.6x"><source srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-reflection.png 2.2x"><img width="427" src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-reflection.png" alt="Rigid floor. Explore reflection and point sources separately."></picture></a>
+  <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/knot.md"><picture><source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-knot.png 1.6x"><source srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-knot.png 2.2x"><img width="427" src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-knot.png" alt="Trefoil. Explore boundary conditions."></picture></a>
+  <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/lattice.md"><picture><source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-lattice.png 1.6x"><source srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-lattice.png 2.2x"><img width="427" src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-lattice.png" alt="Post array. Explore scattering."></picture></a>
+  <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/impeller.md"><picture><source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-impeller.png 1.6x"><source srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-impeller.png 2.2x"><img width="427" src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-impeller.png" alt="Stationary impeller. Explore surface pressure."></picture></a>
+  <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/wing.md"><picture><source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-wing.png 1.6x"><source srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-wing.png 2.2x"><img width="427" src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/case-wing.png" alt="Swept test wing. Explore frequency response."></picture></a>
 </p>
 
-[Read the offline viewer guide](docs/interactive.md) or [explore ten more geometries](docs/library.md).
+[Read the offline viewer guide](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/interactive.md) or [explore ten more geometries](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/library.md).
 
 ## Scattering in air
 
@@ -108,16 +108,16 @@ A plane wave approaches three staggered rows of posts from the bottom of the ima
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px) and (prefers-reduced-motion: no-preference)" srcset="docs/art/posts-small.gif">
-    <source media="(max-width: 650px)" srcset="docs/art/posts-small.png">
-    <source media="(prefers-reduced-motion: no-preference)" srcset="docs/art/posts.gif">
-    <img src="docs/art/posts.png" width="896" alt="A staggered array of rigid posts and the pressure in a horizontal slice through the gaps.">
+    <source media="(max-width: 650px) and (prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/posts-small.gif">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/posts-small.png">
+    <source media="(prefers-reduced-motion: no-preference)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/posts.gif">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/posts.png" width="896" alt="A staggered array of rigid posts and the pressure in a horizontal slice through the gaps.">
   </picture>
 </p>
 
 The section cuts through the air near the middle of the posts. The dark discs mark the posts. Orange is positive and blue-grey is negative. Solid contours trace positive pressure and dashed contours trace negative pressure. Both include the incident and scattered waves.
 
-[Reproduce the horizontal slice](docs/lattice.md)
+[Reproduce the horizontal slice](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/lattice.md)
 
 ## Frequency response
 
@@ -125,14 +125,14 @@ Keep the swept wing and source direction fixed. At **680 Hz**, one wavelength is
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px)" srcset="docs/art/frequency-small.png">
-    <img src="docs/art/frequency.png" width="896" alt="At fixed phase, the pressure bands crossing a swept wing get closer from 680 to 2,750 Hz.">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/frequency-small.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/frequency.png" width="896" alt="At fixed phase, the pressure bands crossing a swept wing get closer from 680 to 2,750 Hz.">
   </picture>
 </p>
 
 Look along the leading edge as the bands get closer together. The wing is stationary. The wing and air share one instantaneous pressure scale. At 2,750 Hz, a positive band crosses the wing between two negative bands. Solid lines trace positive pressure in the air and dashed lines trace negative pressure.
 
-[Compare all three frequencies](docs/wing.md)
+[Compare all three frequencies](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/wing.md)
 
 ### From a spectrum to a pulse
 
@@ -140,12 +140,12 @@ Place a point source 180 mm from the centre of the ring in unbounded air. Compar
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px)" srcset="docs/art/pulse-small.png">
-    <img src="docs/art/pulse.png" width="896" alt="The pulse peaks at the near side first and at the far side 0.410 ms later.">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/pulse-small.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/pulse.png" width="896" alt="The pulse peaks at the near side first and at the far side 0.410 ms later.">
   </picture>
 </p>
 
-The largest positive peaks are **0.410 ms apart**. Time zero is the peak of the direct pulse at the centre. [Reconstruct the two traces](docs/reflection.md#a-pulse-across-the-ring) from complex pressure.
+The largest positive peaks are **0.410 ms apart**. Time zero is the peak of the direct pulse at the centre. [Reconstruct the two traces](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/reflection.md#a-pulse-across-the-ring) from complex pressure.
 
 ## Cavity resonance
 
@@ -153,14 +153,14 @@ Seven openings have the same width but different depths. A wave arrives from abo
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px)" srcset="docs/art/depth-small.png">
-    <img src="docs/art/depth.png" width="896" alt="The greatest response moves from the third well to the fourth and then the first.">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/depth-small.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/depth.png" width="896" alt="The greatest response moves from the third well to the fourth and then the first.">
   </picture>
 </p>
 
 At **660 Hz**, the strongest response is in the third well from the left, which is 120 mm deep. At **1,650 Hz**, it shifts to the first well, which is 40 mm deep. All three views use the same level scale relative to the incident wave.
 
-[Check the response near each floor](docs/wells.md)
+[Check the response near each floor](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/wells.md)
 
 ## Boundary conditions
 
@@ -168,27 +168,27 @@ Change the boundary without changing the shape. The left trefoil has rigid walls
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px)" srcset="docs/art/impedance-small.png">
-    <img src="docs/art/impedance.png" width="896" alt="Pressure magnitude on a rigid trefoil and a trefoil with a uniform normalized admittance of 0.65.">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/impedance-small.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/impedance.png" width="896" alt="Pressure magnitude on a rigid trefoil and a trefoil with a uniform normalized admittance of 0.65.">
   </picture>
 </p>
 
-The scale gives pressure magnitude relative to the incident wave. The high-pressure region on the upper loop shrinks. The magnitude still increases on some patches as the scattered wave changes. [Inspect the two solutions](docs/knot.md) or [assign different materials to surface regions](docs/usage.md#surface-materials).
+The scale gives pressure magnitude relative to the incident wave. The high-pressure region on the upper loop shrinks. The magnitude still increases on some patches as the scattered wave changes. [Inspect the two solutions](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/knot.md) or [assign different materials to surface regions](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#surface-materials).
 
 ## Performance
 
-**A gallery run on a laptop.** [The ring surface example](docs/reflection.md#reproduce-the-calculation) computed four fields at 4 kHz on 1,280 triangles in **25.7 s**. Peak process working set was **228 MiB**. This single CPU run with stl2bem 0.11.0 includes starting Python, building the mesh, two floor heights, two source ranges and writing the surface files. The air grids and pulse sweep are separate runs. [See the timing conditions](docs/validation.md#ring-surface-calculation).
+**A gallery run on a laptop.** [The ring surface example](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/reflection.md#reproduce-the-calculation) computed four fields at 4 kHz on 1,280 triangles in **25.7 s**. Peak process working set was **228 MiB**. This single CPU run with stl2bem 0.11.0 includes starting Python, building the mesh, two floor heights, two source ranges and writing the surface files. The air grids and pulse sweep are separate runs. [See the timing conditions](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/validation.md#ring-surface-calculation).
 
-The [rigid box benchmark](docs/validation.md#direct-solver-on-a-rigid-box) timed the single-precision direct solver in stl2bem 0.3.0 with eight microphones, 20 interior constraints and 6,840 directions. Each time is the mean of the runs at 800 Hz and 1,000 Hz, including assembly and output.
+The [rigid box benchmark](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/validation.md#direct-solver-on-a-rigid-box) timed the single-precision direct solver in stl2bem 0.3.0 with eight microphones, 20 interior constraints and 6,840 directions. Each time is the mean of the runs at 800 Hz and 1,000 Hz, including assembly and output.
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px)" srcset="docs/art/timing-small.png">
-    <img src="docs/art/timing.png" width="896" alt="With 10,800 triangles the CPU took 24 seconds per frequency and the GPU took 0.74 seconds.">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/timing-small.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/timing.png" width="896" alt="With 10,800 triangles the CPU took 24 seconds per frequency and the GPU took 0.74 seconds.">
   </picture>
 </p>
 
-The time axis is logarithmic. These are historical measurements for this box and hardware. [Compare full CPU runs on a vented housing](docs/validation.md#complete-microphone-tables) for a different workload.
+The time axis is logarithmic. These are historical measurements for this box and hardware. [Compare full CPU runs on a vented housing](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/validation.md#complete-microphone-tables) for a different workload.
 
 ## Validation
 
@@ -196,28 +196,28 @@ The time axis is logarithmic. These are historical measurements for this box and
 
 <p align="center">
   <picture>
-    <source media="(max-width: 650px)" srcset="docs/art/accuracy-small.png">
-    <img src="docs/art/accuracy.png" width="896" alt="Increasing the surface resolution from 320 to 1,280 triangles reduces the maximum error from 4 percent to under 1 percent.">
+    <source media="(max-width: 650px)" srcset="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/accuracy-small.png">
+    <img src="https://raw.githubusercontent.com/Kwon-Junhyeong/stl2bem/a24e82a76e928461dbe1a9c323efa62a27071431/docs/art/accuracy.png" width="896" alt="Increasing the surface resolution from 320 to 1,280 triangles reduces the maximum error from 4 percent to under 1 percent.">
   </picture>
 </p>
 
-The largest error across these frequencies falls from **4.00% to 0.99%** when the surface mesh goes from 320 to 1,280 triangles. [Run this comparison](docs/sphere.md) or [check convergence on your geometry](docs/usage.md#comparing-two-meshes).
+The largest error across these frequencies falls from **4.00% to 0.99%** when the surface mesh goes from 320 to 1,280 triangles. [Run this comparison](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/sphere.md) or [check convergence on your geometry](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#comparing-two-meshes).
 
 ## Documentation
 
-- [3D viewer guide](docs/interactive.md), [model library](docs/library.md) and [release notes](CHANGELOG.md)
-- [Input files and coordinate systems](docs/usage.md) and [pressure in the air](docs/usage.md#pressure-around-the-body)
-- [Boundary integral formulation](docs/method.md) and [numerical checks](docs/validation.md)
-- [Reflection from a rigid plane](docs/usage.md#reflection-from-a-rigid-plane) and [comparisons with recordings](docs/usage.md#comparing-a-table-with-recordings)
-- [Impulse responses](docs/usage.md#impulse-response) and [SOFA export](docs/usage.md#sofa-export)
-- [Contributing and running the tests](docs/usage.md#contributing)
+- [3D viewer guide](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/interactive.md), [model library](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/library.md) and [release notes](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/CHANGELOG.md)
+- [Input files and coordinate systems](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md) and [pressure in the air](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#pressure-around-the-body)
+- [Boundary integral formulation](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/method.md) and [numerical checks](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/validation.md)
+- [Reflection from a rigid plane](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#reflection-from-a-rigid-plane) and [comparisons with recordings](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#comparing-a-table-with-recordings)
+- [Impulse responses](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#impulse-response) and [SOFA export](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#sofa-export)
+- [Contributing and running the tests](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#contributing)
 
 ## Citation
 
 Kwon, J. *stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries.*
 [Zenodo](https://doi.org/10.5281/zenodo.24376763) lists the releases.
-See [CITATION.cff](CITATION.cff).
+See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/CITATION.cff).
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/LICENSE)
