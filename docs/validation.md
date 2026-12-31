@@ -21,6 +21,12 @@ To check the numbers without running the solver, download `scripts_logs_results.
 README. It lists the original measurement sources and the steps to reproduce the comparisons. The archive
 also covers edges and vertices, CHIEF points, point sources and resource estimates.
 
+### Frequency samples for FABIAN
+
+The [frequency samples](../examples/scenes/fabian.csv) list the processed measured and simulated left-ear levels at elevation 0° for the frontal direction, azimuth 0°, and the two lateral directions, 90° and 270°. Each direction has 32 samples at 100 Hz intervals. Levels are 20 times the base-ten logarithm of the transfer magnitude. The measured value at 1.6 kHz is 5.890 dB and the calculation gives 3.795 dB. The frontal direction is the reference axis and includes the largest absolute discrepancy among these three example traces.
+
+The 0.55 dB reported above summarizes differences over frequency bands, both ears and the full set of directions. A single spectrum uses a different sampling and aggregation. See the [validation dataset](https://doi.org/10.5281/zenodo.25097516) for the processed measurement comparison.
+
 ## Numerical checks and scale
 
 A comparison with an exact solution tests both the mesh and the solver.
@@ -58,31 +64,7 @@ peak and repeat with a finer wall mesh and port cross section.
 
 ## Gallery
 
-Each image links to the model or its source. The colours show the surface
-pressure magnitude for one plane wave. White marks the incident magnitude,
-orange a higher value and blue a lower one. Each shape shows one frequency.
-See the [usage guide](usage.md) for microphone responses over a frequency band.
-
-<p>
-  <a href="https://github.com/BoosterRobotics/booster_assets/tree/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1"><img src="img/gallery/t1.png" width="160" alt="Booster T1"></a>
-  <a href="https://doi.org/10.18154/RWTH-2020-11307"><img src="img/gallery/kemar.png" width="160" alt="KEMAR mannequin"></a>
-  <a href="../examples/devices/speaker.stl"><img src="img/gallery/speaker.png" width="160" alt="Smart speaker"></a>
-  <a href="../examples/array/housing.stl"><img src="img/gallery/housing.png" width="160" alt="Ported housing"></a>
-  <a href="../examples/gallery/models/boat.stl"><img src="img/gallery/boat.png" width="160" alt="Boat"></a>
-  <a href="../examples/gallery/models/bell.stl"><img src="img/gallery/bell.png" width="160" alt="Bell"></a>
-  <a href="../examples/gallery/models/mug.stl"><img src="img/gallery/mug.png" width="160" alt="Mug"></a>
-  <a href="../examples/gallery/models/bottle.stl"><img src="img/gallery/bottle.png" width="160" alt="Bottle"></a>
-  <a href="../examples/gallery/models/pipe.stl"><img src="img/gallery/pipe.png" width="160" alt="Pipe"></a>
-  <a href="../examples/gallery/models/star.stl"><img src="img/gallery/star.png" width="160" alt="Star"></a>
-</p>
-
-The T1 images use an upper-body mesh adapted from [Booster Robotics](https://github.com/BoosterRobotics/booster_assets/tree/12a97516f57469078707afb587a5f84c1cb110d1/robots/T1) ([BSD-3-Clause](https://github.com/BoosterRobotics/booster_assets/blob/12a97516f57469078707afb587a5f84c1cb110d1/LICENSE)).
-The mannequin shows simulated pressure on the KEMAR model by [H. Braren and J. Fels](https://doi.org/10.18154/RWTH-2020-11307)
-([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
-
-The KEMAR image uses 2 kHz. The mug, bottle and pipe use 2.5 kHz, the T1
-and boat 3 kHz, and the speaker, bell and star 4 kHz. The housing uses
-8 kHz on a mesh refined from 944 to 3,776 triangles.
+[Open the eight worked studies](../README.md#gallery) for pressure plots, geometry and reproduction commands. The [model library](library.md) lists ten earlier calculations. The cavities below use their own geometry.
 
 ### Cavity resonances
 
@@ -340,6 +322,10 @@ at or above 0.022 throughout the band.
 
 ## Performance
 
+### Ring surface calculation
+
+One Windows run of [ring.py](../examples/scenes/ring.py) in surface mode took 25.7 s, with a peak process working set of 228 MiB. Python 3.11 used stl2bem 0.11.0 on an Intel Core i5-1335U with the BLAS and Numba thread limits set to four. The parent process timed the child from launch to exit and sampled the operating system's peak working set counter. The three solves cover two floor gaps and two point sources on a 1,280-triangle ring. This observation includes startup and file output. It excludes plotting and field grids.
+
 ### Complete microphone tables
 
 The housing in [the array example](../examples/array) has 944 triangles and
@@ -358,7 +344,7 @@ wheel and the development build that introduced geometry reuse in 0.10.0.
 | 0 to 2,000 Hz | 31.25 Hz | 65 | 9.57 s | 5.45 s |
 
 Both versions returned identical stored complex pressures in these runs.
-Use the [quick start](../README.md#quick-start) with `backend="numpy"` for
+Use the [four-microphone example](usage.md#four-microphones-on-a-housing) with `backend="numpy"` for
 the first row. For the second, set `freqs=np.fft.rfftfreq(512, 1 / 16000)[:65]`
 and choose a new output file.
 
@@ -561,7 +547,7 @@ head and torso that took 39–55.
 
 #### Mixed precision GMRES
 
-The 0.8.0 comparison used a [housing](../examples/array/housing.stl) with
+The 0.8.0 comparison used a housing ([download STL](../examples/array/housing.stl)) with
 944 triangles and [four surface microphones](../examples/array/mics.csv).
 At 725, 780.5 and 800 Hz,
 each microphone received 12 plane waves at each of three elevations
