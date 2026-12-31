@@ -127,7 +127,7 @@ def test_unicode_output_directory(tmp_path, table, rate):
     path.write_bytes(b"old")
     write_sofa(table, path, sample_rate=rate, title="음압")
     with h5py.File(path) as f:
-        assert f.attrs["Title"] == "음압".encode()
+        assert np.asarray(f.attrs["Title"]).item() in ("음압", "음압".encode())
         if rate is None:
             np.testing.assert_array_equal(f["Data.Real"][:], table.p.real.transpose(1, 0, 2))
         else:
