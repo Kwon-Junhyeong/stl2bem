@@ -9,6 +9,42 @@ from stl2bem import (Table, compare_tables, direction_grid, join_frequencies, lo
 from stl2bem.analysis import doa_error, free_field
 
 
+@pytest.mark.parametrize("method", ["srp-phat", "music"])
+def test_separated_directions(method):
+    grid = direction_grid([0, 5, 90, 180], [0])
+    p = np.array([[1., 1., 1., 1.], [1., np.exp(.01j), 1j, -1.]])
+    model = Table(p[:, :, None], grid, np.array([1000.]), np.zeros((2, 3)))
+    truth = model.select(doa=[0])
+    base = doa_error(truth, model, method=method)
+    err = doa_error(truth, model, method=method, min_separation=90)
+    for key in base:
+        np.testing.assert_array_equal(base[key], err[key])
+    np.testing.assert_array_equal(err["alternative"], grid[2:3])
+    np.testing.assert_allclose(err["separation"], 90)
+    assert err["score_gap"][0] == pytest.approx(1.)
+    near = doa_error(truth, model, method=method, min_separation=5)
+    np.testing.assert_array_equal(near["alternative"], grid[1:2])
+    assert 0 < near["score_gap"][0] < err["score_gap"][0]
+    if method == "srp-phat":
+        assert near["score_gap"][0] == pytest.approx(1 - np.cos(.01))
+    part = model.select(doa=[0, 1])
+    missing = doa_error(truth, part, method=method, min_separation=10)
+    for key in ("separation", "alternative", "score_gap"):
+        assert np.isnan(missing[key]).all()
+    model.p[:, -1] = model.p[:, 0]
+    tie = doa_error(truth, model, method=method, min_separation=180)
+    assert tie["ambiguous"][0]
+    np.testing.assert_allclose(tie["separation"], 180.)
+    assert tie["score_gap"][0] == 0.
+
+
+@pytest.mark.parametrize("angle", [0, 181, True, np.nan, [60]])
+def test_invalid_separation(angle):
+    model = Table(np.ones((2, 1, 1)), np.eye(3)[:1], np.ones(1), np.zeros((2, 3)))
+    with pytest.raises(ValueError, match="min_separation"):
+        doa_error(model, model, min_separation=angle)
+
+
 def test_angles_and_channel_order(tmp_path):
     path = tmp_path / "array.h5"
     doa = direction_grid([0, 37, 270], [-90, 0, 23, 89.99, 90])
@@ -279,6 +315,23 @@ def test_ambiguous_rounded_ranges(tmp_path, elevations):
         t.response(1000, 2, distance=2.1)
 
 
+@pytest.mark.parametrize("first", [False, True])
+def test_join_keeps_requested_point_source_ranges(first):
+    grid = direction_grid(np.arange(0, 360, 45))
+    base = Table(None, grid, np.arange(4) * 500., np.array([[.05, 0., 0.]]))
+    radius = float(np.float32(.1))
+    model = free_field(base, source_distance=radius)
+    lo = model.select(freqs=slice(2))
+    hi = model.select(freqs=slice(2, None))
+    (hi if first else lo).attrs.pop("explicit_ranges")
+    joined = join_frequencies(lo, hi)
+    for table in (model, joined, joined.select(doa=[0, 1])):
+        with pytest.raises(ValueError, match="absent"):
+            table.azimuth_rms(distance=.1)
+    np.testing.assert_allclose(joined.azimuth_rms(distance=radius),
+                               model.azimuth_rms(distance=radius))
+
+
 def test_level_and_duplicate_frequencies():
     p = np.array([[[0, 1j, 1j]], [[1j, 3+4j, 3+4j]]])
     t = Table(p, direction_grid(0), np.array([0, 500, 500]), np.zeros((2, 3)))
@@ -317,6 +370,49 @@ def test_point_source_amplitude_and_odd_length():
         table.impulse_response(sample_rate=800)
 
 
+@pytest.mark.parametrize("distance", [None, 2.])
+def test_wrapped_direct_arrival(distance):
+    grid = Table(None, direction_grid([90, 0, 180]), np.arange(0, 2001, 500),
+                 np.array([[0., 0., 0.], [.42875, 0., 0.]]))
+    table = free_field(grid, source_distance=distance)
+    message = r"microphone 2 from source 2 .*-1\.25 ms.*smaller frequency spacing"
+    with pytest.warns(UserWarning, match=message) as notices:
+        time, h = table.impulse_response(sample_rate=16000)
+    assert len(notices) == 1
+    np.testing.assert_allclose(time[np.argmax(abs(h[1, 1:]), axis=-1)], [.00075, -.00075])
+    actual = np.fft.rfft(np.fft.ifftshift(h, axes=-1))
+    np.testing.assert_allclose(actual[..., :5], table.p, atol=1e-15)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        table.select(doa=0).impulse_response(sample_rate=16000)
+
+
+def test_direct_delay_reference_and_period_boundary():
+    grid = Table(None, direction_grid([90, 90]), np.arange(0, 2001, 500),
+                 np.array([[.48, 0., 0.]]))
+    table = free_field(grid, source_distance=[2., .14], c=300)
+    with pytest.warns(UserWarning, match=r"source 2 .*1\.2 ms"):
+        table.impulse_response(sample_rate=15500)
+    plane = free_field(grid, doa=direction_grid([0, 180]), c=480)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        plane.select(doa=0).impulse_response(sample_rate=16000)
+    with pytest.warns(UserWarning, match="source 2"):
+        plane.impulse_response(sample_rate=16000)
+
+
+def test_reflected_arrival_outside_period():
+    grid = Table(None, direction_grid(0, 90), np.arange(0, 2001, 500), np.array([[0., 0., .12]]))
+    table = free_field(grid, c=350)
+    table.attrs["rigid_plane_z"] = -.15
+    with pytest.warns(UserWarning, match=r"plane reflection.*1\.2 ms"):
+        table.impulse_response(sample_rate=16000)
+    table.attrs["rigid_plane_z"] = -.05
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        table.impulse_response(sample_rate=16000)
+
+
 def test_taper_and_zero_padding():
     p = np.array([[[1, 2j, 1 + 2j, -3j, 4 + 2j]]], dtype=np.complex64)
     t = Table(p.copy(), direction_grid(0), np.arange(0, 501, 125), np.zeros((1, 3)))
@@ -333,7 +429,8 @@ def test_taper_and_zero_padding():
 @pytest.mark.parametrize("freqs", [[0], [5, 10], [0, 0], [0, 5, 5], [0, 10, 5], [0, 5, 15]])
 def test_impulse_response_grid(freqs):
     t = Table(np.ones((1, 1, len(freqs))), direction_grid(0), np.array(freqs), np.zeros((1, 3)))
-    with pytest.raises(ValueError, match="frequencies"):
+    message = "frequencies" if 0 in freqs else "frequencies starting at 0 Hz.*join_frequencies"
+    with pytest.raises(ValueError, match=message):
         t.impulse_response(sample_rate=40)
 
 
@@ -434,7 +531,61 @@ def test_rational_fit_guards():
         table.interpolate_frequencies(4., rational_order=2)
 
 
-def test_frequency_checks(monkeypatch):
+def test_rational_spline_continuity(monkeypatch):
+    from stl2bem import analysis
+
+    f = np.array([300., 310., 322., 340., 353., 360., 375., 390.])
+    phase = np.arange(1, 7).reshape(2, 3, 1)
+    p = np.exp(.013j * phase * f) + phase / (f - 347 - 4j)
+    table = Table(p, direction_grid([0, 30, 60]), f, np.zeros((2, 3)))
+    targets = np.r_[f, np.nextafter(f[1:], -np.inf), np.nextafter(f[:-1], np.inf)]
+    fit = table.interpolate_frequencies(targets, rational_order=2)
+    assert np.max(abs(fit.p[:, :, -7:] - p[:, :, :-1])) > .01
+    options = dict(rational_order=2, spline_residual=True)
+    full = table.interpolate_frequencies(targets, **options)
+    monkeypatch.setattr(analysis, "_FIT_BLOCK_BYTES", 1)
+    split = table.interpolate_frequencies(targets, **options)
+    for result in (full, split):
+        np.testing.assert_array_equal(result.p[:, :, :8], p)
+        np.testing.assert_allclose(result.p[:, :, 8:15], p[:, :, 1:], atol=1e-11, rtol=0)
+        np.testing.assert_allclose(result.p[:, :, 15:], p[:, :, :-1], atol=1e-11, rtol=0)
+        assert result.attrs["frequency_spline_residual"]
+    assert "frequency_spline_residual" not in fit.attrs
+
+
+def test_frequency_fit_after_azimuth_interpolation():
+    grid = direction_grid(np.arange(0., 360., 45.))
+    base = Table(None, grid, np.arange(10) * 100., np.array([[.05, .02, 0.]]))
+    fit = free_field(base).interpolate_frequencies([50., 150.], rational_order=2,
+                                                   spline_residual=True)
+    result = fit.interpolate_azimuths([10., 80.])
+    assert result.attrs["frequency_spline_residual"]
+    assert result.attrs["frequency_rational_order"] == 2
+
+
+def test_rational_comparison_options():
+    f = np.arange(8.)
+    table = Table((1 / (f - 4.5))[None, None], direction_grid(0), f, np.zeros((1, 3)))
+    for bad in (1, "yes", None):
+        with pytest.raises(ValueError, match="spline_residual"):
+            table.interpolate_frequencies(2.5, rational_order=1, spline_residual=bad)
+        with pytest.raises(ValueError, match="spline_residual"):
+            table.suggest_frequency_checks(2.5, count=1, spline_residual=bad)
+    with pytest.raises(ValueError, match="vanishes"):
+        table.interpolate_frequencies(4.5, rational_order=1, spline_residual=True)
+    with pytest.raises(ValueError, match="rational_order"):
+        table.interpolate_frequencies(2.5, spline_residual=True)
+    with pytest.raises(ValueError, match="rational_order"):
+        table.suggest_frequency_checks(2.5, count=1, compare_order=2)
+    for bad in (0, True, 1, 1.5):
+        with pytest.raises(ValueError, match="compare_order"):
+            table.suggest_frequency_checks(2.5, count=1, rational_order=1, compare_order=bad)
+    with pytest.raises(ValueError, match="at least 9"):
+        table.suggest_frequency_checks(2.5, count=1, rational_order=2, compare_order=5)
+
+
+@pytest.mark.parametrize("order, other, correct", [(3, None, False), (2, 3, True), (1, 2, False)])
+def test_frequency_checks(monkeypatch, order, other, correct):
     import stl2bem.analysis as analysis
 
     rng = np.random.default_rng(7)
@@ -444,19 +595,21 @@ def test_frequency_checks(monkeypatch):
     table = Table(p[..., 0] + 1j * p[..., 1], doa, f, np.zeros((2, 3)))
     choices = np.arange(0., 201., 5.)
     targets = np.setdiff1d(choices, f)
-    high = table.interpolate_frequencies(targets, rational_order=3)
-    low = table.interpolate_frequencies(targets, rational_order=2)
+    ref = table.interpolate_frequencies(targets, rational_order=order, spline_residual=correct)
+    alt = table.interpolate_frequencies(targets, rational_order=other or order - 1,
+                                        spline_residual=correct)
     for scales in [(1., .1, 1.), (1., 10., .1), (.1, 20., 30.)]:
         scores = dict.fromkeys(targets, 0.)
-        for row in compare_tables(low, high):
+        for row in compare_tables(alt, ref):
             hz = row["frequency_hz"]
             scores[hz] = max(scores[hz], row["relative_pct"] / scales[0],
                              row["level_db_p95"] / scales[1], row["phase_deg_p95"] / scales[2])
         expected = []
         for hz in sorted(scores, key=scores.get, reverse=True):
-            if all(abs(hz - other) >= 25 for other in expected):
+            if all(abs(hz - kept) >= 25 for kept in expected):
                 expected.append(hz)
-        kwargs = dict(rational_order=3, count=4, min_spacing=25, scales=scales)
+        kwargs = dict(rational_order=order, compare_order=other, spline_residual=correct,
+                      count=4, min_spacing=25, scales=scales)
         result = table.suggest_frequency_checks(np.r_[choices[::-1], choices], **kwargs)
         np.testing.assert_array_equal(result, expected[:4])
     monkeypatch.setattr(analysis, "_FIT_BLOCK_BYTES", 1)
@@ -464,7 +617,7 @@ def test_frequency_checks(monkeypatch):
     assert table.suggest_frequency_checks(f, **kwargs).size == 0
     np.testing.assert_array_equal(table.suggest_frequency_checks(95, **kwargs), [95.])
     with pytest.raises(ValueError, match="original samples"):
-        high.suggest_frequency_checks(targets, **kwargs)
+        ref.suggest_frequency_checks(targets, **kwargs)
 
 
 def test_spline_frequency_checks():

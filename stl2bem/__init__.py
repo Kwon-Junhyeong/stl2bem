@@ -10,6 +10,7 @@ from .chief import chief_points, points_inside
 from .comparison import compare_tables, join_frequencies
 from .panels import (ReceiverProjection, auto_panel_targets, load_mic_positions, map_to_elements,
                      project_to_surface, receiver_projections, surface_receivers)
+from .recordings import compare_recordings
 from .refinement import RefinementResult, refine_frequencies
 from .report import write_csv
 from .simulation import MicrophonePlacement, inspect_microphones, simulate
@@ -17,13 +18,13 @@ from .step import mesh_from_step
 from .stl_io import Mesh, build_mesh, mesh_from_arrays, read_stl, write_stl
 from .vented import simulate_vented
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
     "refine_frequencies", "RefinementResult",
     "MicrophonePlacement", "inspect_microphones",
     "simulate", "simulate_vented", "TimeLimitReached", "FrequencyLimitReached",
-    "load_table", "compare_tables",
+    "load_table", "compare_tables", "compare_recordings",
     "join_frequencies", "evaluate_directions", "write_csv", "Table", "direction_grid",
     "build_mesh", "mesh_from_step", "mesh_from_arrays", "read_stl", "write_stl", "Mesh",
     "chief_points", "points_inside",

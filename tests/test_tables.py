@@ -6,7 +6,7 @@ import pytest
 
 import stl2bem as bem
 from stl2bem import mesh_from_arrays, solve_table
-from stl2bem.analysis import _music, angle_between, doa_error, free_field, load_table
+from stl2bem.analysis import _music, angle_between, doa_error, free_field, load_table, summarize
 from stl2bem.shapes import box, icosphere
 
 
@@ -17,6 +17,57 @@ def table(tmp_path):
     grid, _, _ = bem.spherical_doa_grid(12, 3)
     bem.write_free_field(xyz, grid, [0, 500, 1000, 1500], path, verbose=False)
     return path
+
+
+@pytest.mark.parametrize("name", ["verts", "tris", "centroids", "normals", "areas",
+                                   "material_ids", "panel_indices", "normalized_admittance",
+                                   "receiver_elements"])
+def test_missing_boundary_data(tmp_path, name):
+    mesh = mesh_from_arrays(*icosphere(.05, 0))
+    args = {key: getattr(mesh, key) for key in ("verts", "tris", "centroids", "normals", "areas")}
+    if name == "receiver_elements":
+        args.update(receivers=mesh.centroids[:1], receiver_elements=[0])
+    else:
+        args["panel_indices"] = [0]
+    if name == "material_ids":
+        args.update(material_ids=np.ones(len(mesh.tris), int), impedance=880., rho=1.2)
+    if name == "normalized_admittance":
+        args[name] = .1
+    data = np.ma.array(args[name], mask=False)
+    data.mask.flat[0] = True
+    args[name] = data
+    path = tmp_path / "missing.h5"
+    with pytest.raises(ValueError, match="masked"):
+        solve_table(**args, freqs=[500, 1000], doa_grid=[[1., 0., 0.]], out_h5_path=path,
+                    backend="numpy", precision="double", use_chief=False, verbose=False)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("name", ["receivers", "doa", "freqs"])
+def test_missing_indices(table, name):
+    missing = np.ma.array([0, 1], mask=[False, True])
+    model = load_table(table)
+    with pytest.raises(ValueError, match="masked"):
+        model.select(**{name: missing})
+    if name == "receivers":
+        with pytest.raises(ValueError, match="masked"):
+            load_table(table, receivers=missing)
+        with pytest.raises(ValueError, match="masked"):
+            load_table(table, elevations=missing)
+    selected = model.select(**{name: np.ma.array([0, 1], mask=False)})
+    np.testing.assert_array_equal(selected.p, model.select(**{name: [0, 1]}).p)
+
+
+def test_missing_pressure_csv(tmp_path, table):
+    model = load_table(table)
+    model.p = np.ma.array(model.p, mask=False)
+    model.p[1, 0, 0] = np.ma.masked
+    target = tmp_path / "pressure.csv"
+    with pytest.raises(ValueError, match="masked"):
+        bem.write_csv(model, target)
+    assert not target.exists()
+    model.p[1, 0, 0] = 0.
+    assert bem.write_csv(model, target) == model.p.size
 
 
 def test_receiver_coordinate_names(table):
@@ -202,12 +253,12 @@ def test_srp_tied_directions(table):
     np.testing.assert_array_equal(result["estimate"], model.doa[[0, 1, 0]])
     np.testing.assert_array_equal(result["ambiguous"], [True, False, True])
     np.testing.assert_allclose(result["angle_bounds"], [[0, 150], [0, 0], [0, 150]], atol=1e-5)
+    assert "mean signed" in summarize(result)
+    assert "signed" not in summarize(result, "angle")
 
 
 @pytest.mark.parametrize("method", ["srp-phat", "music"])
 def test_mirror_directions(table, method):
-    from stl2bem.analysis import summarize
-
     source = load_table(table)
     source.positions[:, 2] = .036
     grid = bem.direction_grid([0., 90., 180.], [-45., 0., 45.])
@@ -222,12 +273,337 @@ def test_mirror_directions(table, method):
                                    atol=1e-9)
         expected = [0, 0, -90] if order == 1 else [90, 0, 0]
         np.testing.assert_allclose(result["elevation_error"], expected, atol=1e-9)
-        assert "2 of 3 with tied directions" in summarize(result)
+        summary = summarize(result)
+        assert "mean great-circle error 30.00 deg" in summary and "signed" not in summary
+        assert "2 of 3 with tied directions" in summary
+        assert f"mean signed {np.mean(expected):+.2f}" in summarize(result, "elevation_error")
     other = free_field(source, doa=grid)
     other.p[0] *= np.exp(1j * np.linspace(0., .001, len(grid)))[:, None]
     result = doa_error(other, other, method=method, search="full")
     assert not result["ambiguous"].any()
     np.testing.assert_allclose(result["angle_bounds"], 0, atol=1e-9)
+
+
+@pytest.mark.parametrize("method", ["srp-phat", "music"])
+def test_stored_mirror_directions(tmp_path, method):
+    grid = bem.direction_grid(np.arange(0., 360., 10.), [-43., 43.])
+    freqs = np.arange(1, 17) * 500.
+    pos = np.array([[23, 11, 10], [-21, 11, 10], [24, -13, 10], [-20, -13, 10]]) * .001
+    for dz in (0., 1.e-8, 1.e-6):
+        path = tmp_path / f"array-{dz}.h5"
+        pos[2, 2] = .01 + dz
+        bem.write_free_field(pos, grid, freqs, path, verbose=False)
+        t = load_table(path)
+        out = doa_error(t, t, method=method, search="full")
+        if dz == 0.:
+            assert out["ambiguous"].all()
+            np.testing.assert_allclose(out["angle_bounds"][:, 0], 0., atol=1.e-9)
+            np.testing.assert_allclose(out["angle_bounds"][:, 1], 86., atol=1.e-9)
+        else:
+            from stl2bem.analysis import _stored_aliases
+            aliases = _stored_aliases(t.p, method)
+            assert all(not aliases(i).size for i in range(len(grid)))
+            # A small phase change can still leave the summed SRP score tied.
+            if dz == 1.e-6 or method == "music":
+                assert not out["ambiguous"].any()
+
+
+@pytest.mark.parametrize("height, step, count, offset", [
+    (1.35, 100., 20, .001), (-350., 100., 20, .001), (1.2, 1000., 8, .0001),
+])
+def test_mirror_directions_with_shifted_origin(height, step, count, offset):
+    from stl2bem.analysis import azimuth_ring
+
+    pos = np.array([[-23, -11, 0], [23, -11, 0], [23, 11, 0], [-23, 11, 0]]) * .001
+    pos[:, 2] = height
+    grid = np.vstack([azimuth_ring(32, 53), azimuth_ring(32, -53)])
+    freq = np.arange(1, count + 1) * step
+    base = bem.Table(np.empty((4, 64, count)), grid, freq, pos)
+    model = free_field(base, doa=grid)
+    truth = free_field(model, doa=azimuth_ring(32, 53 - offset))
+    result = doa_error(truth, model, method="music", search="full", min_separation=45.)
+    assert result["ambiguous"].all()
+    np.testing.assert_allclose(result["angle_bounds"][:, 0], offset, atol=1e-8)
+    np.testing.assert_allclose(result["angle_bounds"][:, 1], 106 - offset, atol=1e-8)
+    pos = pos.copy()
+    pos[1, 2] += 1.e-7
+    tilted = free_field(model, positions=pos, doa=grid)
+    result = doa_error(tilted, tilted, method="music", search="full")
+    assert not result["ambiguous"].any()
+
+
+@pytest.mark.parametrize("scale", [.0625, .125, .25])
+def test_mirror_directions_on_inclined_plane(scale):
+    from stl2bem.analysis import azimuth_ring
+
+    pos = scale * np.array([[-1, -1, -1], [1, -1, -1], [1, 1, 1], [-1, 1, 1]])
+    pos += [.5, 1.25, -.75]
+    ring = azimuth_ring(8, 53)
+    # The microphones lie in y - z = 2. Reflection exchanges y and z.
+    grid = np.vstack([ring, ring[:, [0, 2, 1]]])
+    freq = np.arange(1, 9) * 3000.
+    base = bem.Table(np.empty((4, 16, 8)), grid, freq, pos)
+    model = free_field(base, doa=grid)
+    truth = free_field(model, doa=azimuth_ring(8, 52.9999))
+    result = doa_error(truth, model, method="music", search="full", min_separation=5.)
+    assert result["ambiguous"].all()
+    np.testing.assert_allclose(result["angle_bounds"][:, 0], .0001, atol=1e-8)
+    np.testing.assert_allclose(result["angle_bounds"][:, 1], angle_between(truth.doa, grid[8:]),
+                               atol=1e-8)
+
+
+def test_rotated_mirror_pair():
+    from scipy.spatial.transform import Rotation
+    from stl2bem.analysis import azimuth_ring
+
+    rot = Rotation.from_euler("xyz", [24, -31, 53], degrees=True).as_matrix()
+    pos = np.array([[-.09, -.04, 0.], [.09, -.04, 0.], [.09, .04, 0.], [-.09, .04, 0.]])
+    pos = pos @ rot + 1.25
+    ring = azimuth_ring(16, 53)
+    grid = np.vstack([ring, azimuth_ring(16, -53)]) @ rot
+    freq = np.arange(1, 9) * 3000.
+    base = bem.Table(np.empty((4, 32, 8)), grid, freq, pos)
+    model = free_field(base)
+    truth = free_field(model, doa=azimuth_ring(16, 52.9999) @ rot)
+    result = doa_error(truth, model, method="music", search="full")
+    assert result["ambiguous"].all()
+    np.testing.assert_allclose(result["angle_bounds"][:, 1], 105.9999, atol=1e-8)
+    subset = [3, 1, 2]
+    selected = model.select(receivers=subset).interpolate_frequencies(freq)
+    result = doa_error(truth.select(receivers=subset), selected, method="music", search="full")
+    assert result["ambiguous"].all()
+    # The same geometry cannot explain a measured change in one channel.
+    model.p[1, 16:, 3] *= np.exp(1.e-9j)
+    result = doa_error(truth, model, method="music", search="full")
+    assert not result["ambiguous"].any()
+
+
+@pytest.mark.parametrize("name", ["freqs", "doa", "positions", "source_distance", "c"])
+def test_missing_free_field_coordinates(table, name):
+    t = load_table(table)
+    args = dict(source_distance=5., c=343.)
+    if name in args:
+        args[name] = np.ma.array(args[name], mask=True)
+    else:
+        setattr(t, name, np.ma.array(getattr(t, name), mask=True))
+    with pytest.raises(ValueError, match="masked"):
+        free_field(t, **args)
+
+
+@pytest.mark.parametrize("method", ["music", "srp-phat"])
+def test_masked_steering_data(table, method):
+    truth = load_table(table)
+    model = free_field(truth)
+    expected = doa_error(truth, model, method=method, search="full")
+    for t in (model, truth):
+        for name in ("p", "freqs", "doa", "positions"):
+            setattr(t, name, np.ma.array(getattr(t, name), mask=False))
+    result = doa_error(truth, model, method=method, search="full")
+    np.testing.assert_array_equal(result["angle"], expected["angle"])
+    model.p[0, 0, 1] = np.ma.masked
+    with pytest.raises(ValueError, match="masked"):
+        doa_error(truth, model, method=method, search="full")
+
+
+@pytest.mark.parametrize("split", ["common", "mixed"])
+def test_joined_mirror_directions(split):
+    from scipy.spatial.transform import Rotation
+    from stl2bem.analysis import azimuth_ring
+
+    rot = Rotation.from_euler("xyz", [11, -39, 42], degrees=True).as_matrix()
+    pos = np.array([[-.035, -.014, 3], [.035, -.014, 3], [.035, .014, 3], [-.035, .014, 3]]) @ rot
+    grid = np.vstack([azimuth_ring(12, 47), azimuth_ring(12, -47)]) @ rot
+    f = np.arange(1, 17) * 500.
+    base = bem.Table(np.empty((4, 24, 16)), grid, f, pos)
+    m = free_field(base)
+    x = free_field(base, doa=azimuth_ring(12, 46.9999) @ rot)
+    high = m
+    if split == "mixed":
+        high = free_field(base, positions=pos[::-1]).select(receivers=slice(None, None, -1))
+    joined = bem.join_frequencies(high.select(freqs=slice(1, None, 2)),
+                                  m.select(freqs=slice(None, None, 2)))
+    np.testing.assert_array_equal(joined.p[:, :, 1::2], high.p[:, :, 1::2])
+    for model in (joined, joined.interpolate_frequencies(f)):
+        result = doa_error(x, model, method="music", search="full")
+        assert result["ambiguous"].all()
+        np.testing.assert_allclose(result["angle_bounds"][:, 1], 93.9999, atol=1e-8)
+    joined.p[1, 12:, 3] *= np.exp(1.e-9j)
+    assert not doa_error(x, joined, method="music")["ambiguous"].any()
+
+
+def test_selected_array_angular_reference():
+    from scipy.spatial.transform import Rotation
+    from stl2bem.analysis import azimuth_ring
+
+    rot = Rotation.from_euler("xyz", [28, -47, 12], degrees=True).as_matrix().T
+    pos = np.array([[-.023, -.011, 0], [.023, -.011, 0], [.023, .011, 0], [-.023, .011, 0]])
+    pos = pos @ rot + [.4, -.2, 1.2]
+    f = np.arange(1, 9) * 1000.
+    grid = bem.direction_grid(np.arange(0., 360., 45.), np.arange(-90., 91., 30.))
+    base = bem.Table(np.empty((5, len(grid), 8)), grid, f, np.vstack(([0., 0., 0.], pos)))
+    train = free_field(base).select(receivers=[1, 2, 3, 4])
+    d = np.vstack([azimuth_ring(1, 53), azimuth_ring(1, -53)]) @ rot
+    m = train.interpolate_directions(np.degrees(np.arctan2(d[:, 1], d[:, 0])),
+                                     np.degrees(np.arcsin(d[:, 2])))
+    x = free_field(train, doa=azimuth_ring(1, 52.9999) @ rot)
+    result = doa_error(x, m, method="music", search="full")
+    np.testing.assert_allclose(result["angle_bounds"], [[.0001, 105.9999]], atol=1e-8)
+
+
+@pytest.mark.parametrize("offset", [1.e-6, -1.e-3])
+def test_point_source_mirror(offset):
+    pos = np.array([[-.023, -.011, .5], [.023, -.011, .5], [.023, .011, .5], [-.023, .011, .5]])
+    f = np.arange(1, 9) * 1000.
+    base = bem.Table(np.ones((4, 1, len(f))), np.array([[1., 0., 0.]]), f, pos)
+    # The first two sources are at (.75, 0, 1) and (.75, 0, 0).
+    m = free_field(base, doa=[[.6, 0, .8], [1, 0, 0], [0, 1, 0]], source_distance=[1.25, .75, .75])
+    s = np.array([.75 + offset, 0., 1.])
+    x = free_field(base, doa=[s / np.linalg.norm(s)], source_distance=np.linalg.norm(s))
+    result = doa_error(x, m, method="music", search="full", min_separation=45.)
+    assert result["ambiguous"][0]
+    np.testing.assert_allclose(result["angle_bounds"][0], angle_between(x.doa, m.doa[:2]))
+    moved = pos.copy()
+    moved[0, 2] += 1.e-7
+    shifted = free_field(m, positions=moved)
+    assert not doa_error(x, shifted, method="music")["ambiguous"][0]
+    m.p[2, 0, 3] *= np.exp(1.e-9j)
+    assert not doa_error(x, m, method="music")["ambiguous"][0]
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_free_field_after_band_join(tmp_path, saved):
+    from scipy.spatial.transform import Rotation
+    from stl2bem.analysis import azimuth_ring
+
+    rot = Rotation.from_euler("xyz", [11, -39, 42], degrees=True).as_matrix()
+    pos = np.array([[-.035, -.014, 3], [.035, -.014, 3], [.035, .014, 3], [-.035, .014, 3]]) @ rot
+    grid = np.vstack([azimuth_ring(12, 47), azimuth_ring(12, -47)]) @ rot
+    f = 3000. + np.arange(16) * 10.
+    if saved:
+        path = tmp_path / "array.h5"
+        bem.write_free_field(pos, grid, f, path, verbose=False)
+        low = load_table(path)
+    else:
+        low = free_field(bem.Table(np.empty((4, 24, 16)), grid, f, pos)).select(receivers=[1, 2, 3])
+    high = free_field(low, positions=low.positions)
+    joined = bem.join_frequencies(low.select(freqs=slice(8)), high.select(freqs=slice(8, None)))
+    if not saved:
+        joined = joined.interpolate_frequencies(f[1:] - 5.)
+    x = free_field(joined, doa=azimuth_ring(12, 46.9999) @ rot)
+    result = doa_error(x, free_field(joined), method="music", search="full")
+    assert result["ambiguous"].all()
+    np.testing.assert_allclose(result["angle_bounds"][:, 1], 93.9999, atol=1e-8)
+
+
+def test_azimuth_ring_inputs():
+    from stl2bem.analysis import azimuth_ring
+
+    for n, angle in [(np.ma.masked, 0.), (3, np.ma.array(30., mask=True)), (4, np.nan),
+                     (0, 0.), (2.5, 0.)]:
+        with pytest.raises(ValueError):
+            azimuth_ring(n, angle)
+    grid = azimuth_ring(np.int64(12), np.ma.array(30., mask=False))
+    np.testing.assert_allclose(grid, bem.direction_grid(np.arange(0, 360, 30), [30.]), atol=1.e-15)
+
+
+@pytest.mark.parametrize("ring", [True, False])
+def test_proportional_point_source_distances(ring):
+    if ring:
+        # Every microphone is equally far from a given source on the ring axis.
+        c = np.array([.3, .2, .8])
+        pos = c + .0625 * np.array([[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]])
+        src = c + np.array([[0., 0., .5], [0., 0., -.9], [.9, 0., 0.]])
+        f = np.arange(1, 17) * 500.
+        offset = [1.e-3, 0., 0.]
+    else:
+        # The second distance is twice the first. Each difference spans whole cycles.
+        r = np.arange(6., 11.) / 8
+        y = np.sqrt(r**2 - (r**2 - .75)**2) * [1, -1, 1, -1, 1]
+        pos = np.column_stack([r**2, y, np.zeros(5)])
+        src = np.array([[.75, 0., 0.], [-.75, 0., 0.], [0., .75, 0.]])
+        f = np.arange(1, 5) * 2744.
+        offset = [0., 1.e-5, 0.]
+
+    def field(s):
+        d = s / np.linalg.norm(s, axis=1)[:, None]
+        return free_field(bem.Table(np.ones((len(pos), len(s), len(f))), d, f, pos, sources=s))
+
+    m = field(src)
+    x = field(src[:1] + offset)
+    result = doa_error(x, m, method="music", search="full")
+    assert result["ambiguous"][0]
+    np.testing.assert_allclose(result["angle_bounds"][0], angle_between(x.doa, m.doa[:2]))
+    m.p[0, 1, 0] *= 1. + 1.e-8
+    assert not doa_error(x, m, method="music", search="full")["ambiguous"][0]
+    if not ring:
+        f[-1] += 5.
+        assert not doa_error(field(src[:1] + offset), field(src), method="music")["ambiguous"][0]
+        f[-1] -= 5.
+    pos[0, 0] += 1.e-5
+    assert not doa_error(field(src[:1] + offset), field(src), method="music")["ambiguous"][0]
+
+
+def test_nearby_point_sources():
+    pos = np.array([[.4, 0, 1.7], [.423, -.011, 1.7], [.423, .011, 1.7], [.377, .011, 1.7]])
+    f = np.arange(1, 17) * 500.
+    base = bem.Table(np.ones((4, 1, len(f))), np.array([[1., 0., 0.]]), f, pos)
+
+    def field(s):
+        r = np.linalg.norm(s, axis=1)
+        return free_field(base, doa=s / r[:, None], source_distance=r)
+
+    m = field(np.array([[.4, 0, 1.71], [.4, 0, 1.69], [0., 1., 0.]]))
+    x = field(np.array([[.4001, 0, 1.71], [.400001, 0, 1.71]]))
+    for method in ("music", "srp-phat"):
+        assert doa_error(x, m, method=method, search="full")["ambiguous"].all()
+    m.p[2, 0, 3] *= 1. + 1.e-9
+    assert not doa_error(x, m, method="music")["ambiguous"].any()
+
+
+@pytest.mark.parametrize("step, fundamental", [(.08575, 2000.), (.0625, 2744.)])
+def test_array_spacing_alias(step, fundamental):
+    pos = np.zeros((8, 3))
+    pos[:, 0] = np.arange(len(pos)) * step
+    f = np.arange(1., 5.) * fundamental
+    grid = np.array([[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.]])
+    angles = np.array([.01, .02, .05, .1, .25])
+    # Opposite endfire directions differ by whole cycles at every microphone.
+    def estimate(positions, hz):
+        base = bem.Table(np.ones((8, 3, 4)), grid, hz, positions)
+        model = free_field(base)
+        truth = free_field(base, doa=bem.direction_grid(angles))
+        return doa_error(truth, model, method="music", search="full", min_separation=45.)
+
+    result = estimate(pos, f)
+    assert result["ambiguous"].all()
+    np.testing.assert_allclose(result["angle_bounds"][:, 0], angles, atol=1e-9)
+    np.testing.assert_allclose(result["angle_bounds"][:, 1], 180. - angles, atol=1e-9)
+    shifted = pos.copy()
+    shifted[-1, 0] += .0001
+    assert not estimate(shifted, f)["ambiguous"].any()
+    f[-1] += 5.
+    assert not estimate(pos, f)["ambiguous"].any()
+
+
+def test_mirror_directions_after_frequency_join(tmp_path):
+    grid = bem.direction_grid(np.arange(0., 360., 45.), [-43., 43.])
+    freqs = np.arange(1, 17) * 500.
+    pos = np.array([[23, 11, 10], [-21, 11, 10], [24, -13, 10], [-20, -13, 10]]) * .001
+    path = tmp_path / "steering.h5"
+    bem.write_free_field(pos, grid, freqs, path, verbose=False)
+    t = load_table(path)
+    promoted = t.interpolate_frequencies(freqs)
+    combined = bem.join_frequencies(t.select(freqs=slice(8)), promoted.select(freqs=slice(8, None)))
+    for model in (free_field(t), promoted, combined):
+        assert doa_error(t, model, method="music")["ambiguous"].all()
+
+
+def test_doa_frequency_mismatch(table):
+    t = load_table(table)
+    model = free_field(t)
+    model.freqs = model.freqs + .001
+    with pytest.raises(ValueError, match="same receivers and frequencies"):
+        doa_error(t, model)
 
 
 def test_tied_pole_and_repeated_sources(table):
@@ -970,6 +1346,61 @@ def test_resume_continues_an_interrupted_table(tmp_path):
     with pytest.raises(ValueError, match="frequencies"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas,
                     [300.0, 500.0, 700.0 * (1 + 1e-7)], doa, cut, resume=True, **kw)
+
+
+@pytest.mark.parametrize("r, d, n", [(3, 32760, 2), (5, 30001, 3), (4, 65000, 1),
+                                   (31, 5, 4), (2, 65537, 3)])
+def test_pressure_storage(tmp_path, r, d, n):
+    from stl2bem._table_io import pressure_bytes
+
+    grid = bem.direction_grid(360 * np.arange(d) / d, [0.])
+    path = tmp_path / "field.h5"
+    bem.write_free_field(np.zeros((r, 3)), grid, np.arange(n), path, verbose=False)
+    with h5py.File(path) as f:
+        p = f["p"]
+        assert p.id.get_storage_size() == pressure_bytes(r, d, n)
+        if p.chunks:
+            assert p.chunks[2] == 1
+            assert np.prod(p.chunks) * p.dtype.itemsize <= 512 * 1024
+        if (r, d) == (3, 32760):
+            assert p.id.get_storage_size() == p.nbytes
+
+
+@pytest.mark.parametrize("point", [False, True])
+def test_free_field_blocks(point, tmp_path, monkeypatch):
+    from stl2bem import bem_core
+    from stl2bem.kernels import point_sources
+
+    d = 16385
+    directions = bem.direction_grid(np.arange(d) * (360. / d), [0.])
+    microphones = np.array([[0., 0., 0.], [.01, .01, 0.], [.05, 0., .02], [0., .01, 0.]])
+    if not point:
+        microphones += [1.2, -.8, .25]
+    sources = directions * np.geomspace(.1, 1e6, d)[:, None] if point else None
+    frequencies = np.r_[0., 31.25, np.linspace(90., 24000., 15)]
+    path = tmp_path / "field.h5"
+    block_size = []
+    fill = bem_core._free_field_spectrum
+
+    def measure(block, *args):
+        block_size.append(block.nbytes)
+        fill(block, *args)
+
+    monkeypatch.setattr(bem_core, "_free_field_spectrum", measure)
+    bem.write_free_field(microphones, directions, frequencies, path, verbose=False,
+                         freq_chunk=100, sources=sources)
+    assert max(block_size) <= 8 * 1024 ** 2
+    assert sum(block_size) == d * len(microphones) * len(frequencies) * 16
+    stored = load_table(path)
+    result = free_field(stored)
+    for i, f in enumerate(frequencies):
+        k = 2 * np.pi * f / 343.
+        if point:
+            exact = point_sources(k, sources, microphones, np.complex128, np)
+        else:
+            exact = np.exp(1j * k * (microphones @ directions.T))
+        np.testing.assert_allclose(stored.p[:, :, i], exact, atol=1e-7, rtol=1e-7)
+        np.testing.assert_allclose(result.p[:, :, i], exact, atol=1e-12, rtol=1e-12)
 
 
 def test_frequency_chunks_resume(tmp_path):

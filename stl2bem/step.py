@@ -6,7 +6,7 @@ from threading import Lock
 
 import numpy as np
 
-from ._inputs import TriangleLimitError, positive_count
+from ._inputs import TriangleLimitError, positive_count, unmasked
 from .stl_io import Mesh, _check_disjoint, mesh_from_arrays
 
 
@@ -22,8 +22,63 @@ def _near_pairs(bounds, tol):
             yield j, i
 
 
-def _check_solids(model, solids, bounds, tol):
+def _bounds(model, solids):
+    boxes = np.asarray([model.occ.getBoundingBox(*solid) for solid in solids])
+    if not np.isfinite(boxes).all() or (boxes[:, :3] > boxes[:, 3:]).any():
+        raise ValueError("invalid STEP solid bounds")
+    return boxes
+
+
+def _fuse_faces(model, solids, contacts):
+    """Join face contacts only. A volume split or assigned twice indicates overlap."""
+    from scipy.cluster.hierarchy import DisjointSet
+
+    indices = sorted({i for pair in contacts for i in pair})
+    selected = [solids[i] for i in indices]
+    occ = model.occ
+    try:
+        fragments, owners = occ.fragment(selected[:1], selected[1:])
+        occ.synchronize()
+    except Exception:
+        raise ValueError("could not resolve STEP solid contacts") from None
+    if (len(owners) != len(selected) or len(set(fragments)) != len(selected)
+            or any(len(parts) != 1 or parts[0][0] != 3 for parts in owners)
+            or {parts[0] for parts in owners} != set(fragments)):
+        raise ValueError("STEP solids overlap or could not be separated into distinct volumes")
+
+    # Splitting at the original faces makes even a partial contact a common CAD face.
+    faces = {i: set(model.getBoundary(parts, oriented=False))
+             for i, parts in zip(indices, owners)}
+    groups = DisjointSet(range(len(solids)))
+    for i, j in contacts:
+        if not faces[i].intersection(faces[j]):
+            raise ValueError(f"STEP solids {solids[i][1]} and {solids[j][1]} do not share "
+                             "a face. Leave a gap at point and edge contacts.")
+        groups.merge(i, j)
+    # CAD tolerances can collapse an additional gap during fragmentation.
+    shared = {}
+    expected = set(contacts)
+    for j in indices:
+        for face in faces[j]:
+            i = shared.setdefault(face, j)
+            if i != j and (i, j) not in expected:
+                raise ValueError("STEP fusion closed a gap between separate parts")
+    try:
+        occ.fuse(fragments[:1], fragments[1:])
+        occ.synchronize()
+    except Exception:
+        raise ValueError("could not fuse the touching STEP solids") from None
+    result = model.getEntities(3)
+    if len(result) != groups.n_subsets:
+        raise ValueError("could not join the shared STEP faces")
+    return result
+
+
+def _check_solids(model, solids, bounds, tol, *, fuse=False):
     """Check distances between solid volumes, including complete containment."""
+    contacts = []
+    # STEP rotations round the coordinates of coincident faces independently.
+    roundoff = 512 * np.finfo(float).eps * np.abs(bounds).max()
     for i, j in _near_pairs(bounds, tol):
         label = f"STEP solids {solids[i][1]} and {solids[j][1]}"
         try:
@@ -32,9 +87,12 @@ def _check_solids(model, solids, bounds, tol):
             raise ValueError(f"could not measure the gap between {label}") from None
         if not np.isfinite(gap) or gap < 0:
             raise ValueError(f"could not measure the gap between {label}")
-        if gap <= tol:
+        if fuse and gap <= roundoff:
+            contacts.append((i, j))
+        elif gap <= tol:
             raise ValueError(f"{label} touch or overlap. Fuse the parts in CAD or leave "
                              "a gap between them.")
+    return contacts
 
 
 def _check_gaps(model, solids, bounds, tol, vertices, used):
@@ -75,7 +133,7 @@ def _refine_circles(mesh, circles, segments):
             mesh.setTransfiniteCurve(tag, segments + 1)
 
 
-def _surface(gmsh, path, size, limit, segments):
+def _surface(gmsh, path, size, limit, segments, fuse_touching):
     """Generate first-order triangles in millimetres and map node tags to vertex indices."""
     gmsh.option.setNumber("General.Terminal", 0)
     gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
@@ -89,16 +147,22 @@ def _surface(gmsh, path, size, limit, segments):
     solids = model.getEntities(3)
     if not solids:
         raise ValueError("expected at least one closed STEP solid")
-    if len(solids) > 1:
-        bounds = np.asarray([model.occ.getBoundingBox(*solid) for solid in solids])
-        if not np.isfinite(bounds).all() or (bounds[:, :3] > bounds[:, 3:]).any():
-            raise ValueError("invalid STEP solid bounds")
-        tol = max(gmsh.option.getNumber("Geometry.Tolerance"),
-                  64 * np.finfo(float).eps * np.abs(bounds).max())
-        _check_solids(model, solids, bounds, tol)
-    faces = model.getBoundary(solids, oriented=False)
+    n_input = len(solids)
+    faces = model.getBoundary(solids, combined=False, oriented=False)
     if not faces or set(faces) != set(model.getEntities(2)):
         raise ValueError("all STEP surfaces must belong to closed solids")
+    if n_input > 1:
+        bounds = _bounds(model, solids)
+        tol = max(gmsh.option.getNumber("Geometry.Tolerance"),
+                  64 * np.finfo(float).eps * np.abs(bounds).max())
+        contacts = _check_solids(model, solids, bounds, tol, fuse=fuse_touching)
+        if contacts:
+            solids = _fuse_faces(model, solids, contacts)
+            bounds = _bounds(model, solids)
+            _check_solids(model, solids, bounds, tol)
+            faces = model.getBoundary(solids, oriented=False)
+            if not faces or set(faces) != set(model.getEntities(2)):
+                raise ValueError("fused STEP model contains unbound surfaces")
     circles = _circles(model) if segments is not None else []
     if limit is not None:
         if circles and 2 * len(circles) * segments > 3 * limit:
@@ -138,17 +202,18 @@ def _surface(gmsh, path, size, limit, segments):
     vertices = xyz.reshape(-1, 3)[rows]
     if len(solids) > 1:
         _check_gaps(model, solids, bounds, tol, vertices, used)
-    return vertices, indices.reshape(-1, 3), len(solids), len(circles)
+    return vertices, indices.reshape(-1, 3), n_input, len(solids), len(circles)
 
 
 def mesh_from_step(path, *, target_edge, units="mm", max_triangles=None, verbose=False,
-                   recenter="none", exterior_only=False, min_circle_segments=None) -> Mesh:
+                   recenter="none", exterior_only=False, min_circle_segments=None,
+                   fuse_touching=False) -> Mesh:
     """Triangulate one or more closed STEP solids with Gmsh.
 
     Parameters
     ----------
     path : str or Path
-        STEP file containing mutually disjoint solids. The file gives the geometry unit.
+        STEP file containing closed solids. The file gives the geometry unit.
     target_edge : float
         Target edge length in `units`. Individual edges can be longer.
     units : {"mm", "cm", "m"}
@@ -165,20 +230,28 @@ def mesh_from_step(path, *, target_edge, units="mm", max_triangles=None, verbose
     min_circle_segments : int, optional
         Minimum number of segments around each complete circle represented by one CAD
         edge. The minimum is three. Partial arcs keep their original sizing.
+    fuse_touching : bool
+        Join rigid parts that share a face, including partial face contacts, before
+        meshing. Overlaps and point or edge contacts are rejected. By default the
+        solids must be disjoint. Gaps below CAD tolerance may be indistinguishable
+        from contact. The STEP file is left unchanged.
 
     Returns
     -------
     Mesh
         Surface in metres. The number of input solids is in `mesh.info["n_solids"]`.
+        When joining parts, `mesh.info["n_solids_after_fusion"]` gives the resulting count.
         The maximum edge length and origin shift in metres
         are stored in `mesh.info["edge_max_m"]` and `mesh.info["origin_shift"]`.
     """
+    if not isinstance(fuse_touching, (bool, np.bool_)):
+        raise ValueError("fuse_touching must be a boolean")
     if recenter not in ("none", "bbox", "centroid"):
         raise ValueError("recenter must be 'none', 'bbox' or 'centroid'")
     if units not in ("mm", "cm", "m"):
         raise ValueError("units must be 'mm', 'cm' or 'm'")
     scale = {"mm": 0.001, "cm": 0.01, "m": 1.0}[units]
-    edge = np.asarray(target_edge)
+    edge = np.asarray(unmasked(target_edge, "target_edge"))
     if edge.ndim or edge.dtype.kind not in "iuf" or not np.isfinite(edge) or edge <= 0:
         raise ValueError("target_edge must be positive and finite")
     if max_triangles is not None:
@@ -200,8 +273,9 @@ def mesh_from_step(path, *, target_edge, units="mm", max_triangles=None, verbose
             raise RuntimeError("Finish the active Gmsh session before calling mesh_from_step.")
         gmsh.initialize([], readConfigFiles=False, interruptible=False)
         try:
-            vertices, triangles, n_solids, n_circles = _surface(
-                gmsh, path, float(edge) * scale * 1000, max_triangles, min_circle_segments)
+            vertices, triangles, n_solids, n_output, n_circles = _surface(
+                gmsh, path, float(edge) * scale * 1000, max_triangles, min_circle_segments,
+                fuse_touching)
         finally:
             gmsh.finalize()
 
@@ -210,12 +284,25 @@ def mesh_from_step(path, *, target_edge, units="mm", max_triangles=None, verbose
     info = mesh.info
     if info["open_edges"] or not info["winding_consistent"]:
         raise ValueError("the STEP mesh must be closed with consistent triangle orientations")
+    if n_output < n_solids and not exterior_only:
+        # A gap can now lie within a single solid, beyond the pairwise CAD checks.
+        faces = mesh.verts[mesh.tris]
+        tol = 64 * np.finfo(float).eps * np.abs(faces).max()
+        try:
+            _check_disjoint(faces, faces, tol, tris=mesh.tris)
+        except ValueError as exc:
+            raise ValueError("triangles touch or cross after STEP fusion. "
+                             "Reduce target_edge to resolve the gap.") from exc
+    if fuse_touching:
+        info["n_solids_after_fusion"] = n_output
     info.update(units=units, scale_to_m=scale, target_edge_m=float(edge) * scale, n_solids=n_solids)
     if min_circle_segments is not None:
         info.update(min_circle_segments=min_circle_segments, n_circles=n_circles)
     if verbose:
         print(f"{len(mesh.tris)} triangles, target edge {edge:g} {units}, "
               f"longest edge {info['edge_max_m'] / scale:.4g} {units}")
+        if fuse_touching:
+            print(f"STEP solids: {n_solids} before fusion, {n_output} after")
         if min_circle_segments is not None:
             print(f"Closed CAD circles: {n_circles}, at least {min_circle_segments} segments each")
     return mesh

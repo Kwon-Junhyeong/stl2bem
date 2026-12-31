@@ -149,13 +149,36 @@ def incident_columns(n, rows, receivers, itemsize, budget_mb, limit, incidence, 
     return int(max(1, min(limit, budget // per_direction)))
 
 
+def _band_workspace(n, quad, budget_mb, solves):
+    """Return the matrix count and total bytes for cached CPU band assembly."""
+    from importlib.util import find_spec
+
+    n = positive_count(n, "n_elem")
+    if n > 1_000_000:
+        raise ValueError("cpu_band_threads supports up to 1000000 elements")
+    if find_spec(__package__ + "._native_band") is None:
+        # Two static terms and two values per point, in blocks of 32 rows.
+        # Allow one cache line for the header when planning without the extension.
+        geometry = 64 + 16 * (1 + quad) * n * 32 * ((n + 31) // 32)
+    else:
+        from ._band import _extension
+        geometry = _extension().required(n, quad)
+    matrix = 16 * n * n
+    slots = min(4, solves, (int(budget_mb * 2**20) - geometry) // matrix)
+    if not geometry or slots < 1:
+        minimum = math.ceil((geometry + matrix) / 2**20)
+        raise ValueError("Insufficient budget_mb for the band geometry and one matrix. "
+                         f"Try {minimum} MiB or omit cpu_band_threads.")
+    return slots, geometry + slots * matrix
+
+
 def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8, tile=1024,
                   gpu=True, adjoint=None, formulation="chief", budget_mb=256.0, n_free=0,
                   incidence="plane", solver="direct", ka_max=None, tol=1e-5, maxiter=1000,
                   krylov="lsqr", iterations=None, integration="analytic", dyn_quad=1, *,
                   nearfield_nnz=None, check_pressure=False, mixed=False, correction_nnz=None,
                   gpu_multiprocessors=None, double_coordinates=False, reuse_adjoint=False,
-                  frequency_workers=1):
+                  frequency_workers=1, cpu_band_threads=None, max_frequencies=None):
     """Rough peak memory, solve time and file size of `solve_table`.
 
     Parameters
@@ -223,6 +246,13 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     frequency_workers : int, optional
         Maximum simultaneous CPU factorizations. Memory includes the extra
         matrices. Times refer to one worker.
+    cpu_band_threads : int or None, optional
+        Estimate C++ assembly with 1 to 64 threads for a direct solve with
+        ``gpu=False``, ``itemsize=16`` and one frequency worker. The time estimate
+        assumes the default CPU assembly.
+    max_frequencies : int, optional
+        Limit the number of solves when estimating CPU matrix storage.
+        Time and file size refer to the full grid.
     reuse_adjoint : bool, optional
         Include previous receiver solutions. Times assume independent solves.
     check_pressure : bool
@@ -252,38 +282,19 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
         for possible corrections. The time estimate excludes these extra products.
         With ``reuse_adjoint``, ``history_capacity`` gives the maximum number of
         past frequencies retained and ``history_bytes`` includes prediction workspace.
+        With ``cpu_band_threads``, ``band_slots`` gives the matrix count and
+        ``band_bytes`` includes these matrices and the cached geometry. Without
+        the extension, the estimate allows 64 bytes for the geometry header.
 
     Notes
     -----
-    Memory of the direct solver in bytes, in single precision (double precision doubles the
-    single-precision arrays), with B = min(doa_chunk, D) directions at a time and M = N + n_chief
-    rows. Per receiver `solve_table` frees the factorization before it evaluates the directions, so
-    the peak is the larger of the two phases; per direction both are held together.
+    The direct solver estimate accounts for matrix assembly, factorization and
+    evaluation. Solves per receiver can release the factors before evaluating
+    directions. Small temporaries are omitted. Timing estimates depend on the
+    hardware and the numerical libraries.
 
-    GPU: 0.7 GB for the context, the libraries and the workspace of the solver, plus
-
-    - per receiver, the larger of the matrix phase (the system matrix 8 M N, factorized in place,
-      the QR workspace and the receiver rows 16 R N) and
-      the direction phase (W, 8 R M, and a block of incident fields with their temporaries,
-      ``PLANE_FIELD_BYTES`` N B or the point-source block and coordinates);
-    - per direction, the matrix, the QR workspace, the right-hand sides 24 M B, the receiver rows
-      8 R N and the point-source fields.
-
-    The CPU estimate includes 0.5 GB of overhead and 8 R D bytes for one frequency.
-    For a few CHIEF rows the CPU factors the N by N matrix in place and
-    stores the extra rows and a small Cholesky factor separately. The estimate
-    allows for rebuilding the full matrix for pivoted QR. Other CHIEF solves
-    reserve 16 M N + 16 N^2 bytes for the matrix and its Gram matrix.
-    Conversion from single precision uses at most 64 temporary columns.
-    A square system uses in-place LU. Burton-Miller assembly includes
-    temporary storage for CPU row tiles or GPU quadrature and diagonal entries.
-
-    Small temporaries are not counted. The time per frequency is that of the assembly and the
-    factorization plus a part per direction: a product of N terms per receiver when solving per
-    receiver, a solve when solving per direction. Point sources add their fields and, once per
-    table, the check that no source lies inside the body. The constants of the time were fitted to
-    timing runs on one machine, and other machines scale accordingly; the runs and the accuracy of
-    the estimate are given in docs/validation.md, "Accuracy of the resource estimate".
+    See "Memory and time" in docs/method.md and "Accuracy of the resource
+    estimate" in docs/validation.md.
     """
     budget_mb = workspace_mb(budget_mb)
     if integration not in ("analytic", "near", "centroid"):
@@ -295,10 +306,23 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
     (N, R, D, n_chief, n_freq, n_free, doa_chunk, dyn_quad, itemsize, correction_nnz) = (
         int(v) if isinstance(v, np.integer) else v for v in counts)
     frequency_workers = positive_count(frequency_workers, "frequency_workers")
+    solves = n_freq - n_free
+    if max_frequencies is not None:
+        solves = min(solves, positive_count(max_frequencies, "max_frequencies"))
+    if cpu_band_threads is not None:
+        threads = positive_count(cpu_band_threads, "cpu_band_threads")
+        if (threads > 64 or frequency_workers != 1 or gpu or itemsize != 16 or mixed
+                or solver != "direct" or formulation != "chief" or incidence != "plane"
+                or integration == "centroid" or dyn_quad not in (1, 3)):
+            raise ValueError("cpu_band_threads requires 1 to 64 threads, one frequency worker, "
+                             "a direct CPU solve in double precision for plane waves on a "
+                             "rigid body, CHIEF or CBIE and analytic or near integration "
+                             "with 1 or 3 points.")
     if frequency_workers > 1 and (gpu or itemsize != 16 or mixed or solver != "direct"
                                   or formulation != "chief" or incidence != "plane"):
         raise ValueError("frequency_workers > 1 requires direct CPU solves for "
-                         "rigid plane waves in double precision")
+                         "plane waves on a rigid body in double precision "
+                         "with formulation='chief'")
     wide = double_coordinates and itemsize == 8
     extra = 0
     if wide:
@@ -506,11 +530,16 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
             peak = max(setup, mat + rhs + scale * rec + 32 * fields)
         # The first factorization initializes the shared geometry. Each
         # outstanding solve holds a separate matrix and factor workspace.
-        concurrent = max(1, min(frequency_workers, n_freq - n_free - 1))
+        concurrent = max(1, min(frequency_workers, solves - 1))
         peak += (concurrent - 1) * max(setup, mat)
         mem = 0.5e9 + peak + 8 * R * D
         per_freq = 4.9e-11 * N ** 2.89 + (9e-9 * N * D if adjoint else 3.6e-10 * N ** 1.75 * D)
-    if not gpu and n_freq - n_free > 1 and integration == "analytic":
+    if cpu_band_threads is not None:
+        slots, band_bytes = 0, 0
+        if solves > 0:
+            slots, band_bytes = _band_workspace(N, int(dyn_quad), budget_mb, solves)
+            extra += band_bytes
+    elif not gpu and solves > 1 and integration == "analytic":
         from .kernels import _boundary_bytes
 
         extra += _boundary_bytes(N, dyn_quad, 8 if wide else itemsize // 2, budget_mb)
@@ -530,6 +559,8 @@ def estimate_cost(n_elem, n_chief, n_doa, n_freq, n_panel, doa_chunk, itemsize=8
             "file_mb": R * D * n_freq * 8 / 1024 ** 2, "adjoint": bool(adjoint)}
     if incidence == "point":
         cost["source_check_seconds"] = once
+    if cpu_band_threads is not None:
+        cost.update(band_slots=slots, band_bytes=band_bytes)
     if cost["memory_gb"] > double_memory:
         cost["double_memory_gb"] = double_memory
     return cost
@@ -553,9 +584,8 @@ def _inside_check_seconds(N, D, gpu):
 def iterations_estimate(ka: float, tol: float = 1e-5) -> float:
     """Rough number of LSQR iterations of one solve with the near-field preconditioner.
 
-    The count is 12 + 3 ka at ``tol = 1e-5`` and proportional to log(1 / tol). It is a guide only:
-    a sphere needs about half, and bodies with thin walls need several times more (docs/method.md,
-    "Iterative solver").
+    The estimate is 12 + 3 ka at ``tol = 1e-5`` and scales with log(1 / tol).
+    See "Iterative solver" in docs/method.md.
 
     Parameters
     ----------
@@ -577,37 +607,10 @@ def _estimate_iterative(N, n_chief, D, n_freq, R, doa_chunk, itemsize, gpu, adjo
                         gpu_multiprocessors=None):
     """Memory and time of ``solve_table(solver="iterative")``, for `estimate_cost`.
 
-    Memory in bytes, with M = N + n_chief rows, K columns per solve (a block of receivers
-    or directions chosen as in `solve_table`) and s = 1 in single
-    and 2 in double precision:
-
-    - Krylov vectors and products: 16 (3 M + 5 N) K + 16 s (M + N + R) K. GMRES adds
-      16 N K (min(restart, maxiter) + 1) for its basis and 16 N K for the current
-      conjugated vectors. Each block uses its own restart length;
-    - GPU workspace: the larger of the partial sums and the paired LSQR block.
-      Partial sums take 8 s times the pass width (16 or 17) times max(M, 3 * 10^5);
-      on the CPU, tiles of rows of `budget_mb`;
-    - per receiver, the receiver rows and W = t A^+: 8 s R (N + M);
-    - per receiver, one block of incident fields and receiver products.
-      Point sources on the GPU also use double precision coordinates and one norm per source;
-    - on the CPU, 8 R D for the output at one frequency, also used for the pressure check;
-    - 0.3 GB (GPU) or 0.5 GB (CPU) for the libraries.
-
-    The near-field preconditioner is held in RAM on the CPU, about 2 kB per 38 entries
-    (``"nearfield_gb"``). Double precision LSQR allows an extra complex value and
-    row index per entry for the second factorization. No N x N array is formed.
-
-    The time per frequency is that of the setup (the near-field entries and their ILU), of the
-    iterations (two products per iteration for LSQR; one per GMRES step
-    and one per restart cycle to check the residual, with a one-column probe for CHIEF),
-    each with an application of the preconditioner, summed over the blocks of directions,
-    and of the products W b per direction as in the direct solve per receiver. The iterations are
-    estimated by `iterations_estimate` at the mean ka of a band from 0 to `ka_max`, at most
-    `maxiter`, unless `iterations` gives a count. The real count depends on the body and on the
-    interior resonances; `solve_table` stores it (``solver_iterations``). The constants were
-    fitted to timing runs on one machine (docs/validation.md, "Accuracy of the resource
-    estimate"); those of the compiled CPU products (Numba installed, analytic integration) to
-    runs on 20 threads.
+    The near-field matrix and factors use additional CPU RAM (``nearfield_gb``).
+    Unless `iterations` is supplied, the estimate uses half of `ka_max`.
+    In both cases, `maxiter` caps the count. See ``solver_iterations`` in
+    the saved table for the actual count.
     """
     s = itemsize / 8
     M = N + n_chief

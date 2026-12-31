@@ -12,10 +12,10 @@ from typing import NamedTuple
 import h5py
 import numpy as np
 
-from ._inputs import axis_value, coordinates, directions, frequencies
+from ._inputs import axis_value, coordinates, directions, frequencies, unmasked
 from ._metadata import file_error, file_label
-from ._table_io import (frequency_labels, frequency_status, new_output, pressure_axes,
-                        previous_precision_notice, previous_solves, read_pressure,
+from ._table_io import (frequency_labels, frequency_status, new_output, plane_wave_dc,
+                        pressure_axes, previous_precision_notice, previous_solves, read_pressure,
                         warn_unverified_solve)
 from .chief import _interior_notice
 from .analysis import Table, _load_table, _ring_indices, _rms_magnitude
@@ -124,8 +124,15 @@ def _mesh_summary(f):
     if "n_full_mesh" not in f.attrs:
         return ""
     fields = [f"{int(f.attrs['n_full_mesh'])} triangles"]
+    if "rigid_plane_z" in f.attrs:
+        fields.append(f"rigid plane at z = {f.attrs['rigid_plane_z']:g} m")
+    if "source_edge_ratio" in f.attrs:
+        fields.append(f"source edge ratio {f.attrs['source_edge_ratio']:g}")
     if "target_edge_m" in f.attrs:
         fields.append(f"target edge {1000 * f.attrs['target_edge_m']:.5g} mm")
+    if "n_solids_after_fusion" in f.attrs and "n_solids" in f.attrs:
+        fields.append(f"STEP solids before and after fusion: {int(f.attrs['n_solids'])} and "
+                      f"{int(f.attrs['n_solids_after_fusion'])}")
     if "min_circle_segments" in f.attrs:
         count = int(f.attrs.get("n_circles", 0))
         fields.append(f"{count} circular edges" + (
@@ -192,7 +199,9 @@ def _summary(path):
         if f.attrs.get("save_adjoint") and "adjoint/rows" in f:
             print("Adjoint rows saved for additional plane-wave directions")
         print(f"Frequencies: {_span(hz, exact=True)} Hz, {done.sum()}/{len(hz)} complete")
-        if notice := _interior_notice(f.attrs.get("interior_bound_hz"), hz):
+        notice = _interior_notice(f.attrs.get("interior_bound_hz"), hz,
+                                  rigid_plane="rigid_plane_z" in f.attrs)
+        if notice:
             print(notice)
         if attempts.any():
             print(f"Failed solves or pressure checks: {attempts.sum()}")
@@ -375,7 +384,7 @@ def _spectrum(args):
             band = np.arange(start, min(start + step, len(hz)))
             p = read_pressure(f["p"], np.array([mic - 1]), indices, band)
             if (sources is None and "setup_sha256" in f.attrs
-                    and not np.all(p[:, :, hz[band] == 0] == 1)):
+                    and not np.all(p[:, :, hz[band] == 0] == plane_wave_dc(f.attrs))):
                 raise ValueError("inconsistent plane-wave pressure at 0 Hz")
             rms[band] = _rms_magnitude(p)[0]
     with np.errstate(divide="ignore"):
@@ -485,6 +494,7 @@ def write_csv(table, path, *, azimuth=None, elevation=0, distance=None,
     ValueError
         If the selection is invalid or the requested input rows are unknown.
     """
+    unmasked((azimuth, elevation, distance), "source selection")
     if azimuth is None and (elevation != 0 or distance is not None):
         raise ValueError("elevation and distance require azimuth")
     return _export_csv(table, path, _Selection(azimuth, elevation, distance),
@@ -497,7 +507,8 @@ def _export_csv(table, path, angles, *, original_microphones=False, ring=False):
         if isinstance(f, Table):
             hz, grid = frequencies(f.freqs), directions(f.doa, stored=True)
             pos = coordinates(f.positions, "receivers")
-            sources, pressure = f.sources, f.p
+            sources = unmasked(f.sources, "sources")
+            pressure = unmasked(f.p, "pressure")
             if pressure.shape != (len(pos), len(grid), len(hz)):
                 raise ValueError("pressure dimensions differ from the table axes")
         else:
@@ -531,7 +542,7 @@ def _export_csv(table, path, angles, *, original_microphones=False, ring=False):
             for i in np.argsort(hz):
                 p = pressure[:, indices, i:i + 1]
                 if (hz[i] == 0 and sources is None and "setup_sha256" in f.attrs
-                        and not np.all(p == 1)):
+                        and not np.all(p == plane_wave_dc(f.attrs))):
                     raise ValueError("inconsistent plane-wave pressure at 0 Hz")
                 yield Table(p, grid, hz[i:i + 1], pos, attrs=attrs, sources=sources)
 

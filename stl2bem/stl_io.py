@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ._inputs import surface_vertices, triangle_arrays
+from ._inputs import surface_vertices, triangle_arrays, unmasked
 from ._metadata import file_label
 
 
@@ -48,6 +48,7 @@ class Mesh:
     tris: np.ndarray
     info: dict = field(default_factory=dict)
     source_triangle_indices: np.ndarray | None = None
+    _enclosed_faces: np.ndarray | None = field(default=None, init=False, repr=False)
     # Retained STL face numbers and their vertex indices before subdivision.
     _stl_faces: tuple[np.ndarray, np.ndarray] | None = field(default=None, init=False, repr=False)
 
@@ -116,7 +117,7 @@ def write_stl(path: str | Path, tri_verts: np.ndarray, header: str = "stl2bem"):
     -------
     path : Path
     """
-    tri = np.asarray(tri_verts, dtype=np.float64)
+    tri = np.asarray(unmasked(tri_verts, "tri_verts"), dtype=np.float64)
     n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-30
     rec = np.zeros(len(tri), dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
@@ -173,7 +174,7 @@ def _directed_edges(tris):
     return np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
 
 
-def _edge_report(tris):
+def _edge_report(tris, *, vertices=None):
     """Count defective edges, check winding and label edge-connected closed shells."""
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import connected_components
@@ -184,9 +185,24 @@ def _edge_report(tris):
     defects = int((cnt != 2).sum())
     labels = None
     if not defects and len(tris):
-        i, j = (np.argsort(inv.ravel()) % len(tris)).reshape(-1, 2).T
+        pairs = np.argsort(inv.ravel()).reshape(-1, 2)
+        i, j = (pairs % len(tris)).T
         graph = csr_matrix((np.ones(len(i), bool), (i, j)), shape=(len(tris), len(tris)))
         _, labels = connected_components(graph, directed=False)
+        if vertices is not None and (dcnt == 1).all():
+            # Turn across each edge to the next triangle at the same vertex.
+            # A point contact has two or more rings even if every edge is paired.
+            rows = pairs.ravel()
+            cols = (pairs[:, ::-1].ravel() + len(tris)) % len(de)
+            links = csr_matrix((np.ones(len(de), bool), (rows, cols)), shape=(len(de), len(de)))
+            count, rings = connected_components(links, directed=False)
+            first = de[:, 0]
+            if count > len(np.unique(first)):
+                ids = np.empty(len(vertices), dtype=np.intp)
+                ids[first] = rings
+                point = first[(ids[first] != rings).argmax()]
+                raise ValueError(f"Non-manifold vertex at {_xyz(vertices[point])} m. "
+                                 "Separate surfaces that touch at a point.")
     return defects, bool((dcnt == 1).all()), labels
 
 
@@ -447,14 +463,14 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
     if n_degen:
         used = surface_vertices(verts, tris)
     fn = None if file_normals is None else np.asarray(file_normals)[keep]
-    open_edges, consistent, labels = _edge_report(tris)
+    open_edges, consistent, labels = _edge_report(tris, vertices=verts)
 
     cen, cr, nrm = _geom(verts, tris)
     if not consistent and fn is not None and np.linalg.norm(fn, axis=1).max() > 0:
         flip = np.einsum("ij,ij->i", cr, fn) < 0  # per-facet fix from the stored normals
         tris[flip] = tris[flip][:, ::-1]
         cen, cr, nrm = _geom(verts, tris)
-        open_edges, consistent, labels = _edge_report(tris)
+        open_edges, consistent, labels = _edge_report(tris, vertices=verts)
     if exterior_only and (labels is None or not consistent):
         detail = _edge_example(verts, tris, source_indices, open_edges)
         raise ValueError(f"exterior_only requires closed shells with consistent winding. {detail}")
@@ -512,7 +528,10 @@ def mesh_from_arrays(verts, tris, file_normals=None, recenter: str = "none",
         info["origin_shift"] = shift
         info["bbox_min"] -= shift
         info["bbox_max"] -= shift
-    return Mesh(cen, normals, areas, verts, tris, info, source_indices)
+    mesh = Mesh(cen, normals, areas, verts, tris, info, source_indices)
+    if n_nested:
+        mesh._enclosed_faces = depth[labels] > 0
+    return mesh
 
 
 def build_mesh(path: str | Path, units: str, scale: float | None = None,
@@ -559,6 +578,12 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
         `exterior_only` is requested with an open surface, inconsistent winding or
         contact between shells or between triangles with no common vertex.
     """
+    return _load_stl(path, units, scale, recenter, c, f_max, verbose, allow_open, exterior_only)
+
+
+def _load_stl(path, units, scale=None, recenter="bbox", c=343., f_max=8000.,
+              verbose=False, allow_open=False, exterior_only=False, *, local_base=False):
+    """Load a mesh, optionally subtracting a housing base in the input units."""
     (tv, fn), binary = _stl_data(path)
     if not np.isfinite(tv).all():
         raise ValueError(f"{file_label(path)}: STL vertex coordinates must be finite")
@@ -568,6 +593,17 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
               f"part in mm can be taken for cm.")
     if scale is not None:
         s, uname = scale, f"custom({scale})"
+    if local_base:
+        # Subtract the housing base in file units. Rounding translated vertices
+        # in metres first can change the diagonals of a regular section mesh.
+        normal = np.cross(tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0])
+        points = tv[np.any(normal != 0., axis=1)].reshape(-1, 3)
+        if not len(points):
+            raise ValueError("mesh contains no nondegenerate triangles after filtering")
+        low, high = points.min(0), points.max(0)
+        base = (low + high) * .5
+        base[2] = low[2]
+        tv = tv - base
     tv = tv * s
     diag = float(np.linalg.norm(tv.reshape(-1, 3).max(0) - tv.reshape(-1, 3).min(0)))
     verts, tris = _weld(tv, tol=max(1e-9, 1e-7 * diag))
@@ -575,6 +611,8 @@ def build_mesh(path: str | Path, units: str, scale: float | None = None,
                          exterior_only=exterior_only)
     m.info["units"], m.info["scale_to_m"] = uname, s
     m.info["binary_stl"] = binary
+    if local_base:
+        m.info["origin_shift"] += base * s
     if verbose:
         print_report(m, c=c, f_max=f_max)
     if m.info["open_edges"] and not allow_open:

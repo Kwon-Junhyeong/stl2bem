@@ -1,17 +1,18 @@
 """Read pressure tables, compute free-field responses and estimate localization errors."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import warnings
 
 import h5py
 import numpy as np
 
-from ._inputs import (axis_value, check_separation, check_source_distance, coordinates,
-                      directions, elevation_groups, frequencies, positive_count,
-                      unit_directions)
-from ._table_io import (frequency_status, krylov_failure, precision_failure, pressure_axes,
-                        previous_precision_notice, read_pressure, warn_unverified_solve)
+from ._inputs import (axis_value, check_source_distance, coordinates, directions,
+                      elevation_groups, frequencies, positive_count, unit_directions, unmasked)
+from .kernels import _free_field_spectrum, _plane_origin, _plane_paths, _point_paths
+from ._table_io import (frequency_status, krylov_failure, plane_wave_dc, precision_failure,
+                        pressure_axes, pressure_tile, previous_precision_notice, read_pressure,
+                        warn_unverified_solve)
 from .bem_core import direction_grid
 
 
@@ -64,7 +65,7 @@ class Table:
     @property
     def az_el(self):
         """Azimuth and elevation of every direction, in degrees."""
-        x, y, z = np.asarray(self.doa, dtype=np.float64).T
+        x, y, z = np.asarray(unmasked(self.doa, "directions"), dtype=np.float64).T
         az = np.degrees(np.arctan2(y, x)) % 360
         el = np.degrees(np.arctan2(z, np.hypot(x, y)))
         return az, el
@@ -75,7 +76,8 @@ class Table:
 
         The level is 20 log10(abs(p)) in dB. Zero pressure gives negative infinity.
         """
-        level = np.hypot(self.p.real, self.p.imag, dtype=np.float64)
+        p = unmasked(self.p, "pressure")
+        level = np.hypot(p.real, p.imag, dtype=np.float64)
         with np.errstate(divide="ignore"):
             np.log10(level, out=level)
         level *= 20
@@ -155,6 +157,7 @@ class Table:
 
     def _matching_sources(self, azimuth, elevation, distance):
         """Find all stored samples on the requested ray and at the requested range."""
+        unmasked((self.doa, self.sources, self.freqs, self.p), "pressure table")
         az = _scalar(azimuth, "azimuth") % 360
         el = _scalar(elevation, "elevation")
         direction = direction_grid(az, el)[0]
@@ -198,7 +201,8 @@ class Table:
             raise ValueError("distance applies only to point sources")
         return d
 
-    def interpolate_frequencies(self, freqs, *, rational_order=None) -> "Table":
+    def interpolate_frequencies(self, freqs, *, rational_order=None,
+                                spline_residual=False) -> "Table":
         """Estimate complex pressures at frequencies within the sampled range.
 
         Parameters
@@ -209,6 +213,9 @@ class Table:
             Fit a common denominator of degree m and a numerator of degree m + 2
             per response. Requires at least m + 4 frequencies and enough independent
             responses to determine the denominator. Omit for cubic splines.
+        spline_residual : bool, optional
+            With a rational fit, interpolate the numerator residuals using cubic
+            splines so the fitted curve passes through the samples.
 
         Returns
         -------
@@ -227,20 +234,24 @@ class Table:
         -----
         Cubic splines interpolate the real and imaginary parts separately.
         The optional rational fit uses all channels and directions together.
-        At stored frequencies both methods return the original samples.
+        At stored frequencies all methods return the original samples. A rational
+        least-squares curve can differ from them as it approaches a sample.
+        Correcting the residuals restores continuity but can amplify errors near a pole.
         Check intermediate frequencies against independent solves. A resonance
-        between two samples can go undetected.
+        between two samples can go undetected. A finer interpolated grid
+        cannot recover arrivals lost to coarse frequency sampling.
         """
         from scipy.interpolate import CubicSpline
 
         f, p = _pressure_grid(self)
         if f.size < 4 or (np.diff(f) <= 0).any():
             raise ValueError("interpolation requires at least four increasing frequencies")
-        target = frequencies(np.atleast_1d(freqs))
+        target = frequencies(np.atleast_1d(unmasked(freqs, "freqs")))
         if target.min() < f[0] or target.max() > f[-1]:
             raise ValueError("requested frequencies must be within "
                              f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
 
+        _check_spline_residual(spline_residual, rational_order)
         result = np.empty((*p.shape[:2], target.size), dtype=np.complex128)
         index = np.searchsorted(f, target)
         stored = f[index] == target
@@ -255,16 +266,24 @@ class Table:
             if f.size < order + 4:
                 raise ValueError(f"rational_order={order} requires at least {order + 4} samples")
             if missing.size:
-                _rational_estimate(f, p, missing, order, result, ~stored)
+                _rational_estimate(f, p, missing, order, result, ~stored, spline_residual)
 
         keys = ("c_sound", "origin_shift", "convention", "incidence", "azimuth_step_deg",
-                "normalized_directions", "explicit_ranges")
+                "normalized_directions", "explicit_ranges", "rigid_plane_z", "plane_reference_m")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
         attrs["frequency_nodes_hz"] = f.copy()
+        gap = self.attrs.get("interpolation_spacing_hz", 0.)
+        if missing.size:
+            gap = max(gap, float(np.diff(f).max()))
+            _warn_direct_delay(self, gap, interpolating=True)
+        if gap:
+            attrs["interpolation_spacing_hz"] = gap
         if rational_order is not None:
             attrs["frequency_rational_order"] = order
+            if spline_residual:
+                attrs["frequency_spline_residual"] = True
         sources = None if self.sources is None else self.sources.copy()
         return Table(result, self.doa.copy(), target.copy(), self.positions.copy(), attrs,
                      sources, _input_rows=self._input_rows)
@@ -274,7 +293,7 @@ class Table:
         return "frequency_nodes_hz" in self.attrs or self.attrs.get("frequency_interpolated", False)
 
     def suggest_frequency_checks(self, freqs, *, count, min_spacing=0., rational_order=None,
-                                 scales=(1., .1, 1.)):
+                                 scales=(1., .1, 1.), compare_order=None, spline_residual=False):
         """Select frequencies for direct solves where two interpolants disagree most.
 
         Parameters
@@ -287,11 +306,17 @@ class Table:
         min_spacing : float
             Minimum separation in Hz between selected checks.
         rational_order : int, optional
-            Compare rational fits of degrees m and m - 1 in the denominator.
-            Requires m of at least two. Omit to compare cubic and linear interpolation.
+            Denominator degree of the reference fit. Omit to compare cubic and
+            linear interpolation.
         scales : tuple of three floats
             Positive scales for relative complex difference in percent, level
             difference in dB and phase difference in degrees.
+        compare_order : int, optional
+            A different positive denominator degree for the second fit. Defaults
+            to one less than `rational_order`. Each fit needs at least four more
+            samples than its degree.
+        spline_residual : bool, optional
+            Apply the numerator correction in `interpolate_frequencies` to both fits.
 
         Returns
         -------
@@ -309,19 +334,29 @@ class Table:
         -----
         At each microphone and elevation, divide the relative difference and the
         95th percentiles of absolute level and phase differences by their scales.
-        The largest of these ratios sets the priority. The degree m fit supplies
-        the reference pressure when requested. Otherwise the spline is the reference.
+        The largest of these ratios sets the priority. The reference pressure
+        comes from the fit of degree `rational_order` or from the cubic spline.
         Exact nulls take priority over finite scores.
         Both fits can miss the same resonance. Compare with direct solves before
         using the interpolated pressures.
         """
         if self._frequency_interpolated:
             raise ValueError("use the original samples to select frequency checks")
-        order = None
+        _check_spline_residual(spline_residual, rational_order)
+        order = other = None
         if rational_order is not None:
             order = positive_count(rational_order, "rational_order")
-            if order < 2:
-                raise ValueError("frequency checks require rational_order of at least two")
+            if compare_order is None:
+                if order < 2:
+                    raise ValueError("frequency checks require rational_order of at least two "
+                                     "unless compare_order is specified")
+                other = order - 1
+            else:
+                other = positive_count(compare_order, "compare_order")
+                if other == order:
+                    raise ValueError("compare_order must differ from rational_order")
+        elif compare_order is not None:
+            raise ValueError("compare_order requires rational_order")
         count = positive_count(count, "count")
         spacing = _scalar(min_spacing, "min_spacing")
         if spacing < 0:
@@ -331,10 +366,10 @@ class Table:
                 or not np.isfinite(scales).all() or (scales <= 0).any()):
             raise ValueError("scales must contain three positive finite values")
         f, p = _pressure_grid(self)
-        minimum = (order or 0) + 4
+        minimum = max(order or 0, other or 0) + 4
         if len(f) < minimum or (np.diff(f) <= 0).any():
             raise ValueError(f"frequency checks require at least {minimum} increasing samples")
-        candidates = np.unique(frequencies(np.atleast_1d(freqs)))
+        candidates = np.unique(frequencies(np.atleast_1d(unmasked(freqs, "freqs"))))
         if candidates[0] < f[0] or candidates[-1] > f[-1]:
             raise ValueError("requested frequencies must be within "
                              f"{axis_value(f[0])} to {axis_value(f[-1])} Hz")
@@ -342,7 +377,8 @@ class Table:
         if not candidates.size:
             return candidates
         _, groups = elevation_groups(directions(self.doa, stored=True))
-        scores = _frequency_scores(f, p, candidates, order, groups, scales)
+        scores = _frequency_scores(f, p, candidates, order, other, groups, scales,
+                                   spline_residual)
         ranked = np.argsort(-scores, kind="stable")
         if spacing == 0:
             return candidates[ranked[:count]]
@@ -381,8 +417,29 @@ class Table:
             If the frequencies do not form a uniform grid starting at zero,
             the sampling rate or taper is invalid, or a complex DC or Nyquist
             value would lose its imaginary part.
+
+        Warns
+        -----
+        UserWarning
+            If the table gives a sound speed and a direct arrival or a specular
+            reflection from the rigid plane falls outside the centred period.
+            The check excludes scattering by the body.
         """
         f, p = _pressure_grid(self)
+        rate, n, weight = self._impulse_grid(f, sample_rate, taper_from)
+        _check_impulse_edges(p, n, weight)
+        time = (np.arange(n) - n // 2) / rate
+        response = np.empty((*p.shape[:2], n))
+        for i, channel in enumerate(p):
+            response[i] = _impulse_samples(channel, n, weight)
+        return time, response
+
+    def _impulse_grid(self, f, sample_rate, taper_from):
+        """Check the frequency grid and return the sampling rate, length and window."""
+        if not np.any(f == 0):
+            raise ValueError("impulse responses require equally spaced frequencies starting "
+                             "at 0 Hz. Compute the missing frequencies with the same settings "
+                             "and combine the tables with join_frequencies.")
         if f.size < 2 or f[0] != 0 or (np.diff(f) <= 0).any():
             raise ValueError("expected increasing frequencies starting at 0 Hz")
         spacing = float(f[1])
@@ -390,15 +447,13 @@ class Table:
             raise ValueError("impulse responses require equally spaced frequencies")
         rate = _scalar(sample_rate, "sample_rate")
         length = rate / spacing
-        if not np.isfinite(length) or length > np.iinfo(np.intp).max:
+        if not np.isfinite(length) or length > np.iinfo(np.intp).max // 8:
             raise ValueError("sample_rate divided by the frequency spacing is too large")
         n = round(length)
         if n < 2 * (f.size - 1):
             raise ValueError("sample_rate must be at least twice the highest frequency")
         if not np.isclose(length, n, rtol=1e-12, atol=0):
             raise ValueError("sample_rate must be an integer multiple of the frequency spacing")
-        if np.any(p[..., 0].imag != 0):
-            raise ValueError("pressure at 0 Hz must be real")
         weight = np.ones_like(f)
         if taper_from is not None:
             start = _scalar(taper_from, "taper_from")
@@ -408,18 +463,9 @@ class Table:
             x = np.maximum(f - start, 0) / (f[-1] - start)
             weight = 0.5 + 0.5 * np.cos(np.pi * x)
             weight[-1] = 0
-        elif n == 2 * (f.size - 1):
-            edge = p[..., -1]
-            if np.any(np.abs(edge.imag) > 1e-12 * np.abs(edge.real)):
-                raise ValueError("complex pressure at the Nyquist frequency. Increase "
-                                 "sample_rate or set taper_from to end the band at zero")
-
-        time = (np.arange(n) - n // 2) / rate
-        response = np.empty((*p.shape[:2], n))
-        for i, channel in enumerate(p):
-            values = np.fft.irfft(channel * weight, n=n, axis=-1)
-            response[i] = np.fft.fftshift(values, axes=-1)
-        return time, response
+        gap = self.attrs.get("interpolation_spacing_hz", 0.)
+        _warn_direct_delay(self, max(spacing, gap), interpolating=gap > spacing)
+        return rate, n, weight
 
     def azimuth_rms(self, elevation=0, *, distance=None):
         """Compute the root mean square of pressure magnitudes at one elevation.
@@ -446,7 +492,7 @@ class Table:
         """
         indices = _ring_indices(self.doa, self.sources, elevation, distance,
                                 explicit=self.attrs.get("explicit_ranges", False))
-        return _rms_magnitude(self.p[:, indices, :])
+        return _rms_magnitude(unmasked(self.p, "pressure")[:, indices, :])
 
     def interpolate_azimuths(self, azimuths, elevation=0, *, distance=None,
                              normalize=False) -> "Table":
@@ -504,7 +550,8 @@ class Table:
         """Keep the acoustic reference and frequency provenance on a new direction grid."""
         keys = ("c_sound", "origin_shift", "convention", "incidence", "normalized_directions",
                 "frequency_nodes_hz", "frequency_rational_order", "frequency_interpolated",
-                "explicit_ranges")
+                "frequency_spline_residual", "explicit_ranges", "rigid_plane_z",
+                "interpolation_spacing_hz", "plane_reference_m")
         attrs = {k: self.attrs[k] for k in keys if k in self.attrs}
         if self.attrs.get("mesh_type") == "free_field":
             attrs["mesh_type"] = "free_field"
@@ -549,8 +596,8 @@ class Table:
         if not isinstance(normalize, (bool, np.bool_)):
             raise ValueError("normalize must be a boolean")
         grid = direction_grid(azimuths, elevations)
-        az = np.atleast_1d(azimuths).astype(float)
-        el = np.atleast_1d(elevations).astype(float)
+        az = np.atleast_1d(unmasked(azimuths, "azimuths")).astype(float)
+        el = np.atleast_1d(unmasked(elevations, "elevations")).astype(float)
         table = self
         if self.sources is not None:
             ids = _source_indices(self.sources, np.arange(len(self.doa)), distance,
@@ -562,6 +609,8 @@ class Table:
         sources = _angular_sources(table, grid, exact, az, el, distance)
         attrs = table._direction_attrs()
         attrs["elevation_nodes_deg"] = levels
+        if "rigid_plane_z" in attrs:
+            _check_reflected_angles(table, levels, target)
 
         def spline(values):
             return _direction_spline(values, levels, rings, target, len(az))
@@ -625,8 +674,9 @@ def _axis_index(item, name, size):
     if item is None:
         return slice(None)
     if isinstance(item, slice):
+        unmasked((item.start, item.stop, item.step), name)
         return item
-    index = np.atleast_1d(item)
+    index = np.atleast_1d(unmasked(item, name))
     if index.ndim != 1 or (index.size and index.dtype.kind not in "iub"):
         raise ValueError(f"{name} must be a one-dimensional array of indices")
     _check_bounds(index, name, size)
@@ -681,7 +731,8 @@ def _azimuth_axis(grid, ids, azimuths):
     if not np.allclose(offsets, origin, rtol=0, atol=_ANGLE_TOL):
         raise ValueError("expected a full circle of equally spaced azimuths")
     closed = ids[np.r_[order, order[0]]]
-    target = (np.atleast_1d(azimuths).astype(float) - origin) % 360
+    angles = np.atleast_1d(unmasked(azimuths, "azimuths")).astype(float)
+    target = (angles - origin) % 360
     index = np.rint(target / step).astype(np.intp)
     on_grid = abs(target - step * index) <= _ANGLE_TOL
     target[on_grid] = step * index[on_grid]
@@ -727,6 +778,21 @@ def _stored_directions(table, grid, sources, exact):
         keep[keep] = match
         grid[keep] = stored[match]
     return keep
+
+
+def _check_reflected_angles(table, levels, target):
+    """Check the phase difference of direct and reflected waves between elevations."""
+    new = target[~np.isin(target, levels)]
+    if not new.size:
+        return
+    index = np.searchsorted(levels, new) - 1
+    step = np.diff(np.sin(np.deg2rad(levels)))[index].max()
+    height = np.max(table.positions[:, 2]) - table.attrs["rigid_plane_z"]
+    speed = float(table.attrs.get("c_sound", 343.))
+    if 2 * height * step * np.max(table.freqs) >= .5 * speed * (1 - 1e-12):
+        warnings.warn("The phase difference between direct and reflected waves spans at "
+                      "least half a cycle between sampled elevations. Use a finer elevation "
+                      "grid or evaluate_directions with saved adjoint rows.", stacklevel=3)
 
 
 def _direction_axes(table, az, el):
@@ -782,8 +848,15 @@ def _direction_spline(values, levels, rings, target, n_az):
 _FIT_BLOCK_BYTES = 8 * 1024**2
 
 
-def _rational_fit(f, p, targets, order):
-    """Return the evaluation and projection matrices for a shared rational denominator."""
+def _check_spline_residual(enabled, order):
+    if not isinstance(enabled, (bool, np.bool_)):
+        raise ValueError("spline_residual must be a boolean")
+    if enabled and order is None:
+        raise ValueError("spline_residual requires rational_order")
+
+
+def _rational_fit(f, p, targets, order, spline_residual):
+    """Fit the shared denominator and return a block evaluator and its column limit."""
     width = f[-1] - f[0]
     x = 2 * ((f - f[0]) / width) - 1
     u = 2 * ((targets - f[0]) / width) - 1
@@ -822,7 +895,24 @@ def _rational_fit(f, p, targets, order):
 
     evaluate = np.vander(u, order + 3) / at_targets[:, None]
     project = np.linalg.solve(r, q.T) * at_nodes
-    return evaluate, project, step
+
+    def prepare(values):
+        coefficients = project @ values
+        if not spline_residual:
+            return lambda sl: evaluate[sl] @ coefficients
+
+        from scipy.interpolate import CubicSpline
+
+        residual = at_nodes[:, None] * values - basis @ coefficients
+        spline = CubicSpline(f, residual, axis=0, extrapolate=False)
+
+        def predict(sl):
+            fit = evaluate[sl] @ coefficients
+            return fit + spline(targets[sl]) / at_targets[sl, None]
+
+        return predict
+
+    return prepare, step
 
 
 def _fit_blocks(p, step):
@@ -832,17 +922,18 @@ def _fit_blocks(p, step):
             yield i, block, channel[block].T.astype(np.complex128, copy=False)
 
 
-def _rational_estimate(f, p, targets, order, result, mask):
+def _rational_estimate(f, p, targets, order, result, mask, spline_residual):
     """Fit a common denominator to pressure traces and fill missing frequencies."""
-    evaluate, project, step = _rational_fit(f, p, targets, order)
+    prepare, step = _rational_fit(f, p, targets, order, spline_residual)
     for i, block, values in _fit_blocks(p, step):
-        fitted = evaluate @ (project @ values)
+        predict = prepare(values)
+        fitted = predict(slice(None))
         if not np.isfinite(fitted).all():
             raise ValueError("non-finite pressure in the rational fit")
         result[i, block][:, mask] = fitted.T
 
 
-def _frequency_scores(f, p, candidates, order, groups, scales):
+def _frequency_scores(f, p, candidates, order, other, groups, scales, spline_residual):
     """Maximum scaled discrepancy per candidate over receivers and elevations."""
     if order is None:
         from scipy.interpolate import CubicSpline
@@ -850,8 +941,8 @@ def _frequency_scores(f, p, candidates, order, groups, scales):
         j = np.searchsorted(f, candidates)
         weight = ((candidates - f[j - 1]) / (f[j] - f[j - 1]))[:, None]
     else:
-        a, x, _ = _rational_fit(f, p, candidates, order)
-        b, y, _ = _rational_fit(f, p, candidates, order - 1)
+        first, _ = _rational_fit(f, p, candidates, order, spline_residual)
+        second, _ = _rational_fit(f, p, candidates, other, spline_residual)
     scores = np.zeros(len(candidates))
     indices = np.argsort(groups, kind="stable")
     for ring in np.split(indices, np.cumsum(np.bincount(groups))[:-1]):
@@ -862,7 +953,7 @@ def _frequency_scores(f, p, candidates, order, groups, scales):
             if order is None:
                 spline = CubicSpline(f, values, axis=0)
             else:
-                high, low = x @ values, y @ values
+                reference, alternative = first(values), second(values)
             for i in range(0, len(candidates), step):
                 sl = slice(i, i + step)
                 if order is None:
@@ -870,7 +961,7 @@ def _frequency_scores(f, p, candidates, order, groups, scales):
                     left, right = values[j[sl] - 1], values[j[sl]]
                     alt = left + weight[sl] * (right - left)
                 else:
-                    ref, alt = a[sl] @ high, b[sl] @ low
+                    ref, alt = reference(sl), alternative(sl)
                 if not np.isfinite(ref).all() or not np.isfinite(alt).all():
                     raise ValueError("non-finite pressure at a candidate frequency")
                 scores[sl] = np.maximum(scores[sl], _ring_disagreement(alt, ref, scales))
@@ -891,9 +982,72 @@ def _ring_disagreement(alt, ref, scales):
     return score
 
 
+def _warn_direct_delay(table, spacing, *, interpolating=False):
+    """Check geometric delays relative to the incident wave at the phase origin."""
+    speed = np.asarray(table.attrs.get("c_sound"))
+    if speed.ndim or speed.dtype.kind not in "iuf" or not np.isfinite(speed) or speed <= 0:
+        return
+    half = 0.5 / spacing
+    # The negative endpoint is included. Allow for rounding at both endpoints.
+    tol = 8 * np.spacing(half)
+    positions = np.asarray(table.positions, dtype=np.float64)
+    paths = [("direct arrival", positions)]
+    if "rigid_plane_z" in table.attrs:
+        image = positions.copy()
+        image[:, 2] = 2 * table.attrs["rigid_plane_z"] - positions[:, 2]
+        paths.append(("plane reflection", image))
+    if table.sources is None:
+        wave = np.asarray(table._wave_directions, dtype=np.float64)
+    else:
+        sources = np.asarray(table.sources, dtype=np.float64)
+        reference = np.linalg.norm(sources, axis=1)
+    for name, receivers in paths:
+        for i, x in enumerate(receivers):
+            if table.sources is None:
+                path = -(wave @ x)
+            else:
+                distance = np.linalg.norm(sources - x, axis=1)
+                # Rationalize the difference for distant sources.
+                path = (x @ x - 2 * (sources @ x)) / (distance + reference)
+            delay = path / speed
+            outside = (np.abs(delay) >= half - tol if interpolating else
+                       (delay < -half - tol) | (delay >= half - tol))
+            if outside.any():
+                j = np.argmax(outside)
+                which = (f"The {name} at microphone {i + 1} from source {j + 1} "
+                         f"({delay[j] * 1000:.6g} ms relative to the origin)")
+                if interpolating:
+                    warnings.warn(f"{which} spans at least half a cycle across a {spacing:g} Hz "
+                                  "gap in the input table. Interpolation can miss this arrival. "
+                                  "Solve at a smaller frequency spacing.", stacklevel=3)
+                else:
+                    warnings.warn(f"{which} falls outside the centred {2000 * half:.6g} ms "
+                                  "period and wraps in time. Use a smaller frequency spacing.",
+                                  stacklevel=3)
+                return
+
+
+def _check_impulse_edges(p, n, weight):
+    """Reject complex DC and untapered Nyquist bins before a real inverse FFT."""
+    if np.any(p[..., 0].imag != 0):
+        raise ValueError("pressure at 0 Hz must be real")
+    if n == 2 * (len(weight) - 1) and weight[-1]:
+        edge = p[..., -1]
+        if np.any(np.abs(edge.imag) > 1e-12 * np.abs(edge.real)):
+            raise ValueError("complex pressure at the Nyquist frequency. Increase "
+                             "sample_rate or set taper_from to end the band at zero")
+
+
+def _impulse_samples(p, n, weight):
+    """Return real samples centred at the incident wave's arrival at the origin."""
+    values = np.fft.irfft(p * weight, n=n, axis=-1)
+    return np.fft.fftshift(values, axes=-1)
+
+
 def _pressure_grid(table):
+    unmasked((table.doa, table.sources, table.positions), "table coordinates")
     f = frequencies(table.freqs)
-    p = np.asarray(table.p)
+    p = np.asarray(unmasked(table.p, "pressure"))
     if p.shape != (len(table.positions), len(table.doa), f.size) or p.dtype.kind not in "iufc":
         raise ValueError("expected one pressure per microphone, direction and frequency")
     if not np.isfinite(p).all():
@@ -902,7 +1056,7 @@ def _pressure_grid(table):
 
 
 def _scalar(value, name):
-    x = np.asarray(value)
+    x = np.asarray(unmasked(value, name))
     if x.ndim or x.dtype.kind not in "iuf" or not np.isfinite(x):
         raise ValueError(f"{name} must be a finite scalar")
     return float(x)
@@ -910,6 +1064,7 @@ def _scalar(value, name):
 
 def _ring_indices(grid, sources, elevation, distance, *, explicit=False):
     """Select one stored elevation and, for point sources, one range."""
+    unmasked((grid, sources), "source grid")
     el = _scalar(elevation, "elevation")
     if not -90 <= el <= 90:
         raise ValueError("elevation must be between -90 and 90 degrees")
@@ -1104,6 +1259,7 @@ def _band_mask(freqs, band):
     """Compare both endpoints in the stored frequency precision."""
     if band is None:
         return np.ones(len(freqs), bool)
+    band = unmasked(band, "band")
     if band[0] > band[1]:
         raise ValueError("the lower frequency must not exceed the upper frequency")
     dtype = freqs.dtype if freqs.dtype.kind == "f" else np.float64
@@ -1142,6 +1298,41 @@ def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     return _load_table(path, receivers, elevations, band)
 
 
+def _require_complete(f, freqs, done, f_idx):
+    """Check convergence and pressure records for the selected frequency indices."""
+    if not done[f_idx].all():
+        _, failed, mismatch = frequency_status(f, freqs)
+        if failed[f_idx].any():
+            hz = freqs[f_idx[failed[f_idx]][0]]
+            if "direct_method" in f:
+                raise ValueError(f"invalid refinement record at {axis_value(hz)} Hz. "
+                                 "Resume the calculation or select a completed band.")
+            index = f_idx[failed[f_idx]][0]
+            detail = krylov_failure(f, index)
+            if precision_failure(f, index):
+                raise ValueError(f"incomplete iterative result at {axis_value(hz)} Hz. "
+                                 f"{detail}")
+            detail = detail or "Increase the iteration limit or select a converged band."
+            raise ValueError(f"iterative solver did not converge at {axis_value(hz)} Hz. "
+                             f"{detail}")
+        if mismatch[f_idx].any():
+            hz = freqs[f_idx[mismatch[f_idx]][0]]
+            raise ValueError(f"pressure check incomplete or failed at {axis_value(hz)} Hz")
+        hz = freqs[f_idx[~done[f_idx]][0]]
+        raise ValueError(f"incomplete table at {axis_value(hz)} Hz. Resume the calculation "
+                         "or select a completed band.")
+    warn_unverified_solve(f, f_idx)
+
+
+def _validate_pressure(p, hz, attrs):
+    """Check finite pressures and the plane-wave reference at zero frequency."""
+    if not np.isfinite(p).all():
+        raise ValueError("selected pressures contain non-finite values")
+    if ("setup_sha256" in attrs and attrs.get("incidence") == "plane"
+            and not np.all(p[:, :, hz == 0] == plane_wave_dc(attrs))):
+        raise ValueError("inconsistent plane-wave pressure at 0 Hz")
+
+
 def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
     """Read selected samples. A ring requires an exact elevation and a single range."""
     with h5py.File(path, "r") as f:
@@ -1153,7 +1344,7 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
         if ring is not None:
             d_idx = _ring_indices(doa, sources, *ring)
         elif elevations is not None:
-            requested = np.atleast_1d(elevations)
+            requested = np.atleast_1d(unmasked(elevations, "elevations"))
             if requested.ndim != 1 or not len(requested) or not np.isfinite(requested).all():
                 raise ValueError("elevations must contain finite angles")
             levels, groups = elevation_groups(doa)
@@ -1164,34 +1355,9 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
         f_idx = np.flatnonzero(_band_mask(freqs, band))
         if not f_idx.size:
             raise ValueError("no frequencies in the selected band")
-        if not done[f_idx].all():
-            _, failed, mismatch = frequency_status(f, freqs)
-            if failed[f_idx].any():
-                hz = freqs[f_idx[failed[f_idx]][0]]
-                if "direct_method" in f:
-                    raise ValueError(f"invalid refinement record at {axis_value(hz)} Hz. "
-                                     "Resume the calculation or select a completed band.")
-                index = f_idx[failed[f_idx]][0]
-                detail = krylov_failure(f, index)
-                if precision_failure(f, index):
-                    raise ValueError(f"incomplete iterative result at {axis_value(hz)} Hz. "
-                                     f"{detail}")
-                detail = detail or "Increase the iteration limit or select a converged band."
-                raise ValueError(f"iterative solver did not converge at {axis_value(hz)} Hz. "
-                                 f"{detail}")
-            if mismatch[f_idx].any():
-                hz = freqs[f_idx[mismatch[f_idx]][0]]
-                raise ValueError(f"pressure check incomplete or failed at {axis_value(hz)} Hz")
-            hz = freqs[f_idx[~done[f_idx]][0]]
-            raise ValueError(f"incomplete table at {axis_value(hz)} Hz. Resume the calculation "
-                             "or select a completed band.")
-        warn_unverified_solve(f, f_idx)
+        _require_complete(f, freqs, done, f_idx)
         p = read_pressure(f["p"], r_idx, d_idx, f_idx)
-        if not np.isfinite(p).all():
-            raise ValueError("selected pressures contain non-finite values")
-        if ("setup_sha256" in attrs and attrs.get("incidence") == "plane"
-                and not np.all(p[:, :, freqs[f_idx] == 0] == 1)):
-            raise ValueError("inconsistent plane-wave pressure at 0 Hz")
+        _validate_pressure(p, freqs[f_idx], attrs)
         src = sources[d_idx] if sources is not None else None
         if notice := previous_precision_notice(f, freqs[f_idx], pos[r_idx], src):
             warnings.warn(notice, RuntimeWarning, stacklevel=2)
@@ -1199,6 +1365,21 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
     attrs = _selection_attrs(attrs, p.shape, len(doa), indices)
     rows = () if receivers is None else tuple((r_idx + 1).tolist())
     return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src, _input_rows=rows)
+
+
+def _reference_blocks(reference, hz):
+    """Group contiguous frequencies with the same plane wave phase reference."""
+    if not isinstance(reference, dict):
+        yield slice(None), reference
+        return
+    start = 0
+    origin = reference.get(hz[0])
+    for i in range(1, len(hz)):
+        current = reference.get(hz[i])
+        if current != origin:
+            yield slice(start, i), origin
+            start, origin = i, current
+    yield slice(start, None), origin
 
 
 def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
@@ -1226,17 +1407,19 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
     table : Table
         Free-field pressure normalized to unity at the origin.
     """
-    pos = t.positions if positions is None else coordinates(positions, "positions")
+    pos = (unmasked(t.positions, "positions") if positions is None
+           else coordinates(positions, "positions"))
+    hz = unmasked(t.freqs, "freqs")
     rows = t._input_rows if positions is None else None
     if c is None:
         c = t.attrs.get("c_sound", 343.0)
     c = _scalar(c, "c")
     if c <= 0:
         raise ValueError("c must be positive and finite")
-    d = t.doa if doa is None else directions(doa)
-    s = t.sources if doa is None else None
+    d = unmasked(t.doa, "directions") if doa is None else directions(doa)
+    s = unmasked(t.sources, "sources") if doa is None and source_distance is None else None
     if source_distance is not None:
-        distance = np.asarray(source_distance)
+        distance = np.asarray(unmasked(source_distance, "source_distance"))
         if (distance.shape not in ((), (len(d),)) or distance.dtype.kind not in "iuf"
                 or not np.isfinite(distance).all() or np.any(distance <= 0)):
             raise ValueError("source_distance must be positive and finite, "
@@ -1252,30 +1435,63 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
         attrs["origin_shift"] = np.array(t.attrs["origin_shift"], copy=True)
     if "convention" in t.attrs:
         attrs["convention"] = t.attrs["convention"]
-    k = 2 * np.pi * t.freqs.astype(np.float64) / c
+    k = 2 * np.pi * hz.astype(np.float64) / c
     if s is not None:
         if source_distance is not None or t.attrs.get("explicit_ranges"):
             attrs["explicit_ranges"] = True
-        r = np.linalg.norm(pos[:, None] - s[None], axis=2)  # (R, D)
-        r0 = np.linalg.norm(s, axis=1)[None]
-        check_separation(r, r0)
-        if (r0 == 0).any():
-            raise ValueError("a point source at the origin cannot be normalized")
-        dr = ((pos * pos).sum(1)[:, None] - 2 * pos @ s.T) / (r + r0)
-        p = (r0 / r)[:, :, None] * np.exp(-1j * dr[:, :, None] * k[None, None, :])
+        wave = d
+    else:
+        wave = t._wave_directions if doa is None else unit_directions(d)
+        if wave is not d:
+            attrs["normalized_directions"] = True
+    p = np.empty((len(pos), len(d), len(k)), np.complex128)
+    if p.size:
+        reference = None
+        if s is None:
+            # Normalize angular samples using the same reference as the stored
+            # pressures, even after excluding the original first receiver.
+            if positions is None and t.attrs.get("mesh_type") == "free_field":
+                reference = t.attrs.get("plane_reference_m")
+            default = tuple(float(v) for v in pos[0])
+            if isinstance(reference, dict):
+                # A file or an interpolated band can lack a reference for some bins.
+                reference = {f: reference[f] if reference.get(f) is not None else default
+                             for f in hz}
+            elif reference is None:
+                reference = default
+            attrs["plane_reference_m"] = reference
+        nr, nd, _ = pressure_tile(len(pos), len(d))
+        for band, point in _reference_blocks(reference, hz):
+            origin = None if point is None else _plane_origin([point])
+            for r in range(0, len(pos), nr):
+                for j in range(0, len(d), nd):
+                    src = None if s is None else s[j:j + nd]
+                    _free_field_spectrum(p[r:r + nr, j:j + nd, band], k[band], pos[r:r + nr],
+                                         wave[j:j + nd], src, origin)
+    if s is not None:
         return Table(p, d.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
-    wave = t._wave_directions if doa is None else unit_directions(d)
-    if wave is not d:
-        attrs["normalized_directions"] = True
-    p = np.exp(1j * (pos @ wave.T)[:, :, None] * k[None, None, :])
     return Table(p, d, t.freqs.copy(), pos, attrs, _input_rows=rows)
 
 
 def azimuth_ring(n: int = 360, elevation_deg: float = 0.0) -> np.ndarray:
-    """Unit vectors of `n` equally spaced azimuths at one elevation, shape (n, 3)."""
-    a = np.radians(np.arange(n) * 360.0 / n)
-    e = np.radians(elevation_deg)
+    """Unit vectors at one elevation in degrees, shape (n, 3).
+
+    Supply a positive integer for the number of equally spaced azimuths
+    and a finite scalar for the elevation.
+    """
+    count = _scalar(n, "n")
+    if count < 1 or not count.is_integer():
+        raise ValueError("n must be a positive integer")
+    e = np.radians(_scalar(elevation_deg, "elevation_deg"))
+    a = np.radians(np.arange(int(count)) * 360.0 / count)
     return np.column_stack([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.full(n, np.sin(e))])
+
+
+def _phase_product(a, b):
+    """Normalize each microphone pair before combining frequencies."""
+    cross = np.multiply(a, np.conj(b), dtype=np.complex128)
+    cross /= np.abs(cross) + 1e-30
+    return cross
 
 
 def _srp_phat(X, S):
@@ -1288,10 +1504,8 @@ def _srp_phat(X, S):
     out = np.zeros((*X.shape[1:-1], S.shape[1]))
     for i in range(R):
         for j in range(i + 1, R):
-            g = X[i] * np.conj(X[j])
-            g = g / (np.abs(g) + 1e-30)
-            s = S[i] * np.conj(S[j])
-            s = s / (np.abs(s) + 1e-30)
+            g = _phase_product(X[i], X[j])
+            s = _phase_product(S[i], S[j])
             out += (np.conj(s) @ g.T).real.T
     return out
 
@@ -1331,8 +1545,7 @@ def _phase_pairs(p):
     k = 0
     for i in range(r):
         for j in range(i + 1, r):
-            cross = p[i] * np.conj(p[j])
-            cross = cross / (np.abs(cross) + 1e-30)
+            cross = _phase_product(p[i], p[j])
             pairs[:, k, :, 0] = cross.real
             pairs[:, k, :, 1] = cross.imag
             k += 1
@@ -1426,8 +1639,140 @@ def _permuted_microphones(truth, model):
             and np.unique(order).size == len(truth) and np.any(order != np.arange(len(truth))))
 
 
+def _steering_inputs(table):
+    """Strip empty masks without modifying the caller's table."""
+    fields = {}
+    for name in ("freqs", "doa", "positions", "p", "sources"):
+        values = getattr(table, name)
+        data = unmasked(values, name)
+        if data is not values:
+            fields[name] = data
+    return replace(table, **fields) if fields else table
+
+
+def _steering_roundoff(model, band, best, other, method):
+    """Reconstruct roundoff for geometrically indistinguishable sources."""
+    pos = np.asarray(model.positions, dtype=np.float64)
+    hz = model.freqs[band].astype(np.float64)
+    k = 2 * np.pi * hz / model.attrs["c_sound"]
+    eps = 4 * np.finfo(float).eps
+
+    def rotation(path, w):
+        # Subtracting two large angles would introduce another rounding error.
+        phase = np.exp(1j * (path[:, :, None] * w))
+        return phase[:, :1] * phase[:, 1:].conj()
+
+    def matching_phases(delta, scale):
+        close = (abs(delta) <= eps * scale).all(axis=0)
+        if not close.all():
+            # A nonzero delay can span whole cycles at every selected frequency.
+            rate = hz / model.attrs["c_sound"]
+            cycles = delta[:, ~close, None] * rate
+            error = abs(cycles - np.rint(cycles))
+            bound = eps * np.broadcast_to(scale, delta.shape)[:, ~close, None] * rate
+            close[~close] = (error <= bound).all(axis=(0, 2))
+        return close
+
+    if model.sources is not None:
+        sources = np.vstack([model.sources[best], model.sources[other]])
+        path, r, _ = _point_paths(pos, sources)
+        # Only delays between microphones affect the steering vector up to scale.
+        relative = path - path[:1]
+        radius = np.linalg.norm(pos, axis=1)[:, None]
+        close = matching_phases(relative[:, :1] - relative[:, 1:], 4 * (radius + radius[:1]))
+        if method == "music":
+            # Amplitudes are proportional if the distance ratios are constant.
+            farthest = r.max(axis=0)
+            scaled = r / farthest
+            error = 2 * eps * (radius.max() + np.linalg.norm(sources, axis=1)) / farthest
+            close &= (abs(scaled[:, :1] - scaled[:, 1:]) <= error[:1] + error[1:]).all(axis=0)
+        if not close.any():
+            return None
+        shift = rotation(path, k)
+        if method == "music":
+            shift *= (r[:, 1:] / r[:, :1])[:, :, None]
+    else:
+        x = pos - pos[0]
+        wave = model._wave_directions
+        a, b = wave[best], wave[other]
+        scale = (abs(pos) + abs(pos[0]) + abs(x)) @ (abs(a) + abs(b)).T
+        close = matching_phases(x @ (a - b).T, scale)
+        if not close.any():
+            return None
+        shift = np.ones((len(pos), len(other), len(k)), dtype=np.complex128)
+        for block, origin in _reference_blocks(model.attrs["plane_reference_m"], hz):
+            if origin is not None:
+                path = _plane_paths(pos - origin, np.vstack([a, b]))
+                shift[:, :, block] = rotation(path, k[block])
+    shift[:, ~close] = 1.
+    return shift
+
+
+def _stored_aliases(steering, method, model=None, band=None):
+    """Find directions with matching relative microphone responses."""
+    if min(steering.shape[:2]) < 2:
+        return None
+
+    def phases(z):
+        magnitude = np.abs(z)
+        return z / np.where(magnitude > 0, magnitude, 1.)
+
+    # A single pair screens the grid. Confirm each match with every receiver
+    # and frequency, using the strongest channel as the phase reference.
+    count, _, bins = steering.shape
+    pair = steering[[0, -1], :, -1].astype(np.complex128)
+    signature = phases(pair[0] * pair[1].conj())
+    # Two cross products contain four rounded factors, each with unit
+    # roundoff eps/2. Allow for their products and phase normalization.
+    single = 3 * np.finfo(np.float32).eps
+    double = 64 * np.finfo(float).eps
+
+    def stored(z):
+        # Selecting stored nodes during interpolation can promote them to complex128.
+        with np.errstate(over="ignore", under="ignore"):
+            return np.all(z == z.astype(np.complex64), axis=0)
+
+    analytic = (model is not None and model.attrs.get("mesh_type") == "free_field"
+                and "c_sound" in model.attrs and steering.dtype == np.complex128
+                and (model.sources is not None or "plane_reference_m" in model.attrs))
+    columns = max(1, _SRP_BLOCK_BYTES // (128 * count * bins))
+
+    def matches(best):
+        other = np.flatnonzero(abs(signature - signature[best]) <= single)
+        other = other[other != best]
+        if not other.size:
+            return other
+        a = steering[:, best, :].astype(np.complex128)
+        ref = np.argmax(abs(a), axis=0)
+        a_stored = stored(a)
+        f = np.arange(bins)
+        if method == "srp-phat":
+            a = phases(a)
+        keep = np.empty(len(other), bool)
+        for start in range(0, len(other), columns):
+            rows = slice(start, start + columns)
+            b = steering[:, other[rows], :].astype(np.complex128)
+            tol = np.where(a_stored & stored(b), single, double)
+            if method == "srp-phat":
+                b = phases(b)
+            left = a[:, None, :] * b[ref, :, f].T
+            right = b * a[ref, f]
+            limit = tol * np.maximum(abs(left), abs(right))
+            same = abs(left - right) <= limit
+            if analytic and not same.all():
+                shift = _steering_roundoff(model, band, best, other[rows], method)
+                if shift is not None:
+                    shift /= shift[ref, :, f].T
+                    same |= abs(left - right * shift) <= limit
+            same &= (a[:, None, :] == 0) == (b == 0)
+            keep[rows] = same.all(axis=(0, 2))
+        return other[keep]
+
+    return matches
+
+
 def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
-              search: str = "azimuth", sources=None) -> dict:
+              search: str = "azimuth", sources=None, *, min_separation=None) -> dict:
     """Estimate the angular error for each source direction using a steering table.
 
     Parameters
@@ -1447,6 +1792,9 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     sources : array_like of int, optional
         Indices of the directions of `truth` to test, in output order.
         Each source is compared with all directions in `model`. Default: all sources.
+    min_separation : float, optional
+        Report the strongest alternative direction at least this many degrees from the
+        estimate. The separation is a great-circle angle in (0, 180].
 
     Returns
     -------
@@ -1454,10 +1802,20 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         ``"true"`` and ``"estimate"`` (unit vectors, shape (S, 3)), ``"angle"`` (great-circle
         error [deg], shape (S,)) and, with ``search="azimuth"``, ``"azimuth_error"`` [deg].
         ``"elevation_error"`` is the estimated elevation minus the true elevation [deg].
-        ``"ambiguous"`` marks sources with distinct directions tied for the highest score.
+        ``"ambiguous"`` marks ties between distinct directions. This includes directions
+        with indistinguishable relative microphone responses at the stored precision,
+        even if roundoff changes the score. For free-field sources, this includes
+        rounding in relative delays and in the distance ratios of point sources.
+        SRP-PHAT compares phases only.
         ``"angle_bounds"`` gives the minimum and maximum great-circle errors [deg] among
         the tied directions, shape (S, 2). ``"elevation_bounds"`` gives the corresponding
         range of signed elevation errors. The estimate uses the first maximum.
+
+        With ``min_separation``, ``alternative`` gives the competing unit vectors, shape (S, 3).
+        ``separation`` is their angular distance from the estimates [deg]. ``score_gap`` is the
+        difference between the highest and competing scores, averaged over frequency bins
+        and, for SRP-PHAT, microphone pairs.
+        All three fields contain NaN where no direction meets the separation requirement.
 
     Raises
     ------
@@ -1474,8 +1832,10 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         If microphone positions match uniquely within one micrometre but in a
         different order. The calculation uses the supplied channel order.
     """
+    truth = _steering_inputs(truth)
+    model = _steering_inputs(model)
     if (truth.p.shape[0] != model.p.shape[0] or truth.freqs.shape != model.freqs.shape
-            or not np.allclose(truth.freqs, model.freqs)):
+            or not np.array_equal(truth.freqs, model.freqs)):
         raise ValueError("truth and model need the same receivers and frequencies")
     f_sel = _band_mask(truth.freqs, band)
     if not f_sel.any():
@@ -1484,7 +1844,13 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         raise ValueError("method must be 'srp-phat' or 'music'")
     if search not in ("azimuth", "full"):
         raise ValueError("search must be 'azimuth' or 'full'")
-    src = np.arange(len(truth.doa)) if sources is None else np.asarray(sources)
+    if min_separation is not None:
+        gap = np.asarray(unmasked(min_separation, "min_separation"))
+        if gap.ndim or gap.dtype.kind not in "iuf" or not 0 < gap <= 180:
+            raise ValueError("min_separation must be an angle in (0, 180] degrees")
+        gap = float(gap)
+    src = (np.arange(len(truth.doa)) if sources is None
+           else np.asarray(unmasked(sources, "sources")))
     if src.ndim != 1 or (src.size and src.dtype.kind not in "iu"):
         raise ValueError("sources must be a one-dimensional array of integer indices")
     _check_bounds(src, "sources", len(truth.doa))
@@ -1494,19 +1860,40 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
         warnings.warn("Microphone positions match in a different order. "
                       "Check the channel order in truth and model.", stacklevel=2)
     S = model.p[:, :, f_sel]
+    aliases = _stored_aliases(S, method, model, f_sel)
     est = np.empty((len(src), 3))
     bounds = np.empty((len(src), 2))
     elevation_bounds = np.empty_like(bounds)
     true = truth.doa[src]
     elevation = _elevation_degrees(true)
     ambiguous = np.zeros(len(src), dtype=bool)
+    if min_separation is not None:
+        alternative = np.full_like(est, np.nan)
+        separation = np.full(len(src), np.nan)
+        score_gap = np.full(len(src), np.nan)
+        scale = int(f_sel.sum())
+        if method == "srp-phat":
+            r = len(model.p)
+            scale *= r * (r - 1) // 2
     for n, (s, scores) in enumerate(_direction_scores(truth.p, src, f_sel, S, method)):
         if (not np.isfinite(scores).all() or not scores.any()
                 or (scores.size > 1 and np.allclose(scores, scores[0], rtol=1e-12, atol=1e-14))):
             raise ValueError(f"no direction can be resolved for source {s} in the selected band")
         best = int(np.argmax(scores))
         est[n] = model.doa[best]
+        if min_separation is not None:
+            angles = angle_between(est[n], model.doa)
+            eligible = np.flatnonzero((angles > 1e-9) & (angles >= gap - 1e-12))
+            if eligible.size:
+                second = eligible[np.argmax(scores[eligible])]
+                alternative[n] = model.doa[second]
+                separation[n] = angles[second]
+                score_gap[n] = (scores[best] - scores[second]) / scale
         tied = np.flatnonzero(scores[best] - scores <= 1e-14 + 1e-12 * abs(scores[best]))
+        if aliases is not None:
+            extra = aliases(best)
+            if extra.size:
+                tied = np.union1d(tied, extra)
         if tied.size > 1:
             candidates = model.doa[tied]
             if np.any(angle_between(est[n], candidates) > 1e-9):
@@ -1522,6 +1909,8 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
     out = {"true": true, "estimate": est, "angle": angle, "ambiguous": ambiguous,
            "angle_bounds": bounds, "elevation_error": elevation_error,
            "elevation_bounds": elevation_bounds}
+    if min_separation is not None:
+        out.update(alternative=alternative, separation=separation, score_gap=score_gap)
     if search == "azimuth":
         az_t = np.degrees(np.arctan2(true[:, 1], true[:, 0]))
         az_e = np.degrees(np.arctan2(est[:, 1], est[:, 0]))
@@ -1530,11 +1919,15 @@ def doa_error(truth: Table, model: Table, band=None, method: str = "srp-phat",
 
 
 def summarize(err: dict, key: str = None) -> str:
-    """Summarize absolute and signed angular errors in degrees."""
-    e = err[key or ("azimuth_error" if "azimuth_error" in err else "angle")]
+    """Summarize angular errors in degrees, including bias for azimuth and elevation."""
+    key = key or ("azimuth_error" if "azimuth_error" in err else "angle")
+    e = err[key]
     a = np.abs(e)
-    summary = (f"mean |err| {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, "
-               f"max {a.max():.2f}, mean signed {e.mean():+.2f}")
+    measure = "great-circle error" if key == "angle" else "|err|"
+    summary = (f"mean {measure} {a.mean():.2f} deg, 95th pct {np.percentile(a, 95):.2f}, "
+               f"max {a.max():.2f}")
+    if key != "angle":
+        summary += f", mean signed {e.mean():+.2f}"
     count = np.count_nonzero(err.get("ambiguous", False))
     if count:
         summary += f", {count} of {len(a)} with tied directions"

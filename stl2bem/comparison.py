@@ -11,9 +11,9 @@ import h5py
 import numpy as np
 
 from ._inputs import (axis_value, coordinates, directions, elevation_groups, frequencies,
-                      positive_count, source_positions)
+                      positive_count, source_positions, unmasked)
 from ._metadata import file_error, file_label
-from ._table_io import (pressure_axes, previous_precision_notice, read_pressure,
+from ._table_io import (plane_wave_dc, pressure_axes, previous_precision_notice, read_pressure,
                         warn_unverified_solve)
 from .analysis import Table, _ring_indices
 from .report import _azimuths, _csv_output, _mesh_summary
@@ -22,6 +22,7 @@ from .report import _azimuths, _csv_output, _mesh_summary
 @contextmanager
 def _open(table):
     if isinstance(table, Table):
+        unmasked(table.p, "pressure")
         hz = frequencies(table.freqs)
         grid = directions(table.doa, stored=True)
         pos = coordinates(table.positions, "receivers")
@@ -74,6 +75,8 @@ def _free_field(table):
 
 
 def _match(a, b, max_shift, *, joining=False):
+    if joining and a.attrs.get("rigid_plane_z") != b.attrs.get("rigid_plane_z"):
+        raise ValueError("cannot join tables with different rigid_plane_z settings")
     left, right = _convention(a), _convention(b)
     if left is not None and right is not None and left != right:
         raise ValueError("pressure conventions differ between the tables")
@@ -136,7 +139,7 @@ def _pressure(table, done, index, receivers, sources):
     if not np.isfinite(p).all():
         raise ValueError(f"non-finite pressure at {axis_value(hz)} Hz")
     if (hz == 0 and table.sources is None and "setup_sha256" in table.attrs
-            and not np.all(p == 1)):
+            and not np.all(p == plane_wave_dc(table.attrs))):
         raise ValueError("inconsistent plane-wave pressure at 0 Hz")
     return p
 
@@ -363,15 +366,31 @@ def join_frequencies(*tables):
         for i, (_, index, column) in enumerate(records):
             table, done = opened[index]
             p[:, :, i] = _pressure(table, done, column, receivers, directions)
-        keys = ("c_sound", "origin_shift", "convention", "normalized_directions")
+        keys = ("c_sound", "origin_shift", "convention", "normalized_directions",
+                "rigid_plane_z")
         attrs = {k: first.attrs[k] for k in keys if k in first.attrs}
         attrs["incidence"] = incidence
+        if incidence == "point" and any(t.attrs.get("explicit_ranges") for t, _ in opened):
+            attrs["explicit_ranges"] = True
         if any(table._frequency_interpolated for table, _ in opened):
             attrs["frequency_interpolated"] = True
+            gap = max(table.attrs.get("interpolation_spacing_hz", 0.) for table, _ in opened)
+            if gap:
+                attrs["interpolation_spacing_hz"] = gap
         if "origin_shift" in attrs:
             attrs["origin_shift"] = np.array(attrs["origin_shift"], copy=True)
         if _free_field(first):
             attrs["mesh_type"] = "free_field"
+            refs = {}
+            for table, _ in opened:
+                origin = table.attrs.get("plane_reference_m")
+                if origin is not None:
+                    for f in table.freqs:
+                        refs[f] = origin.get(f) if isinstance(origin, dict) else origin
+            if refs:
+                common = next(iter(refs.values()))
+                attrs["plane_reference_m"] = (common if len(refs) == len(hz)
+                                              and all(r == common for r in refs.values()) else refs)
         sources = None if first.sources is None else first.sources.copy()
         rows = first._input_rows
         for table, _ in opened[1:]:

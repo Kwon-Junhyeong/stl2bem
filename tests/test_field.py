@@ -27,10 +27,24 @@ def test_field_point_rejected_before_writing(cube, point, reason, source, tmp_pa
     name = "point source" if source else "receiver"
     points = [[.2, 0, 0], point]
     data = dict(sources=points, receivers=[[.3, 0, 0]]) if source else dict(receivers=points)
-    with pytest.raises(ValueError, match=f"{name} 1 .*{reason}"):
+    label = 2 if source else 1
+    with pytest.raises(ValueError, match=f"{name} {label} .*{reason}"):
         solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [500.], [[1, 0, 0]],
                     path, backend="numpy", use_chief=False, verbose=False, **data)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("axis", [[1, 0, 0], [1, 1, 0], [1, 1, 1]])
+def test_source_clearance_at_faces_edges_and_vertices(cube, axis, tmp_path):
+    m = cube
+    u = np.asarray(axis)
+    source = .1 * u + .001 * u / np.linalg.norm(u)
+    message = r"Point source 2 is 1 mm from a triangle with a 282.8 mm edge"
+    with pytest.warns(RuntimeWarning, match=message) as notices:
+        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [0., 300.], None,
+                    tmp_path / "sources.h5", sources=[[1., 0, 0], source],
+                    receivers=[[.4, .3, .2]], backend="numpy", use_chief=False, verbose=False)
+    assert len(notices) == 1
 
 
 def test_sealed_cavity(cube):

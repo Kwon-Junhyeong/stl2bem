@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-31
+
+### Added
+
+- `rigid_plane_z` includes reflections between a rigid body and a plane
+  below it. The body and microphones must be clear of the plane.
+- `source_edge_ratio` refines triangles near point sources and, in field
+  mode, near the microphones.
+- `fuse_touching=True` joins STEP solids that share a face.
+- `compare_recordings` compares synchronized spectra with a response
+  table, allowing for channel order and an unknown source spectrum.
+- `doa_error` can report the best alternative direction at least
+  `min_separation` degrees from the estimate.
+- `interpolate_frequencies` can correct a rational fit with a spline.
+  `suggest_frequency_checks` accepts a second fit order for comparison.
+- `cpu_band_threads` enables C++ assembly across frequencies for rigid
+  bodies in free space. It requires a source build with `STL2BEM_BUILD_BAND=1`.
+
+### Changed
+
+- `simulate` and `solve_table` compute solid angles more accurately near
+  edges and on thin triangles. Pressures can change for the same mesh.
+- `simulate_vented` includes the exterior radiation load in the cavity
+  and port calculation. Pressures can change near resonances for the
+  same input.
+- In surface mode, `simulate` and `inspect_microphones` warn when distinct
+  microphone positions project to the same point. They reject microphones
+  on sealed inner walls.
+- `Table.impulse_response` warns when a direct or reflected arrival
+  falls outside the time window.
+- `write_sofa` exports spectra and impulse responses in blocks when given
+  an HDF5 path and a version of `sofar` that supports stream verification.
+  Pressure tables use less HDF5 padding on large direction grids.
+
+### Fixed
+
+- Fixed changes in the `simulate_vented` port mesh when translating a housing.
+- `doa_error` accounts for directions that become indistinguishable
+  at the precision of the stored table.
+- `doa_error` detects mirror directions for plane waves and point sources
+  in free space, including after joining frequency bands. It also checks
+  delays that differ by whole cycles and point sources with proportional
+  distances to the microphones.
+- `simulate` rejects masked microphone positions, frequencies and angles.
+  `solve_table` rejects masked mesh and boundary data.
+- `azimuth_ring` requires a positive integer count and a finite elevation.
+- `Table.select` rejects masked indices. `write_csv` and `write_sofa`
+  reject masked pressures.
+- `join_frequencies` preserves explicit point source distances.
+- Memory estimates account for `--max_frequencies`. The `--resume` option
+  reports a switch between receiver and direction solves.
+
 ## 0.10.0 - 2026-12-29
 
 ### Added

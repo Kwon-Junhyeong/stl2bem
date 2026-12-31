@@ -682,37 +682,8 @@ def test_automatic_krylov_choice(tmp_path, monkeypatch):
     assert np.abs(p[:, :, 0] - ref[:, :, 0]).max() < 1e-4 * np.abs(ref).max()
 
 
-def test_surface_receivers_do_not_depend_on_the_evaluation_height(tmp_path):
-    """The corrected surface value holds at zero height; with the receiver rows in double precision
-    a nanometre height works in single precision too, and the table no longer depends on it.
-    """
-    a = 0.1
-    m = mesh_from_arrays(*icosphere(a, 2))
-    mics = np.random.default_rng(0).normal(size=(4, 3))
-    mics = a * mics / np.linalg.norm(mics, axis=1, keepdims=True)
-    doa = spherical_doa_grid(12, 5)[0]
-    pts = chief_points(m, n=8, seed=0, use_gpu=False, verbose=False)
-    p = {}
-    for precision, offset in (("double", 1e-11), ("double", 1e-9), ("single", 1e-9),
-                              ("double", 1e-6)):
-        rec, w, _ = surface_receivers(mics, m, offset=offset, verbose=False)
-        fn = tmp_path / f"{precision}{offset}.h5"
-        solve_table(m.verts, m.tris, m.centroids, m.normals, m.areas, [3000.0], doa, str(fn),
-                    receivers=rec, receiver_elements=w, chief_points=pts, backend="numpy",
-                    precision=precision, verbose=False)
-        p[precision, offset] = load_table(fn).p
-    ref = p["double", 1e-11]
-    scale = np.abs(ref).max()
-    # the error grows linearly with the height
-    assert np.abs(p["double", 1e-9] - ref).max() < 1e-5 * scale
-    assert np.abs(p["single", 1e-9] - ref).max() < 3e-5 * scale
-    assert np.abs(p["double", 1e-6] - ref).max() > 1e-4 * scale
-
-
 def test_iterative_rigid_sphere(tmp_path):
-    """Surface microphones on a 1280-element sphere against the series solution (single precision,
-    tol 1e-5): the error of the element size, as with the direct solver (< 0.8 %).
-    """
+    """Compare iterative surface pressures with the rigid-sphere series."""
     a = 0.1
     m = mesh_from_arrays(*icosphere(a, 3))
     rng = np.random.default_rng(0)
@@ -991,8 +962,12 @@ def test_mixed_gmres_translated_mesh(tmp_path):
         np.testing.assert_allclose(f["p"][:], g["p"][:], rtol=1e-6, atol=1e-7)
 
 
-def test_mixed_gmres_collapsed_triangles(tmp_path):
-    v, t = box(.1, .1, 1e-5, 1)
+@pytest.mark.parametrize("width, reason", [
+    (.001, "triangle collapses"),
+    (.1, "High aspect ratio"),
+])
+def test_mixed_gmres_thin_boxes(tmp_path, width, reason):
+    v, t = box(width, width, 1e-5, 1)
     shift = np.array([0., 0., 256.])
     mesh = mesh_from_arrays(np.vstack([v - shift, v + shift]), np.vstack([t, t + len(v)]))
     args = (mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
@@ -1000,7 +975,7 @@ def test_mixed_gmres_collapsed_triangles(tmp_path):
     kw = dict(solver="iterative", panel_indices=[0], backend="numpy", use_chief=False,
               verbose=False, tol=1e-8)
     a, b = tmp_path / "mixed.h5", tmp_path / "double.h5"
-    with pytest.warns(RuntimeWarning, match="triangle collapses") as caught:
+    with pytest.warns(RuntimeWarning, match=reason) as caught:
         solve_table(*args, a, precision="mixed", **kw)
     assert len(caught) == 1
     solve_table(*args, b, precision="double", **kw)

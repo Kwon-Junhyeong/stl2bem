@@ -9,6 +9,8 @@ import math
 
 import numpy as np
 
+from ._solid_angle import _product
+
 try:
     import numba as nb
     from numba import types
@@ -27,7 +29,8 @@ def available() -> bool:
 
 def supported(el, integration: str) -> bool:
     """True if the compiled products apply: Numba installed, NumPy arrays, analytic integration."""
-    return available() and not el.bk.gpu and integration == "analytic"
+    return (available() and not el.bk.gpu and integration == "analytic"
+            and (not el._guard_angles or el.real_dtype == np.float64))
 
 
 def phase_in_range(k, x, el) -> bool:
@@ -193,6 +196,50 @@ if nb is not None:
         ni = si if u < small else sn - u * cs
         return nr, ni, sn, cs, one if u < small else r * r
 
+    _split = nb.njit(**jit)(_product)
+
+    @nb.njit(**jit)
+    def _component(a, b, da, db, i, j):
+        p, dp = _split(a[i], b[j])
+        q, dq = _split(a[j], b[i])
+        r = (da[i] * b[j] - da[j] * b[i]) + (a[i] * db[j] - a[j] * db[i])
+        return ((p - q) + (dp - dq)) + r
+
+    @nb.njit(**jit)
+    def _sine(a, b, da, db, length):
+        u = _component(a, b, da, db, 1, 2) / length
+        v = _component(a, b, da, db, 2, 0) / length
+        w = _component(a, b, da, db, 0, 1) / length
+        d = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / length
+        h = (u * u + v * v + w * w) / (1. - d) if d < 0. else 1. + d
+        return u, v, w, h
+
+    @nb.njit(**jit)
+    def _roundoff(a, v, x):
+        d = a - v
+        return (v - (a - d)) - (x + d)
+
+    @nb.njit(**jit)
+    def _low(a, v, j, x):
+        return (_roundoff(a[0], v[0, j], x[0]), _roundoff(a[1], v[1, j], x[1]),
+                _roundoff(a[2], v[2, j], x[2]))
+
+    @nb.njit(**jit)
+    def _slender_angle(x, a, b, c, v0, v1, v2, j, la, lb, lc):
+        """Keep the small terms of the ray differences and the three cross products."""
+        ab = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) * lc
+        ac = (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]) * lb
+        bc = (b[0] * c[0] + b[1] * c[1] + b[2] * c[2]) * la
+        da, db, dc = _low(a, v0, j, x), _low(b, v1, j, x), _low(c, v2, j, x)
+        if ac > bc and ac >= ab:
+            a, b, c, da, db, dc, la, lb, lc = b, c, a, db, dc, da, lb, lc, la
+        elif ab > bc:
+            a, b, c, da, db, dc, la, lb, lc = c, a, b, dc, da, db, lc, la, lb
+        u, v, w, g = _sine(a, b, da, db, la * lb)
+        p, q, r, h = _sine(a, c, da, dc, la * lc)
+        n = a[0] * (v * r - w * q) + a[1] * (w * p - u * r) + a[2] * (u * q - v * p)
+        return math.atan2(n / la + 0., u * p + v * q + w * r + g * h)
+
     @nb.njit(inline="always", **jit)
     def _panel_angle(x0, x1, x2, V0, V1, V2, N2, j, zero):
         a0 = V0[0, j] - x0; a1 = V0[1, j] - x1; a2 = V0[2, j] - x2
@@ -201,11 +248,15 @@ if nb is not None:
         la = math.sqrt(a0 * a0 + a1 * a1 + a2 * a2)
         lb = math.sqrt(b0 * b0 + b1 * b1 + b2 * b2)
         lc = math.sqrt(c0 * c0 + c1 * c1 + c2 * c2)
-        trip = a0 * N2[0, j] + a1 * N2[1, j] + a2 * N2[2, j]
+        trip = a0 * N2[0][j] + a1 * N2[1][j] + a2 * N2[2][j]
         den = (la * lb * lc + (a0 * b0 + a1 * b1 + a2 * b2) * lc
                + (a0 * c0 + a1 * c1 + a2 * c2) * lb + (b0 * c0 + b1 * c1 + b2 * c2) * la)
         edge = (trip == zero) & (den >= -(f4(32) * np.finfo(V0.dtype).eps) * la * lb * lc)
         angle = zero if edge else _atan2(trip, den)
+        if (isinstance(N2, tuple) and trip != 0. and lb != 0. and lc != 0.
+                and abs(den) + abs(trip) < 1.e-4 * la * (la + lb) * (la + lc)):
+            angle = _slender_angle((x0, x1, x2), (a0, a1, a2), (b0, b1, b2),
+                                    (c0, c1, c2), V0, V1, V2, j, la, lb, lc)
         return angle
 
     @nb.njit(inline="always", **jit)
@@ -299,7 +350,7 @@ if nb is not None:
         v00, v01, v02 = V0[0, j], V0[1, j], V0[2, j]
         v10, v11, v12 = V1[0, j], V1[1, j], V1[2, j]
         v20, v21, v22 = V2[0, j], V2[1, j], V2[2, j]
-        n0, n1, n2 = N2[0, j], N2[1, j], N2[2, j]
+        n0, n1, n2 = N2[0][j], N2[1][j], N2[2][j]
         m0, m1, m2 = NR[0, j], NR[1, j], NR[2, j]
         T = XT.shape[1]
         q0, q1, q2, wj = QP[0, 0, j], QP[0, 1, j], QP[0, 2, j], wq[0, j]
@@ -322,6 +373,10 @@ if nb is not None:
             w = wj * (rn / rs) * inv4pi / divisor
             edge = (trip == zero) & (den >= -(f4(32) * np.finfo(V0.dtype).eps) * la * lb * lc)
             angle = zero if edge else _atan2(trip, den)
+            if (isinstance(N2, tuple) and trip != 0. and lb != 0. and lc != 0.
+                    and abs(den) + abs(trip) < 1.e-4 * la * (la + lb) * (la + lc)):
+                angle = _slender_angle((x0, x1, x2), (a0, a1, a2), (b0, b1, b2),
+                                        (c0, c1, c2), V0, V1, V2, j, la, lb, lc)
             er[t] = angle * inv2pi + w * nr
             ei[t] = w * ni
             if v is not None:
@@ -352,6 +407,21 @@ if nb is not None:
                 out[i, j] = complex(er[i], ei[i])
             if boundary:
                 out[j, j] = 0.
+
+    @nb.njit(parallel=True, **jit)
+    def _image_columns(xt, image, k, v0, v1, v2, n2, normals, qp, weights, out):
+        """Accumulate the physical and image contributions in one boundary column."""
+        n = xt.shape[1]
+        for j in nb.prange(n):
+            er = np.empty(n, xt.dtype)
+            ei = np.empty(n, xt.dtype)
+            _col(j, xt, k, v0, v1, v2, n2, normals, qp, weights, er, ei, None)
+            for i in range(n):
+                out[i, j] = complex(er[i], ei[i])
+            out[j, j] = 0.
+            _col(j, image, k, v0, v1, v2, n2, normals, qp, weights, er, ei, None)
+            for i in range(n):
+                out[i, j] += complex(er[i], ei[i])
 
     @nb.njit(nogil=True, **jit)
     def _serial_columns(xt, k, v0, v1, v2, n2, normals, qp, weights, out):
@@ -540,7 +610,11 @@ def _geometry(el):
         for i, weight in enumerate(el.qw):
             np.multiply(weight, el.areas, out=wq[i], dtype=np.float64)
         qp = np.ascontiguousarray(np.asarray(el.qp).transpose(0, 2, 1), dtype=rdt)
-        g = (t(el.v0), t(el.v1), t(el.v2), t(el.n2), t(el.normals), qp, wq)
+        # A tuple of coordinate arrays selects the compensated kernel at compile time.
+        n2 = t(el.n2)
+        if el._guard_angles and rdt == np.float64:
+            n2 = tuple(n2)
+        g = (t(el.v0), t(el.v1), t(el.v2), n2, t(el.normals), qp, wq)
         el._cpu_geometry = g
     return g
 
@@ -552,6 +626,12 @@ def boundary_columns(k, el, out):
     xt = np.ascontiguousarray(el.centroids.T)
     assemble = _serial_columns if el._frequency_workers > 1 else _columns
     assemble(xt, np.dtype(el.real_dtype).type(k), *_geometry(el), out)
+
+
+def image_columns(k, image, el, out):
+    """Fill the double layer at the centroids and their reflections."""
+    xt = np.ascontiguousarray(el.centroids.T)
+    _image_columns(xt, np.ascontiguousarray(image.T), k, *_geometry(el), out)
 
 
 def target_columns(k, targets, el, out):

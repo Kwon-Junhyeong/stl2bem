@@ -1,10 +1,12 @@
 """Interior and exterior points on a closed triangle mesh."""
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 from scipy.spatial import cKDTree
 
-from ._inputs import ReceiverError, coordinates, surface_vertices
+from ._inputs import ReceiverError, coordinates, longest_edges, surface_vertices
 from .chief import points_inside
 from .panels import closest_points_on_triangles
 from .stl_io import _edge_report
@@ -13,12 +15,11 @@ from .stl_io import _edge_report
 _PAIR_LIMIT = 65536  # maximum number of point-triangle pairs per distance calculation
 
 
-def _near_surface(points, triangles, tol, clearance):
-    """Find boundary points and points within the clearance of any triangle."""
+def _triangle_distances(points, triangles, tol, clearance):
+    """Yield point and triangle indices and distances within expanded boxes."""
     lo, hi = triangles.min(axis=1), triangles.max(axis=1)
     center = (lo + hi) / 2
     radius = np.max(hi - lo, axis=1) / 2 + clearance + 2 * tol
-    near = np.zeros(len(points), bool)
     for start in range(0, len(points), _PAIR_LIMIT):
         block = points[start:start + _PAIR_LIMIT]
         tree = cKDTree(block)
@@ -36,9 +37,34 @@ def _near_surface(points, triangles, tol, clearance):
             p = block[rows]
             closest = closest_points_on_triangles(p, *triangles[cols].transpose(1, 0, 2))
             distance = np.linalg.norm(p - closest, axis=1)
-            near[start + rows[(distance <= tol) | (distance < clearance)]] = True
+            yield start + rows, cols, distance
             first = last
+
+
+def _near_surface(points, triangles, tol, clearance):
+    """Find boundary points and points within the clearance of any triangle."""
+    near = np.zeros(len(points), bool)
+    for rows, _, distance in _triangle_distances(points, triangles, tol, clearance):
+        near[rows[(distance <= tol) | (distance < clearance)]] = True
     return near
+
+
+def warn_resolution(points, vertices, faces, *, receiver=False):
+    """Find the smallest point clearance relative to a local triangle edge."""
+    triangles = vertices[faces]
+    edge = longest_edges(vertices, faces)
+    limit = 1.
+    for rows, cols, distance in _triangle_distances(points, triangles, 0., edge):
+        ratio = distance / edge[cols]
+        j = ratio.argmin()
+        if ratio[j] < limit:
+            limit = ratio[j]
+            index, gap, length = rows[j], distance[j], edge[cols[j]]
+    if limit < 1.:
+        label = "Field microphone" if receiver else "Point source"
+        warnings.warn(f"{label} {index + 1} is {1000 * gap:.4g} mm from a triangle "
+                      f"with a {1000 * length:.4g} mm edge. Refine the mesh near this point "
+                      "and check convergence.", RuntimeWarning, stacklevel=3)
 
 
 def _enclosed(points, verts, tris, use_gpu):
@@ -90,7 +116,9 @@ def check_field_points(points, verts, tris, *, use_gpu=True, name="receiver"):
         if mask.any():
             if name == "receiver":
                 raise ReceiverError(mask.argmax(), reason)
-            raise ValueError(f"{name} {mask.argmax()} {reason}")
+            raise ValueError(f"{name} {mask.argmax() + 1} {reason}")
+    if name == "point source":
+        warn_resolution(points, np.asarray(verts, np.float64), np.asarray(tris))
 
 
 def interior_coordinates(points, verts, tris, dtype, *, use_gpu=True, origin=None):

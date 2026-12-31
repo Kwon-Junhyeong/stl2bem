@@ -17,6 +17,15 @@ def test_closed_shapes(shape, exterior_only):
     assert m.info["volume_m3"] > 0
 
 
+def test_point_contact_between_closed_shells():
+    v = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
+    t = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+    isolated = mesh_from_arrays(np.vstack((v, -v - 1)), np.vstack((t, t + 4)))
+    assert isolated.info["shell_count"] == 2
+    with pytest.raises(ValueError, match="Non-manifold vertex at .*0, 0, 0"):
+        mesh_from_arrays(np.vstack((v, -v[1:])), np.vstack((t, np.where(t, t + 3, 0))))
+
+
 def test_stl_round_trip_in_mm(tmp_path):
     """A mesh written as a binary STL in mm reads back in meters with the same closed, outward
     surface.

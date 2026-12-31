@@ -1,6 +1,7 @@
 """Coordinate, frequency and material inputs to the acoustic solvers."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 import operator
 from typing import NamedTuple
 
@@ -24,8 +25,8 @@ class ReceiverError(ValueError):
 
 def triangle_arrays(verts, tris):
     """Validate coordinates and indices before indexing the vertex array."""
-    verts = np.asarray(verts, np.float64)
-    tris = np.asarray(tris)
+    verts = np.asarray(unmasked(verts, "verts"), np.float64)
+    tris = np.asarray(unmasked(tris, "tris"))
     if not tris.size:
         raise ValueError("mesh contains no triangles")
     if not verts.size or not np.isfinite(verts).all():
@@ -63,9 +64,18 @@ def _affected_shell(tris, affected):
     return bool(np.any(100 * np.bincount(labels[affected], minlength=len(total)) >= total))
 
 
-def _triangle_sizes(verts, tris, areas):
-    longest = np.maximum.reduce([
+def longest_edges(verts, tris):
+    """Length of the longest edge of each triangle."""
+    return np.maximum.reduce([
         np.linalg.norm(verts[tris[:, i]] - verts[tris[:, i - 1]], axis=1) for i in range(3)])
+
+
+# Switch to compensated solid angles above this ratio of longest edge to height.
+SLENDER_RATIO = 1000.
+
+
+def _triangle_sizes(verts, tris, areas):
+    longest = longest_edges(verts, tris)
     # The centroid rule can supply three copies of the same point.
     heights = np.divide(2 * areas, longest, out=np.full_like(longest, np.inf), where=longest > 0)
     return longest, heights
@@ -186,6 +196,44 @@ def _loses_height(verts, tris, centers, heights, longest):
                            | (longest > 32 * heights))
 
 
+def _close_edge(vertices, centers):
+    """Check for a centroid almost on an edge of another panel."""
+    from scipy.spatial import cKDTree
+
+    if len(centers) < 2:
+        return False
+    # A face can be well shaped yet nearly touch another body. The sphere
+    # around its centroid covers its three edges and a narrow margin.
+    radii = np.linalg.norm(vertices - centers[:, None], axis=2).max(axis=1)
+    tree = cKDTree(centers)
+    radii *= 1.0001
+    counts = tree.query_ball_point(centers, radii, return_length=True)
+    rows = np.flatnonzero(counts > 1)
+    ends = counts[rows].cumsum()
+    start = 0
+    while start < len(rows):
+        previous = ends[start - 1] if start else 0
+        stop = max(start + 1, int(ends.searchsorted(previous + 32768, side="right")))
+        source = rows[start:stop]
+        start = stop
+        hits = tree.query_ball_point(centers[source], radii[source], return_sorted=False)
+        i = np.repeat(source, counts[source])
+        j = np.concatenate(hits).astype(np.intp, copy=False)
+        different = i != j
+        source = vertices[i[different]]
+        target = centers[j[different]]
+        for a in range(3):
+            edge = source[:, a - 1] - source[:, a]
+            ray = target - source[:, a]
+            length2 = np.einsum("ij,ij->i", edge, edge)
+            along = np.einsum("ij,ij->i", ray, edge)
+            delta = np.clip(along, 0., length2) / np.where(length2 == 0., 1., length2)
+            ray -= delta[:, None] * edge
+            if np.any(np.einsum("ij,ij->i", ray, ray) < 1.e-10 * length2):
+                return True
+    return False
+
+
 def operator_frame(verts, tris, centers, areas, k_max, opposing=None, tight_pair=False):
     """Choose an origin, coordinate precision and matrix precision.
 
@@ -208,7 +256,8 @@ def operator_frame(verts, tris, centers, areas, k_max, opposing=None, tight_pair
         sensitive = (longest > 32 * heights) | opposing
         if tight_pair or _affected_shell(tris, sensitive):
             return (center if move else None), True, True
-    if centered > limit:
+    if (centered > limit or np.any(longest > SLENDER_RATIO * heights)
+            or _close_edge(verts[tris], centers)):
         return (center if move else None), True, False
     if not move and extent <= limit and not _loses_height(verts, tris, centers, heights, longest):
         return None, False, False
@@ -220,7 +269,9 @@ def element_arrays(verts, tris, centroids, normals, areas):
     """Require one centroid, normal and positive area per triangle."""
     verts, tris = triangle_arrays(verts, tris)
     n = len(tris)
-    centroids, normals, areas = map(np.asarray, (centroids, normals, areas))
+    centroids = np.asarray(unmasked(centroids, "centroids"))
+    normals = np.asarray(unmasked(normals, "normals"))
+    areas = np.asarray(unmasked(areas, "areas"))
     for name, arr, shape in (("centroids", centroids, (n, 3)), ("normals", normals, (n, 3)),
                              ("areas", areas, (n,))):
         if arr.shape != shape or arr.dtype.kind not in "iuf" or not np.isfinite(arr).all():
@@ -230,9 +281,24 @@ def element_arrays(verts, tris, centroids, normals, areas):
     return verts, tris, centroids, normals, areas
 
 
+def is_sequence(values):
+    return isinstance(values, Sequence) and not isinstance(
+        values, (str, bytes, bytearray, memoryview, range))
+
+
+def unmasked(values, name):
+    """Check for missing entries before NumPy discards a mask during conversion."""
+    if is_sequence(values):
+        for item in values:
+            unmasked(item, name)
+    elif np.ma.is_masked(values):
+        raise ValueError(f"masked values in {name}")
+    return values.data if isinstance(values, np.ma.MaskedArray) else values
+
+
 def coordinates(points, name):
     """Return real coordinates of shape (n, 3)."""
-    x = np.asarray(points)
+    x = np.asarray(unmasked(points, name))
     if (x.ndim != 2 or x.shape[1] != 3 or not len(x) or x.dtype.kind not in "iuf"
             or not np.isfinite(x).all()):
         raise ValueError(f"{name} must have three finite coordinates per row and at least one row")
@@ -300,6 +366,7 @@ def workspace_mb(value):
 
 def positive_count(value, name):
     """Require a positive integer number of points or columns."""
+    value = unmasked(value, name)
     try:
         count = 0 if isinstance(value, (bool, np.bool_)) else operator.index(value)
     except TypeError:
@@ -311,7 +378,7 @@ def positive_count(value, name):
 
 def source_positions(sources):
     """Return point-source positions and unit directions, both of shape (S, 3)."""
-    sources = coordinates(np.atleast_2d(sources), "point sources")
+    sources = coordinates(np.atleast_2d(unmasked(sources, "sources")), "point sources")
     r0 = np.linalg.norm(sources, axis=1)
     if (r0 <= 0).any():
         raise ValueError("a point source at the origin cannot be normalized (move the origin "
@@ -355,11 +422,11 @@ def axis_value(value):
 
 def frequencies(freqs, c=343.0):
     """Validate the real frequency grid and wave speed before opening the output."""
-    f = np.asarray(freqs)
+    f = np.asarray(unmasked(freqs, "freqs"))
     if (f.ndim != 1 or not f.size or f.dtype.kind not in "iuf"
             or not np.isfinite(f).all() or (f < 0).any()):
         raise ValueError("frequencies must be a nonempty vector of finite nonnegative values")
-    speed = np.asarray(c)
+    speed = np.asarray(unmasked(c, "c"))
     if speed.ndim or speed.dtype.kind not in "iuf" or not np.isfinite(speed) or speed <= 0:
         raise ValueError("c must be a positive finite scalar")
     return f.astype(np.float64, copy=False)
@@ -368,14 +435,14 @@ def frequencies(freqs, c=343.0):
 def material_table(impedance, material_ids, rho, c, freqs, n):
     """Validate Z (M, F) and element IDs (N,), and tabulate jk beta (F, M+1) including rigid."""
     for name, value in (("rho", rho), ("c", c)):
-        value = np.asarray(value)
+        value = np.asarray(unmasked(value, name))
         if (value.ndim or value.dtype.kind not in "iuf" or not np.isfinite(value)
                 or value <= 0):
             raise ValueError(f"{name} must be a positive finite scalar")
     if (freqs.ndim != 1 or not freqs.size or not np.all(np.isfinite(freqs))
             or np.any(freqs < 0)):
         raise ValueError("impedance requires finite nonnegative frequencies")
-    z = np.asarray(impedance)
+    z = np.asarray(unmasked(impedance, "impedance"))
     if z.dtype.kind not in "iufc":
         raise ValueError("impedance must contain numeric values in Pa s/m")
     if z.ndim == 0:
@@ -387,7 +454,8 @@ def material_table(impedance, material_ids, rho, c, freqs, n):
     z = np.asarray(z, np.complex128)
     if not np.isfinite(z).all() or (z.real < 0).any() or (z == 0).any():
         raise ValueError("impedance must be finite and nonzero with nonnegative real part")
-    ids = np.ones(n, np.int64) if material_ids is None else np.asarray(material_ids)
+    ids = (np.ones(n, np.int64) if material_ids is None
+           else np.asarray(unmasked(material_ids, "material_ids")))
     if ids.shape != (n,) or ids.dtype.kind not in "iu":
         raise ValueError("material_ids must give one integer per final triangle")
     if (ids < 0).any() or (ids > len(z)).any():

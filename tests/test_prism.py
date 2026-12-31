@@ -36,6 +36,29 @@ def _surface(solid):
     return (verts - [5, 4, 2.5]) * [.002, .003, .001], index.reshape(-1, 3)
 
 
+def test_translated_port(tmp_path):
+    from stl2bem import simulate_vented
+
+    verts, tris = _surface(_solid())
+    vertices = verts * 1000
+    # The 6 mm and 18 mm port edges span one and three intervals, respectively.
+    vertices[:, 0] *= 1.5
+    vertices[:, 1] *= 2.
+    vertices[:, 2] = np.interp(vertices[:, 2], [-2.5, -1.5, 1.5, 2.5], [0., 2., 40., 43.])
+
+    def response(offset):
+        path = write_stl(tmp_path / "housing.stl", vertices[tris] + offset)
+        return simulate_vented(path, np.array([[-9., 0., 43.]]) + offset, units="mm",
+                               freqs=[0., 762., 7000.], azimuths=[5., 137.], max_edge=22.,
+                               section_edge=6., port_layers=2)
+
+    a = response(np.zeros(3))
+    b = response(np.array([128., -128., 128.]))
+    assert a.attrs["aperture_panels"] == b.attrs["aperture_panels"] == 24
+    np.testing.assert_allclose(a.positions, b.positions, atol=1e-15)
+    np.testing.assert_allclose(a.p, b.p, rtol=2e-6, atol=2e-6)
+
+
 def _area(xy):
     x, y = xy.T
     return (x @ np.roll(y, -1) - y @ np.roll(x, -1)) / 2

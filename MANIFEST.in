@@ -4,3 +4,4 @@ include examples/array/mics.csv
 include examples/devices/coupled.stl
 include examples/devices/head.stl
 include examples/gallery/models/star.stl
+include native/bindings.cpp native/geometry.hpp native/band.hpp native/lanes.hpp

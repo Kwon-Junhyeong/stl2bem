@@ -10,8 +10,9 @@ import warnings
 
 import numpy as np
 
-from ._field import check_field_points
-from ._inputs import ReceiverError, TriangleLimitError, coordinates, frequencies, positive_count
+from ._field import check_field_points, warn_resolution
+from ._inputs import (ReceiverError, TriangleLimitError, check_source_distance, coordinates,
+                      frequencies, positive_count, unmasked)
 from ._metadata import file_label
 from ._table_io import new_output
 from .analysis import Table, load_table
@@ -37,7 +38,10 @@ def microphone_positions(mesh, mics, units):
             raise ValueError("mic_units must be 'mm', 'cm' or 'm'")
         scale = _UNIT_SCALE[units]
     from_file = isinstance(mics, (str, os.PathLike))
-    rows = load_mic_positions(mics) if from_file else np.atleast_2d(np.asarray(mics))
+    if from_file:
+        rows = load_mic_positions(mics)
+    else:
+        rows = np.atleast_2d(unmasked(mics, "mics"))
     points = coordinates(rows, "mics") * scale - mesh.info["origin_shift"]
     if not np.isfinite(points).all():
         prefix = f"{file_label(mics)}: " if from_file else ""
@@ -72,7 +76,7 @@ def microphone_errors(inputs, *, cli=False):
 def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=True,
                    verbose=False, projections=None):
     """Return evaluation points, solver inputs and placement distances in metres."""
-    limit = np.asarray(max_dist)
+    limit = np.asarray(unmasked(max_dist, "max_receiver_dist"))
     if limit.ndim or limit.dtype.kind not in "iuf" or not np.isfinite(limit) or limit < 0:
         raise ValueError("max_receiver_dist must be finite and nonnegative")
     if mode == "surface":
@@ -88,9 +92,40 @@ def receiver_setup(mesh, points, mode, max_dist, *, offset=1e-9, resolve_seams=T
     raise ValueError("receivers must be 'surface', 'field' or 'snap'")
 
 
+def _point_grid(distance, grid):
+    if distance is None:
+        return None
+    d = np.asarray(unmasked(distance, "source_distance"))
+    if d.ndim or d.dtype.kind not in "iuf" or not np.isfinite(d) or d <= 0:
+        raise ValueError("source_distance must be positive and finite")
+    return float(d) * grid
+
+
+def _source_mesh(mesh, sources, ratio, max_triangles, verbose, field_mics):
+    if ratio is None:
+        return mesh
+    if sources is None:
+        raise ValueError("source_edge_ratio requires source_distance")
+    from .prep import refine_mesh
+
+    if field_mics is not None:
+        points, inputs = microphone_positions(mesh, *field_mics)
+        with microphone_errors(inputs):
+            check_field_points(points, mesh.verts, mesh.tris, use_gpu=False)
+        check_source_distance(sources, points)
+        sources = np.vstack((sources, points))
+    result = refine_mesh(mesh, sources=sources, source_edge_ratio=ratio,
+                         max_triangles=max_triangles)
+    if verbose:
+        print(f"  point sources: {len(mesh.tris)} to {len(result.tris)} triangles, "
+              f"edge to distance ratio at most {ratio:g}")
+    return result
+
+
 def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
                scale=None, allow_open=False, min_circle_segments=None, max_edge=None,
-               max_triangles=None, verbose=False):
+               max_triangles=None, verbose=False, sources=None, source_edge_ratio=None,
+               field_mics=None, fuse_touching=False):
     """Apply the same unit and origin settings to STL and STEP input."""
     if units not in ("mm", "cm", "m", "auto"):
         raise ValueError("units must be 'mm', 'cm' or 'm'")
@@ -107,13 +142,20 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
             raise ValueError("--scale and --allow_open_mesh apply only to STL input")
         mesh = mesh_from_step(path, units=units, target_edge=target_edge,
                               recenter=recenter, exterior_only=exterior_only,
-                              min_circle_segments=min_circle_segments, max_triangles=max_triangles)
+                              min_circle_segments=min_circle_segments, max_triangles=max_triangles,
+                              fuse_touching=fuse_touching)
+        mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose, field_mics)
         if verbose:
             print_report(mesh, c=c, f_max=f_max)
+            if fuse_touching:
+                print(f"  STEP solids: {mesh.info['n_solids']} before fusion, "
+                      f"{mesh.info['n_solids_after_fusion']} after")
             if min_circle_segments is not None:
                 print(f"  Closed circular edges: {mesh.info['n_circles']} "
                       f"(minimum {min_circle_segments} segments per circle)")
         return mesh
+    if not isinstance(fuse_touching, (bool, np.bool_)) or fuse_touching:
+        raise ValueError("fuse_touching applies only to STEP files")
     if min_circle_segments is not None:
         raise ValueError("min_circle_segments applies only to STEP files")
     if target_edge is not None:
@@ -126,7 +168,7 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
     if max_edge is not None:
         from .prep import refine_mesh
 
-        edge = np.asarray(max_edge)
+        edge = np.asarray(unmasked(max_edge, "max_edge"))
         if edge.ndim or edge.dtype.kind not in "iuf" or not np.isfinite(edge) or edge <= 0:
             raise ValueError("max_edge must be positive and finite")
         limit = float(edge) * mesh.info["scale_to_m"]
@@ -134,6 +176,7 @@ def model_mesh(path, *, units, recenter, exterior_only, target_edge, c, f_max,
         mesh.info.update(n_input_triangles=count, edge_limit_m=limit)
         if verbose:
             print(f"  STL      : {count} triangles before subdivision")
+    mesh = _source_mesh(mesh, sources, source_edge_ratio, max_triangles, verbose, field_mics)
     if verbose:
         print_report(mesh, c=c, f_max=f_max)
     return mesh
@@ -188,14 +231,16 @@ class MicrophonePlacement(NamedTuple):
 
 def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segments=None,
                         max_edge=None, max_triangles=None, receivers="surface", mic_units=None,
-                        max_receiver_dist=0.05, recenter="bbox", exterior_only=False
-                        ) -> list[MicrophonePlacement]:
+                        max_receiver_dist=0.05, recenter="bbox", exterior_only=False,
+                        source_edge_ratio=None, source_distance=None, azimuths=None,
+                        elevations=0, rigid_plane_z=None,
+                        fuse_touching=False) -> list[MicrophonePlacement]:
     """Check microphone placement for `simulate` without solving for pressure.
 
     Parameters
     ----------
     model : str or Path
-        Closed STL mesh or STEP model of separated solids.
+        Closed STL mesh or STEP model of solid parts.
     mics : str, Path or array_like of shape (3,) or (R, 3)
         Microphone file or coordinates in the CAD frame, in channel order.
     units : {"mm", "cm", "m"}
@@ -204,13 +249,24 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
         Target edge length in `units`, required for STEP files.
     min_circle_segments : int, optional
         Minimum number of segments on each closed circular STEP edge.
+    fuse_touching : bool
+        Join STEP solids that share a face before placing the microphones.
     max_edge : float, optional
         Subdivide STL triangles to this edge length limit in `units`.
     max_triangles : int, optional
         Maximum triangle count for the mesh.
+    source_edge_ratio, source_distance : float, optional
+        Apply the same local subdivision as in `simulate`. Give the distance
+        from the origin in metres and the same source directions.
+    azimuths, elevations : float or array_like, optional
+        Source angles in degrees. Specify azimuths when setting `source_distance`
+        or `source_edge_ratio`.
+    rigid_plane_z : float, optional
+        Verify the clearance above a rigid plane in metres after recentering.
     receivers : {"surface", "field", "snap"}
         Project to the surface, retain a point in exterior air, or use the
-        nearest unused triangle centroid in channel order.
+        nearest unused triangle centroid in channel order. Surface placement
+        warns if distinct inputs project to the same point.
     mic_units : {"mm", "cm", "m"}, optional
         Override the microphone coordinate unit.
     max_receiver_dist : float
@@ -231,10 +287,18 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
     ValueError
         If a microphone cannot be placed in the requested mode.
     """
+    if (source_distance is not None or source_edge_ratio is not None) and azimuths is None:
+        raise ValueError("provide azimuths when checking point sources")
+    if rigid_plane_z is not None and source_distance is not None:
+        raise ValueError("rigid_plane_z requires plane waves")
+    grid = direction_grid(0 if azimuths is None else azimuths, elevations)
+    sources = _point_grid(source_distance, grid)
     mesh = model_mesh(model, units=units, recenter=recenter, exterior_only=exterior_only,
-                      c=343., f_max=0., target_edge=target_edge,
+                      c=343., f_max=0., target_edge=target_edge, fuse_touching=fuse_touching,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
-                      max_triangles=max_triangles)
+                      max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
+                      sources=sources,
+                      field_mics=(mics, mic_units) if receivers == "field" else None)
     points, inputs = microphone_positions(mesh, mics, mic_units)
     projections = []
     with microphone_errors(inputs):
@@ -242,6 +306,18 @@ def inspect_microphones(model, mics, *, units, target_edge=None, min_circle_segm
                                                  projections=projections)
         if receivers == "field":
             check_field_points(points, mesh.verts, mesh.tris, use_gpu=False)
+    if rigid_plane_z is not None:
+        from ._inputs import surface_vertices
+        from ._plane import plane_gap, plane_height
+
+        height = plane_height(rigid_plane_z, surface_vertices(mesh.verts, mesh.tris),
+                              grid, positions)
+        plane_gap(mesh.verts, mesh.tris, height)
+    if sources is not None:
+        check_field_points(sources, mesh.verts, mesh.tris, use_gpu=False, name="point source")
+        check_source_distance(sources, positions)
+        if receivers == "field":
+            warn_resolution(positions, mesh.verts, mesh.tris, receiver=True)
     if receivers == "surface":
         projections = _locate_inputs(points, mesh, projections)
     else:
@@ -262,19 +338,24 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
              solver="direct", tol=1e-5, maxiter=None, time_limit=None, resume=False,
              chief_band=False, integration="auto", dyn_quad=1, max_frequencies=None,
              save_adjoint=False, check_pressure=False,
-             reuse_adjoint=False, frequency_workers=1) -> Table | np.ndarray:
+             reuse_adjoint=False, frequency_workers=1, rigid_plane_z=None,
+             source_edge_ratio=None, fuse_touching=False, cpu_band_threads=None,
+             budget_mb=256.) -> Table | np.ndarray:
     """Compute microphone transfer functions for selected frequencies and angles.
 
     Parameters
     ----------
     model : str or Path
-        Closed STL mesh or a STEP file containing one or more separated solids.
+        Closed STL mesh or a STEP file containing one or more solids.
     target_edge : float, optional
         Target triangle edge length in the selected units. Required for STEP files.
         The CAD file supplies its own geometry unit.
     min_circle_segments : int, optional
         Minimum number of segments on each closed circular STEP edge. Does not affect
         circles made of separate arcs.
+    fuse_touching : bool
+        Join STEP solids that share a face. Use only for sealed joints.
+        Overlaps and contacts limited to a point or an edge are rejected.
     max_edge : float, optional
         Subdivide a closed STL until all edges meet this length limit in STL units.
     max_triangles : int, optional
@@ -295,6 +376,7 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         stays in memory.
     receivers : {"surface", "field", "snap"}
         Project to the surface, evaluate in air, or use the nearest unused centroid.
+        Surface placement warns if distinct inputs project to the same point.
         Use `inspect_microphones` to check the placement in the CAD frame.
     mic_units : {"mm", "cm", "m"}, optional
         Override the length unit of the microphone coordinates.
@@ -306,6 +388,15 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Omit closed shells inside the body.
     source_distance : float, optional
         Point source distance from the phase reference in metres. The default is a plane wave.
+    source_edge_ratio : float, optional
+        Subdivide triangles until the longest edge is at most this multiple of
+        the distance to the nearest point source or field microphone. Requires
+        source_distance. Smaller ratios give finer meshes. Use max_triangles
+        to limit the mesh size.
+    rigid_plane_z : float, optional
+        Height of a rigid reflecting plane in metres after recentering. Leave an
+        air gap below the body and all microphones. Requires nonnegative elevations,
+        plane waves, a rigid body and the direct solver in double precision.
     c : float
         Speed of sound in m/s.
     impedance : complex or array_like, optional
@@ -319,7 +410,8 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         Mixed precision uses single precision factors for direct refinement or
         single precision GMRES products with double precision residuals. See `solve_table`.
     integration : {"auto", "analytic", "near", "centroid"}
-        By default, close opposing panels trigger near integration.
+        By default, close opposing panels or a narrow gap above a rigid plane
+        trigger near integration.
         Surface receivers cannot use ``"centroid"``.
     dyn_quad : {1, 3, 7}
         Number of quadrature points per triangle for the dynamic term.
@@ -350,9 +442,18 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         sweep with double or mixed precision.
     frequency_workers : int, optional
         Factor up to this many frequencies concurrently on the CPU. Values
-        above one require direct solves for rigid plane waves in
-        double precision and require a separate matrix per worker. Use
-        single-threaded BLAS and omit `time_limit`. Default is one.
+        above one require plane waves on a rigid body and a direct
+        solver in double precision. Each worker needs a separate matrix.
+        Use single-threaded BLAS and omit `time_limit`. Default is one.
+    cpu_band_threads : int or None, optional
+        Use 1 to 64 threads in the optional C++ extension to assemble boundary
+        matrices. Requires a direct CPU solve in double precision, a rigid body
+        in free space, plane waves, one frequency worker, analytic or near
+        integration with one or three quadrature points and no time limit.
+        The default leaves the extension disabled.
+    budget_mb : float
+        Workspace budget in MiB, as in `solve_table`. With `cpu_band_threads`,
+        the cached geometry and matrices use up to this much additional memory.
     resume : bool or "check"
         True continues a sweep saved in out. "check" compares the settings
         with the existing file without solving or changing the file.
@@ -375,27 +476,26 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
         raise ValueError("save_adjoint requires plane waves and an output path (out)")
     if (resume or budget or max_frequencies is not None) and out is None:
         raise ValueError("time_limit, max_frequencies and resume require an output path (out)")
-    freqs = frequencies(np.atleast_1d(freqs), c)
+    freqs = frequencies(np.atleast_1d(unmasked(freqs, "freqs")), c)
     if np.any(np.diff(freqs) <= 0):
         raise ValueError("freqs must be in increasing order without duplicates")
     grid = direction_grid(azimuths, elevations)
-    if source_distance is not None:
-        distance = np.asarray(source_distance)
-        if (distance.ndim or distance.dtype.kind not in "iuf"
-                or not np.isfinite(distance) or distance <= 0):
-            raise ValueError("source_distance must be positive and finite")
+    sources = _point_grid(source_distance, grid)
     if not resume and out is not None and Path(out).exists():
         raise FileExistsError(f"{file_label(out)} already exists")
     mesh = model_mesh(model, units=units, recenter=recenter, exterior_only=exterior_only,
-                      c=c, f_max=freqs.max(), target_edge=target_edge,
+                      c=c, f_max=freqs.max(), target_edge=target_edge, fuse_touching=fuse_touching,
                       min_circle_segments=min_circle_segments, max_edge=max_edge,
-                      max_triangles=max_triangles)
+                      max_triangles=max_triangles, source_edge_ratio=source_edge_ratio,
+                      sources=sources,
+                      field_mics=(mics, mic_units) if receivers == "field" else None)
     return _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist,
                        freqs, grid, np.size(azimuths), np.size(elevations), recenter,
                        source_distance, out=out, budget=budget, resume=resume,
                        max_frequencies=max_frequencies, save_adjoint=save_adjoint,
                        check_pressure=check_pressure, reuse_adjoint=reuse_adjoint, c=c,
-                       frequency_workers=frequency_workers,
+                       frequency_workers=frequency_workers, rigid_plane_z=rigid_plane_z,
+                       cpu_band_threads=cpu_band_threads, budget_mb=budget_mb,
                        backend=backend, precision=precision, solver=solver, tol=tol,
                        maxiter=maxiter, impedance=impedance, rho=rho, chief_band=chief_band,
                        integration=integration, dyn_quad=dyn_quad)

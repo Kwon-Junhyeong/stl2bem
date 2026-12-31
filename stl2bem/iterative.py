@@ -16,6 +16,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from ._solid_angle import correct
 from ._cost import gmres_columns, gmres_long_cycle, gmres_restart, gmres_tolerance
 from .kernels import (_dynamic_factor, _near_blocks, _near_radii, _static_angle, add_single_layer,
                       double_layer, single_layer_pairs)
@@ -62,11 +63,7 @@ def thin_fraction(normals, centroids, pairs) -> float:
     for start in range(0, len(rows), 65536):
         r = rows[start:start + 65536]
         c = cols[start:start + 65536]
-        opposite = (nrm[r] * nrm[c]).sum(1) < -0.5
-        if opposite.any():
-            i, j = r[opposite], c[opposite]
-            behind = ((cen[j] - cen[i]) * nrm[i]).sum(1) < 0
-            thin[i[behind]] = True
+        _mark_thin(thin, nrm, cen, r, c)
     return float(thin.mean())
 
 
@@ -96,7 +93,9 @@ def mean_edge(verts, tris) -> float:
 
 
 def product_kernels(el, integration: str = "analytic") -> str:
-    """Implementation of `double_layer_apply` for these elements: "cuda", "numba" or "numpy"."""
+    """Implementation of `double_layer_apply` for these elements."""
+    if el.bk.gpu and el._guard_angles and el.real_dtype != np.float64:
+        return "cupy"
     if el.bk.gpu:
         return "cuda"
     from . import cpu_kernels
@@ -229,7 +228,7 @@ def double_layer_apply(k: float, targets, el, X, cdtype, integration: str = "ana
             coefficient = None
     if not T or not N or not m:
         return xp.zeros((N if adjoint else T, m), dtype=cdtype)
-    if bk.gpu and fused:
+    if bk.gpu and fused and (not el._guard_angles or el.real_dtype == np.float64):
         from .cuda_kernels import double_layer_apply_gpu, supported
         if supported(el, X):
             return double_layer_apply_gpu(k, x, el, X, integration, n_self=n_self, diag=diag,
@@ -280,6 +279,35 @@ def nearfield_pairs(centroids, radius: float):
     return rows, cols
 
 
+def _mark_thin(thin, nrm, cen, r, c):
+    opposite = (nrm[r] * nrm[c]).sum(1) < -0.5
+    if opposite.any():
+        i, j = r[opposite], c[opposite]
+        behind = ((cen[j] - cen[i]) * nrm[i]).sum(1) < 0
+        thin[i[behind]] = True
+
+
+def _nearfield_stats(centroids, normals, radius):
+    """Count the diagonal and both orders of each pair, in bounded row blocks."""
+    from scipy.spatial import cKDTree
+    cen = np.asarray(centroids, np.float64)
+    nrm = np.asarray(normals, np.float64)
+    tree = cKDTree(cen)
+    counts = tree.query_ball_point(cen, radius, return_length=True)
+    ends = np.cumsum(counts, dtype=np.int64)
+    thin = np.zeros(len(cen), bool)
+    first = 0
+    while first < len(cen):
+        limit = 65536 + (ends[first - 1] if first else 0)
+        stop = max(first + 1, np.searchsorted(ends, limit, side="right"))
+        rows = np.repeat(np.arange(first, stop), counts[first:stop])
+        neighbors = tree.query_ball_point(cen[first:stop], radius, return_sorted=False)
+        cols = np.concatenate(neighbors)
+        _mark_thin(thin, nrm, cen, rows, cols)
+        first = stop
+    return int(counts.sum(dtype=np.int64)), float(thin.mean())
+
+
 class NearField:
     """Near-field pairs and sparse matrix size for a mesh.
 
@@ -287,6 +315,9 @@ class NearField:
     ----------
     mesh : Mesh
         Surface mesh used by the iterative solver.
+    store_pairs : bool, optional
+        Keep the pair indices for reuse. With False, count the entries in
+        blocks and construct the indices only when a solve needs them.
 
     Attributes
     ----------
@@ -296,18 +327,27 @@ class NearField:
         Fraction of elements in thin walls.
     """
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, *, store_pairs=True):
         self._centroids = np.array(mesh.centroids, dtype=np.float64, copy=True)
         self._normals = np.array(mesh.normals, dtype=np.float64, copy=True)
         self._radius = NEARFIELD_RADIUS * mean_edge(mesh.verts, mesh.tris)
+        if not store_pairs:
+            self._pairs = None
+            self.nnz, self.thin_fraction = _nearfield_stats(
+                self._centroids, self._normals, self._radius)
+            return
         self._pairs = nearfield_pairs(self._centroids, self._radius)
         self.nnz = len(self._centroids) + len(self._pairs[0])
         self.thin_fraction = thin_fraction(self._normals, self._centroids, self._pairs)
 
-    def _for_mesh(self, centroids, normals, radius):
+    def _check_mesh(self, centroids, normals, radius):
         if (radius != self._radius or not np.array_equal(centroids, self._centroids)
                 or not np.array_equal(normals, self._normals)):
             raise ValueError("nearfield does not match the mesh")
+
+    def _indices(self):
+        if self._pairs is None:
+            return nearfield_pairs(self._centroids, self._radius)
         return self._pairs
 
 
@@ -338,6 +378,8 @@ def pair_entries(k: float, el, rows, cols, cdtype, integration: str = "analytic"
             trip = (a * el.n2[j]).sum(-1)
             den = la * lb * lc + (a * b).sum(-1) * lc + (a * c).sum(-1) * lb + (b * c).sum(-1) * la
             angle = _static_angle(xp, trip, den, la, lb, lc)
+            if el._guard_angles:
+                correct(xp, angle, trip, den, la, lb, lc, x, (el.v0, el.v1, el.v2), j)
             val = (angle / two_pi).astype(cdtype)
             nrm = el.normals[j]
             for q, w in enumerate(el.qw):

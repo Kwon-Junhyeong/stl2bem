@@ -10,10 +10,11 @@ import json
 import math
 from pathlib import Path
 from typing import NamedTuple
+import warnings
 
 import numpy as np
 
-from ._inputs import ReceiverError, coordinates, surface_vertices
+from ._inputs import ReceiverError, coordinates, surface_vertices, unmasked
 from ._metadata import file_label
 
 
@@ -134,6 +135,23 @@ def _distance_error(distance, limit, target):
     return f"is {distance} m from the {target} (limit {limit} m)."
 
 
+def _check_exterior(mesh, points, indices, distances):
+    enclosed = getattr(mesh, "_enclosed_faces", None)
+    if enclosed is not None:
+        invalid = np.flatnonzero(enclosed[indices])
+        if len(invalid):
+            i = invalid[0]
+            raise ReceiverError(i, "maps to a surface inside a sealed cavity. "
+                                "Place the microphone on a surface exposed to the exterior.",
+                                points[i])
+    if mesh.info.get("removed_shells") and len(indices):
+        i = int(np.argmax(distances))
+        if distances[i] > _projection_tolerance(mesh):
+            warnings.warn(f"After removal of enclosed surfaces, microphone {i + 1} moves "
+                          f"{distances[i] * 1000:.6g} mm to the exterior mesh. "
+                          "Check the microphone coordinates.", UserWarning, stacklevel=3)
+
+
 def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
                     verbose: bool = True) -> np.ndarray:
     """Assign each microphone to the nearest unused centroid in input order.
@@ -159,7 +177,7 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
     ValueError
         If a position is farther than `max_dist` from the closest free centroid.
     """
-    targets = coordinates(np.atleast_2d(targets), "targets")
+    targets = coordinates(np.atleast_2d(unmasked(targets, "targets")), "targets")
     if len(targets) > len(mesh.centroids):
         raise ValueError("snap needs a distinct element for each receiver")
     d = np.linalg.norm(targets[:, None, :] - mesh.centroids[None, :, :], axis=2)
@@ -175,8 +193,9 @@ def map_to_elements(targets: np.ndarray, mesh, max_dist: float = 0.05,
             out[t] = idx
             used.add(int(idx))
             break
+    snap = d[np.arange(len(out)), out]
+    _check_exterior(mesh, targets, out, snap)
     if verbose:
-        snap = np.linalg.norm(targets - mesh.centroids[out], axis=1)
         print(f"  receivers: {len(out)} snapped to element centroids, "
               f"mean distance {snap.mean() * 1000:.2f} mm, maximum {snap.max() * 1000:.2f} mm")
     return out
@@ -242,6 +261,38 @@ def _projection_tolerance(mesh):
     return max(64 * np.finfo(float).eps * np.max(hi - lo), 2 * spacing)
 
 
+def _warn_shared_projection(points, surface, evaluated, mesh):
+    """Report one pair of distinct input positions with a common surface point."""
+    from scipy.spatial import cKDTree
+
+    if len(surface) < 2:
+        return
+    points = np.atleast_2d(np.asarray(points, dtype=float))
+    tol = _projection_tolerance(mesh)
+    inputs = cKDTree(points)
+    seen = np.zeros(len(points), bool)
+    rows = []
+    for i, point in enumerate(points):
+        if not seen[i]:
+            rows.append(i)
+            seen[inputs.query_ball_point(point, tol)] = True
+    if len(rows) < 2:
+        return
+    for positions, action in ((surface, "project to the same surface point"),
+                              (evaluated, "have the same evaluation point")):
+        sites = positions[rows]
+        distances, pairs = cKDTree(sites).query(sites, k=2)
+        nearest = distances[:, 1].argmin()
+        if distances[nearest, 1] <= tol:
+            i, j = sorted(rows[k] for k in pairs[nearest])
+            gap = np.linalg.norm(points[i] - points[j])
+            warnings.warn(f"Microphones {i + 1} and {j + 1} {action} "
+                          f"(input separation {1000 * gap:.6g} mm, final separation "
+                          f"{1000 * distances[nearest, 1]:.6g} mm). Check their coordinates "
+                          "and units.", stacklevel=3)
+            return
+
+
 def _projection(p, q, d, j, element, tol):
     """Describe the nearest point before testing which side contains the input."""
     point = q[j].copy()
@@ -300,7 +351,7 @@ def receiver_projections(points, mesh) -> list[ReceiverProjection]:
     """
     from scipy.spatial import cKDTree
 
-    points = coordinates(np.atleast_2d(points), "points")
+    points = coordinates(np.atleast_2d(unmasked(points, "points")), "points")
     tol = _projection_tolerance(mesh)
     tree = cKDTree(mesh.centroids)
     rows = []
@@ -327,6 +378,53 @@ def solid_angle(x: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> n
     trip = (ra * np.cross(b - a, c - a)).sum(1)
     den = la * lb * lc + (ra * rb).sum(1) * lc + (ra * rc).sum(1) * lb + (rb * rc).sum(1) * la
     return 2 * np.arctan2(trip, den)
+
+
+def _contact_angle(point, a, b, c):
+    """Solid angle for one receiver just off a face, edge or vertex."""
+    # The dot products in the denominator cancel near an edge. All binary
+    # coordinates share a power-of-two denominator, which drops out of atan2.
+    ratios = [float(x).as_integer_ratio() for p in (point, a, b, c) for x in p]
+    scale = max(d for _, d in ratios)
+    coords = [n * (scale // d) for n, d in ratios]
+
+    def ray(i):
+        return tuple(coords[i + j] - coords[j] for j in range(3))
+
+    def dot(u, v):
+        return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+    def cross(u, v):
+        return (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0])
+
+    u, v, w = ray(3), ray(6), ray(9)
+    det = dot(u, cross(v, w))
+    if not det:
+        normal = cross([x - y for x, y in zip(v, u)], [x - y for x, y in zip(w, u)])
+        if all(dot(cross(x, y), normal) >= 0 for x, y in ((u, v), (v, w), (w, u))):
+            raise ValueError("move the surface evaluation point off the triangle")
+        return 0.
+    uu, vv, ww = dot(u, u), dot(v, v), dot(w, w)
+    uv, vw, wu = dot(u, v), dot(v, w), dot(w, u)
+    # Each integer square root loses less than one unit. Scale the four
+    # terms so their combined error is below 2**-63 times the determinant.
+    bound = 1 + abs(uv) + abs(vw) + abs(wu)
+    shift = max(0, 64 + bound.bit_length() - abs(det).bit_length())
+    det <<= shift
+
+    def length(q):
+        return math.isqrt(q << (2 * shift))
+
+    den = length(uu * vv * ww) + uv * length(ww) + vw * length(uu) + wu * length(vv)
+    scale = max(abs(det), abs(den))
+    return 2 * math.atan2(det / scale, den / scale)
+
+
+def _contact_angles(x, a, b, c):
+    if x.ndim == 1:
+        x = np.broadcast_to(x, a.shape)
+    return np.fromiter(map(_contact_angle, x, a, b, c), dtype=float, count=len(a))
 
 
 def _point_on_segment_distance(q, p0, p1):
@@ -366,7 +464,7 @@ def tangent_solid_angle_fraction(q, u, tri, normal, tol):
         triangle.
     """
     un = float(np.dot(u, normal))
-    if abs(un) < 1e-9:
+    if abs(un) <= 32 * np.finfo(float).eps:
         return 0.0
     side = 1.0 if un > 0 else -1.0
     d = -np.asarray(u, np.float64)
@@ -514,7 +612,8 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
         Evaluation points, `offset` outside the surface [m].
     weights : tuple of ndarray
         ``(index, weight)``, both of shape (R, K): touching elements and their weights w_j,
-        including nearby coplanar elements with `resolve_seams`. Short rows have zero padding.
+        including nearby coplanar elements with `resolve_seams`. Short rows repeat the
+        first index with zero weight.
     distance : ndarray, shape (R,)
         Distance of each given position from the surface [m].
 
@@ -524,30 +623,27 @@ def surface_receivers(points: np.ndarray, mesh, max_dist: float = 0.05, offset: 
         If the offset is invalid, a microphone is farther than `max_dist` from the surface,
         or no exterior evaluation direction is found.
 
+    Warns
+    -----
+    UserWarning
+        If distinct microphone positions project to the same surface point.
+
     Notes
     -----
-    Just outside a surface point q the plain representation rep = (p_inc - M p)(x) differs from
-    the true pressure by sum_j s_j (p_j - p(q)) over the elements j that touch q, s_j being the
-    fraction of the full solid angle that each subtends from x. Solving for the pressure,
+    For solid angle fractions s_j and their sum S, the weights are
+    w_j = s_j / (1 - S). See "Discretization" in docs/method.md.
 
-        p(q) = (rep - sum_j s_j p_j) / (1 - S),   S = sum_j s_j,
-
-    which the weights w_j = s_j / (1 - S) express as p = (1 + sum_j w_j) rep - sum_j w_j p_j.
-    Inside an element, and on an edge or a vertex between elements of one flat face, S = 1/2. On
-    an edge or a vertex of the body S differs: 1/4 on a convex edge of 90 degrees, 3/4 on a concave
-    one.
-
-    The evaluation point lies `offset` along the normal of the closest element. Where that point
-    would lie on one of the touching elements, as on a concave edge or vertex, it lies along the
-    normalized sum of the distinct normals of the touching elements. The sum S does not depend on
-    that direction; only its split into the s_j does. See docs/method.md, "Discretization".
+    The offset follows the normal of the closest element. If this puts
+    the point on a touching element, the direction is the normalized sum
+    of the distinct normals of the touching elements.
     """
     return _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams)
 
 
 def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, projections=None):
     """Keep the nearest surface points on request, before correcting edge contacts."""
-    pts, elem, dist = _project_to_surface(points, mesh, max_dist, offset, verbose, projections)
+    pts, elem, dist, surface = _project_to_surface(points, mesh, max_dist, offset, verbose,
+                                                   projections)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
     rows = []
@@ -582,7 +678,7 @@ def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, p
             if len(near) > 1:
                 patch = _face_patch(mesh, near, j, radius, offset)
                 if len(patch) > 1 and np.isin(touch, patch).all():
-                    angles = -solid_angle(x, a[patch], b[patch], c[patch])
+                    angles = -_contact_angles(x, a[patch], b[patch], c[patch])
                     if np.all(angles > 0):
                         _check_offset(q, x, patch, d, v, rounding, r)
                         rows.append((patch, angles / angles.sum()))
@@ -616,7 +712,8 @@ def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, p
             if len(touch) > 1:
                 # Rounding the evaluation point changes the split at an edge.
                 # Preserve the limiting sum and use the actual ray for the split.
-                angles = -solid_angle(candidate, a[touch], b[touch], c[touch]) / (4 * np.pi)
+                angles = -_contact_angles(candidate, a[touch], b[touch], c[touch])
+                angles /= 4 * np.pi
                 total = angles.sum()
                 if not 0.0 < total < 1.0:
                     continue
@@ -643,6 +740,7 @@ def _surface_receivers(points, mesh, max_dist, offset, verbose, resolve_seams, p
               f"(up to {K} elements shared), {n_body} on an edge or vertex of the body"
               + (f", {n_moved} evaluated along the bisector of a concave edge or vertex"
                  if n_moved else ""))
+    _warn_shared_projection(points, surface, pts, mesh)
     return pts, (idx, wt), dist
 
 
@@ -681,19 +779,27 @@ def project_to_surface(points: np.ndarray, mesh, max_dist: float = 0.05, offset:
     ------
     ValueError
         If the offset is invalid or a microphone is farther than `max_dist` from the surface.
+
+    Warns
+    -----
+    UserWarning
+        If distinct microphone positions project to the same surface point.
     """
-    return _project_to_surface(points, mesh, max_dist, offset, verbose, None)
+    pts, elem, dist, surface = _project_to_surface(points, mesh, max_dist, offset, verbose, None)
+    _warn_shared_projection(points, surface, pts, mesh)
+    return pts, elem, dist
 
 
 def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
     """Collect ties from the same triangle distances used for the evaluation points."""
-    points = coordinates(np.atleast_2d(points), "points")
+    points = coordinates(np.atleast_2d(unmasked(points, "points")), "points")
     if not np.isfinite(offset) or offset <= 0:
         raise ValueError("surface receivers require a positive finite offset")
     if projections is not None:
         tol = _projection_tolerance(mesh)
     v = mesh.verts[mesh.tris]
     a, b, c = v[:, 0], v[:, 1], v[:, 2]
+    surface = np.empty_like(points)
     pts, elem, dist = [], [], []
     for r, p in enumerate(points):
         q = closest_points_on_triangles(p, a, b, c)
@@ -705,6 +811,7 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
                                 p, distance_mode="surface")
         if projections is not None:
             projections.append(_projection(p, q, d, j, j, tol))
+        surface[r] = q[j]
         x = q[j] + offset * mesh.normals[j]
         if np.array_equal(x, q[j]):
             raise ReceiverError(r, "cannot be placed because the surface offset is too small "
@@ -713,8 +820,9 @@ def _project_to_surface(points, mesh, max_dist, offset, verbose, projections):
         elem.append(j)
         dist.append(d[j])
     pts, elem, dist = np.asarray(pts), np.asarray(elem, np.int64), np.asarray(dist)
+    _check_exterior(mesh, points, elem, dist)
     if verbose:
         print(f"  receivers: {len(pts)} projected onto the surface, "
               f"mean distance {dist.mean() * 1000:.2f} mm, maximum {dist.max() * 1000:.2f} mm "
               f"(evaluated {offset * 1e9:g} nm outside)")
-    return pts, elem, dist
+    return pts, elem, dist, surface

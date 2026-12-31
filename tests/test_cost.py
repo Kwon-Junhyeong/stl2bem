@@ -529,3 +529,48 @@ def test_cpu_factor_memory(chief):
     assert estimate(3, 3)["memory_gb"] == estimate(3, 1)["memory_gb"]
     with pytest.raises(ValueError, match="frequency_workers"):
         estimate_cost(1200, chief, 72, 12, 4, 32, gpu=True, frequency_workers=2)
+
+
+@pytest.mark.parametrize("quad", [1, 3])
+def test_cpu_band_memory(quad):
+    n = 33
+    matrix = 16 * n * n
+    settings = dict(n_elem=n, n_chief=0, n_doa=8, n_panel=2, doa_chunk=8,
+                    gpu=False, itemsize=16, dyn_quad=quad)
+    single = estimate_cost(**settings, n_freq=1)
+    assert "band_bytes" not in single
+    full = estimate_cost(**settings, n_freq=5, cpu_band_threads=1)
+    assert full["band_slots"] == 4
+    assert full["memory_gb"] == pytest.approx(single["memory_gb"] + full["band_bytes"] / 1e9,
+                                              abs=1e-12)
+    minimum = full["band_bytes"] - 3 * matrix
+    limited = estimate_cost(**settings, n_freq=5, cpu_band_threads=1, budget_mb=minimum / 2**20)
+    assert limited["band_slots"] == 1
+    assert limited["band_bytes"] == minimum
+    assert limited["seconds"] == full["seconds"]
+    with pytest.raises(ValueError, match="budget_mb"):
+        estimate_cost(**settings, n_freq=5, cpu_band_threads=1, budget_mb=(minimum - 1) / 2**20)
+    dc = estimate_cost(**settings, n_freq=1, n_free=1, cpu_band_threads=1, budget_mb=1e-6)
+    assert dc["band_slots"] == dc["band_bytes"] == dc["seconds"] == 0
+
+
+def test_band_estimate_without_extension(monkeypatch):
+    monkeypatch.setitem(sys.modules, "stl2bem._native_band", None)
+    for n in (31, 32, 33):
+        cost = estimate_cost(n, 2, 4, 8, 2, 4, itemsize=16, gpu=False, cpu_band_threads=1,
+                             dyn_quad=3)
+        padded = 32 if n <= 32 else 64
+        assert cost["band_bytes"] == 64 + 64 * n * padded + 4 * 16 * n**2
+
+
+@pytest.mark.parametrize("options", [
+    {"cpu_band_threads": 0}, {"cpu_band_threads": 65}, {"cpu_band_threads": np.bool_(True)},
+    {"frequency_workers": 2}, {"gpu": True}, {"itemsize": 8}, {"mixed": True},
+    {"incidence": "point"}, {"integration": "centroid"}, {"dyn_quad": 7},
+    {"solver": "iterative"}, {"formulation": "burton-miller"},
+])
+def test_cpu_band_cost_options(options):
+    settings = dict(gpu=False, itemsize=16, cpu_band_threads=1)
+    settings.update(options)
+    with pytest.raises(ValueError, match="cpu_band_threads"):
+        estimate_cost(32, 0, 8, 3, 2, 8, **settings)

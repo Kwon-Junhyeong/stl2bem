@@ -1,5 +1,6 @@
 """Pressure tables from microphone coordinates in the CAD frame."""
 from pathlib import Path
+import sys
 import warnings
 
 import h5py
@@ -18,6 +19,38 @@ def device(tmp_path):
     mics = tmp_path / "mics.csv"
     mics.write_text("x,y,z\n-23,-11,20\n23,-11,20\n", encoding="utf8")
     return body, mics
+
+
+@pytest.mark.parametrize("name", ["mics", "freqs", "azimuths", "elevations", "source_distance"])
+def test_missing_measurement_coordinates(device, tmp_path, name):
+    args = dict(mics=[[-23, -11, 20], [23, -11, 20]], freqs=[0, 550], azimuths=[0, 30],
+                elevations=[0, 15], source_distance=2.)
+    missing = np.ma.array(args[name], mask=False)
+    missing.mask.flat[-1] = True
+    args[name] = missing
+    path = tmp_path / "missing.h5"
+    with pytest.raises(ValueError, match="masked"):
+        bem.simulate(device[0], units="mm", out=path, **args)
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("name", ["impedance", "rho", "rigid_plane_z", "max_edge",
+                                   "source_edge_ratio"])
+def test_missing_boundary_inputs(device, tmp_path, name):
+    if name in ("impedance", "rho"):
+        settings = {"impedance": [880., 300.], "rho": 1.2}
+    elif name == "source_edge_ratio":
+        settings = {"source_distance": 2., "source_edge_ratio": .1}
+    else:
+        settings = {name: -.05 if name == "rigid_plane_z" else 21.}
+    value = np.ma.array(settings[name], mask=False)
+    value.mask.flat[-1] = True
+    settings[name] = value
+    path = tmp_path / "missing.h5"
+    with pytest.raises(ValueError, match="masked"):
+        bem.simulate(*device, units="mm", out=path, freqs=[500, 1000], azimuths=[0, 90],
+                     backend="numpy", **settings)
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("origin", ["bbox", "none", "centroid"])
@@ -123,6 +156,40 @@ def test_inspect_snap_uses_distinct_centroids(device):
     for r in rows:
         np.testing.assert_allclose(r.projected, r.requested)
         assert np.linalg.norm(r.evaluated - r.requested) == pytest.approx(r.distance_m * 1000)
+
+
+def test_shared_surface_projection():
+    body = Path(__file__).parents[1] / "examples" / "array" / "housing.stl"
+    mics = [[23, 11, 20], [23, 11, 20], [-23, -11, 20], [23, 11, 24]]
+    message = r"Microphones 1 and 4 project to the same surface point .*4 mm"
+    with pytest.warns(UserWarning, match=message) as notices:
+        rows = bem.inspect_microphones(body, mics, units="mm")
+    assert len(notices) == 1 and not any(r.ambiguous for r in rows)
+    with pytest.warns(UserWarning, match=message) as notices:
+        table = bem.simulate(body, mics, units="mm", freqs=1000, azimuths=0, backend="numpy")
+    assert len(notices) == 1
+    np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
+    np.testing.assert_allclose(table.p[0], table.p[3], atol=1e-12)
+    repeated = np.repeat(np.array(mics, float)[[0, 3]], 2, axis=0)
+    repeated[2:, 0] += 5e-13
+    repeated[1::2, 0] = np.nextafter(repeated[1::2, 0], 24.)
+    with pytest.warns(UserWarning, match="Microphones 1 and 3"):
+        bem.inspect_microphones(body, repeated, units="mm")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        bem.inspect_microphones(body, mics[:3] + [[23.000001, 11, 24]], units="mm")
+        bem.inspect_microphones(body, [mics[0], [np.nextafter(23., 24.), 11, 20]], units="mm")
+        bem.inspect_microphones(body, [[23, 11, 22], [23, 11, 24]], units="mm", receivers="field")
+
+
+def test_preview_shared_surface_projection(device, capsys):
+    body, mics = device
+    mics.write_text("-23,-11,20\n-23,-11,22\n23,-11,20\n23,-11,22\n", encoding="utf8")
+    with pytest.warns(UserWarning, match="same surface point") as notices:
+        main(["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+              "--frequencies", "500", "--azimuths", "0", "--dry_run"])
+    assert len(notices) == 1
+    assert "identical stored coordinates" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("settings, reason", [
@@ -696,10 +763,203 @@ def test_cli_frequency_workers(device, tmp_path, capsys):
             main(args + extra)
     main(args + ["--dry_run"])
     assert "2 simultaneous factorizations" in capsys.readouterr().out
+    main(args + ["--dry_run", "--max_frequencies", "1"])
+    text = capsys.readouterr().out
+    assert "simultaneous factorizations" not in text
+    assert "too few solves" in text
     assert not path.exists()
-    main(args)
+    with pytest.raises(SystemExit, match="--resume"):
+        main(args + ["--max_frequencies", "2"])
+    capsys.readouterr()
+    main(args + ["--dry_run", "--resume"])
+    text = capsys.readouterr().out
+    assert "simultaneous factorizations" not in text
+    assert "remaining solves use up to 1 worker" in text
+    main(args + ["--resume"])
     result = bem.load_table(path)
     reference = bem.simulate(model, mics, units="mm", freqs=result.freqs, azimuths=[0, 45, 90],
                              backend="numpy")
     assert result.attrs["precision"] == "double"
     np.testing.assert_allclose(result.p, reference.p, atol=1e-7, rtol=1e-6)
+
+
+def test_cpu_band_options(device, tmp_path):
+    model, mics = device
+    path = tmp_path / "existing.h5"
+    path.write_bytes(b"keep")
+    args = ["--stl", str(model), "--units", "mm", "--mics", str(mics), "--out", str(path),
+            "--frequencies", "100", "--azimuths", "0", "--cpu_band_threads", "1", "--overwrite"]
+    for extra in (["--cpu_band_threads", "65"], ["--frequency_workers", "2"],
+                  ["--precision", "single"], ["--dtype", "c64"], ["--backend", "cupy"],
+                  ["--solver", "iterative"], ["--formulation", "burton-miller"],
+                  ["--dyn_quad", "7"], ["--rigid_plane_z", "-1"], ["--source_distance", "2"],
+                  ["--time_limit", "1"], ["--impedance", "400", "--rho", "1.2"]):
+        with pytest.raises(SystemExit, match="cpu_band_threads"):
+            main(args + extra)
+        assert path.read_bytes() == b"keep"
+    for threads in (False, -1, 1.5, 65):
+        with pytest.raises(ValueError, match="cpu_band_threads"):
+            bem.simulate(*device, units="mm", freqs=100, azimuths=0, cpu_band_threads=threads)
+    with pytest.raises(ValueError, match="cpu_band_threads"):
+        bem.simulate(*device, units="mm", freqs=100, azimuths=0, cpu_band_threads=1,
+                     frequency_workers=2)
+
+
+def test_missing_cpu_band_extension(device, tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "stl2bem._native_band", None)
+    model, mics = device
+    path = tmp_path / "table.h5"
+    opts = dict(units="mm", freqs=0, azimuths=0, out=path, backend="numpy")
+    bem.simulate(*device, **opts)
+    saved = path.read_bytes()
+    with pytest.raises(RuntimeError, match="extension"):
+        bem.simulate(*device, **opts, cpu_band_threads=1, resume=True)
+    args = ["--stl", str(model), "--units", "mm", "--mics", str(mics), "--out", str(path),
+            "--frequencies", "0", "--azimuths", "0", "--cpu_band_threads", "1"]
+    for extra in (["--dry_run"], ["--overwrite"], ["--resume"]):
+        with pytest.raises(SystemExit, match="extension"):
+            main(args + extra)
+        assert path.read_bytes() == saved
+
+
+def test_cpu_band_resume(device, tmp_path, monkeypatch, capsys):
+    native = pytest.importorskip("stl2bem._native_band")
+    calls = []
+    fill = native.fill
+
+    def record(state, k, near, out, threads):
+        calls.append((len(k), threads))
+        return fill(state, k, near, out, threads)
+
+    monkeypatch.setattr(native, "fill", record)
+    model, mics = device
+    path = tmp_path / "band.h5"
+    freqs = [0, 200, 500, 1200, 2100, 5400, 7300]
+    opts = dict(units="mm", freqs=freqs, azimuths=[0, 45, 90], dyn_quad=3,
+                chief_band=True, integration="near", save_adjoint=True)
+    ref = tmp_path / "reference.h5"
+    reference = bem.simulate(*device, out=ref, backend="numpy", **opts)
+    assert not calls
+    args = ["--stl", str(model), "--units", "mm", "--mics", str(mics), "--out", str(path),
+            "--frequencies", *map(str, freqs), "--azimuths", "0", "45", "90", "--dyn_quad", "3",
+            "--chief_band", "--integration", "near", "--save_adjoint", "--cpu_band_threads", "1"]
+    main(args + ["--dry_run", "--max_frequencies", "1"])
+    assert "1 matrix slot" in capsys.readouterr().out
+    assert not path.exists() and not calls
+    with pytest.raises(bem.FrequencyLimitReached):
+        bem.simulate(*device, out=path, cpu_band_threads=1, max_frequencies=2, **opts)
+    assert calls == [(2, 1)]
+    before = path.read_bytes()
+    main(args + ["--dry_run", "--resume"])
+    assert path.read_bytes() == before and calls == [(2, 1)]
+    main(args + ["--resume"])
+    assert calls == [(2, 1), (4, 1)]
+    result = bem.load_table(path)
+    assert result.attrs["precision"] == "double"
+    np.testing.assert_allclose(result.p, reference.p, atol=1e-7, rtol=1e-6)
+    with h5py.File(path) as h, h5py.File(ref) as r:
+        np.testing.assert_allclose(h["adjoint/rows"][1:], r["adjoint/rows"][1:], atol=1e-12)
+    again = bem.simulate(*device, out=path, resume=True, backend="numpy", **opts)
+    np.testing.assert_array_equal(again.p, result.p)
+
+
+def test_cpu_band_limits(tmp_path):
+    native = pytest.importorskip("stl2bem._native_band")
+    verts, tris = box(60, 40, .15, 1)
+    model = bem.write_stl(tmp_path / "plate.stl", verts[tris])
+    path = tmp_path / "plate.h5"
+    path.write_bytes(b"keep")
+    args = ["--stl", str(model), "--units", "mm", "--out", str(path), "--overwrite",
+            "--n_receivers", "1", "--receivers", "snap", "--no_chief", "--azimuths", "0",
+            "--frequencies", "0", "100", "24000", "--cpu_band_threads", "1"]
+    n = len(tris)
+    minimum = native.required(n, 1) + 16 * n * n
+    for flags in ([], ["--dry_run"]):
+        with pytest.raises(SystemExit, match="budget_mb"):
+            main(args + flags + ["--budget_mb", str((minimum - 1) / 2**20)])
+        with pytest.raises(SystemExit, match="precision limit"):
+            main(args + flags)
+        assert path.read_bytes() == b"keep"
+    main(args + ["--dry_run", "--max_frequencies", "1", "--budget_mb", str(minimum / 2**20)])
+    assert path.read_bytes() == b"keep"
+
+
+def test_refine_near_point_sources(device, tmp_path, capsys):
+    body, mics = device
+    target = tmp_path / "local.h5"
+    opts = dict(units="mm", freqs=[0, 500, 1000], azimuths=[0, 180], backend="numpy",
+                source_distance=.041, source_edge_ratio=1., max_triangles=700)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        result = bem.simulate(body, mics, **opts)
+    assert 12 < result.attrs["n_full_mesh"] <= 700
+    assert result.attrs["source_edge_ratio"] == 1.
+    cmd = ["--stl", str(body), "--units", "mm", "--mics", str(mics), "--backend", "numpy",
+           "--frequencies", "0", "500", "1000", "--azimuths", "0", "180", "--precision", "double",
+           "--source_distance", ".041", "--source_edge_ratio", "1", "--max_triangles", "700",
+           "--out", str(target)]
+    main(cmd + ["--dry_run"])
+    assert f"12 to {result.attrs['n_full_mesh']} triangles" in capsys.readouterr().out
+    assert not target.exists()
+    main(cmd)
+    stored = bem.load_table(target)
+    np.testing.assert_array_equal(stored.sources, result.sources)
+    np.testing.assert_allclose(stored.p, result.p, rtol=2e-6, atol=2e-6)
+    opts["max_triangles"] = 20
+    with pytest.raises(ValueError, match="max_triangles"):
+        bem.simulate(body, mics, **opts)
+    opts.pop("source_distance")
+    with pytest.raises(ValueError, match="requires source_distance"):
+        bem.simulate(body, mics, **opts)
+
+
+def test_preview_of_refined_microphones(device):
+    body, mics = device
+    opts = dict(units="mm", receivers="snap", azimuths=[0., 180.],
+                source_edge_ratio=1., source_distance=.041, max_triangles=700)
+    rows = bem.inspect_microphones(body, mics, **opts)
+    table = bem.simulate(body, mics, freqs=[500, 1000], backend="numpy", **opts)
+    np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
+    opts.pop("azimuths")
+    with pytest.raises(ValueError, match="provide azimuths"):
+        bem.inspect_microphones(body, mics, **opts)
+    with pytest.raises(ValueError, match="strictly above"):
+        bem.inspect_microphones(body, mics, units="mm", rigid_plane_z=0.)
+
+
+def test_point_source_and_field_microphone_preview(device):
+    body, _ = device
+    mic = [[-37., 0., 10.]]
+    opts = dict(units="mm", receivers="field", azimuths=0, source_distance=.25)
+    with pytest.warns(RuntimeWarning, match="Field microphone 1 is 1 mm"):
+        bem.inspect_microphones(body, mic, **opts)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        opts.update(source_edge_ratio=1., max_triangles=1200)
+        preview = bem.inspect_microphones(body, mic, **opts)
+        table = bem.simulate(body, mic, freqs=[100, 500], **opts, backend="numpy")
+    assert table.attrs["n_full_mesh"] > 12
+    np.testing.assert_array_equal(table.positions[0], preview[0].position_m)
+    with pytest.raises(ValueError, match="coincide"):
+        bem.inspect_microphones(body, [[250., 0., 10.]], **opts)
+    with pytest.raises(ValueError, match="inside the body"):
+        bem.inspect_microphones(body, mic, units="mm", receivers="field",
+                                azimuths=0, source_distance=.003)
+
+
+def test_coincident_microphones_after_stl_rounding(tmp_path, capsys):
+    center = 1.e4
+    v, t = box(.125, .125, .125, 2, center=(center,) * 3)
+    path = bem.write_stl(tmp_path / "offset.stl", v[t])
+    mics = np.full((2, 3), center + .0625)
+    mics[1, 1] -= .0002
+    with pytest.warns(UserWarning, match="same evaluation point") as notices:
+        rows = bem.inspect_microphones(path, mics, units="m")
+    assert len(notices) == 1
+    assert not np.array_equal(rows[0].projected, rows[1].projected)
+    np.testing.assert_array_equal(rows[0].position_m, rows[1].position_m)
+    coords = tmp_path / "mics.csv"
+    np.savetxt(coords, mics[[0, 0]], delimiter=",")
+    main(["--stl", str(path), "--units", "m", "--mics", str(coords), "--frequencies", "200",
+          "--azimuths", "0", "--backend", "numpy", "--dry_run"])
+    assert "identical stored coordinates" in capsys.readouterr().out

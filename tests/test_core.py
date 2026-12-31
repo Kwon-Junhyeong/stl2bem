@@ -302,10 +302,7 @@ def test_centroid_rule_matches_original_formula():
 
 @pytest.mark.parametrize("mode,tol", [("surface", 0.008), ("representation", 0.03)])
 def test_rigid_sphere_receivers(tmp_path, mode, tol):
-    """Random points of the exact sphere on a 1280-element mesh against the series solution. The
-    corrected surface evaluation is second-order accurate (< 0.8 %); the plain representation keeps
-    a first-order term (< 3 %).
-    """
+    """Compare corrected and uncorrected receiver pressures with the sphere solution."""
     a = 0.1
     v, t = icosphere(a, 3)
     m = mesh_from_arrays(v, t)
@@ -1211,3 +1208,55 @@ def test_sphere_root_counts(bad):
         interior_dirichlet_ka(bad, 1)
     with pytest.raises(ValueError, match="count"):
         interior_dirichlet_ka(1, bad)
+
+
+def test_solid_angle_of_narrow_rectangle():
+    # A rectangle with half-sides a, b subtends 4 atan(ab / (h r)) on its axis.
+    a, b, h = .15, 5.e-7, 7.6e-7
+    v = np.array([[-a, -b, 0.], [a, -b, 0.], [a, b, 0.], [-a, b, 0.]])
+    t = np.array([[0, 1, 2], [2, 3, 0]])
+    el = Elements(BK, v, t, v[t].mean(1), np.array([[0., 0., 1.]] * 2),
+                  np.full(2, 2 * a * b), 1, np.float64)
+    targets = np.array([[0., 0., -h], [0., 0., h]])
+    result = double_layer(0., targets, el, np.complex128, "analytic")
+    angle = np.arctan2(a * b, h * np.sqrt(a * a + b * b + h * h)) / np.pi
+    np.testing.assert_allclose(result.sum(1), [angle, -angle], atol=1.e-13, rtol=0.)
+
+
+def test_centroid_over_edge_of_another_body():
+    from scipy.spatial.transform import Rotation
+    from stl2bem.kernels import double_layer
+
+    lower = np.array([[0., 0., 0.], [.08, 0., 0.], [0., .08, 0.], [0., 0., -.06]])
+    upper = np.array([[-.01, -.012, 0.], [.01, -.01, 0.], [0., .022, 0.], [0., 0., .033]])
+    upper += [.033, .047, 1e-9]
+    tris = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+    vertices = Rotation.from_rotvec([.41, -.53, .89]).apply(np.vstack((lower, upper)))
+    el = _elements(mesh_from_arrays(vertices, np.vstack((tris, 4 + tris[:, ::-1]))))
+    a = double_layer(0., el.centroids, el, np.complex128, exclude_self=True)
+    # The total solid angle of a closed body vanishes at exterior points.
+    np.testing.assert_allclose(a[4:, :4].sum(axis=1), 0., atol=1e-13)
+    np.testing.assert_allclose(a[:4, 4:].sum(axis=1), 0., atol=1e-13)
+
+
+def test_slender_triangle_uses_double_coordinates():
+    from stl2bem._inputs import operator_frame
+
+    mesh = mesh_from_arrays(*box(.3, 1.e-4, .15, 1))
+    _, wide, _ = operator_frame(mesh.verts, mesh.tris, mesh.centroids, mesh.areas, 1.)
+    assert wide
+
+
+def test_slender_box_static_operator():
+    from stl2bem.iterative import double_layer_apply, pair_entries
+
+    mesh = mesh_from_arrays(*box(.3, 1.e-6, .76e-6, 1))
+    el = Elements(BK, mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
+                  1, np.float64)
+    rows, cols = np.where(~np.eye(el.n, dtype=bool))
+    pairs = pair_entries(0., el, rows, cols, np.complex128)
+    total = np.bincount(rows, weights=pairs.real)
+    np.testing.assert_allclose(total, .5, atol=1.e-12, rtol=0.)
+    x = np.ones((el.n, 1), np.complex128)
+    y = double_layer_apply(0., el.centroids, el, x, np.complex128, n_self=el.n, diag=.5)
+    np.testing.assert_allclose(y, x, atol=1.e-12, rtol=0.)

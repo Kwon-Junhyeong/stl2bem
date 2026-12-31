@@ -133,7 +133,8 @@ def refine_frequencies(model, mics, *, units, freqs, azimuths, edge_lengths, lim
                        elevations=0, max_triangles=None, refine_at=None, radius=0.,
                        reference=None,
                        receivers="surface", max_receiver_dist=0.05, max_shift=1e-6,
-                       recenter="bbox", exterior_only=False, c=343., backend="auto",
+                       recenter="bbox", exterior_only=False, fuse_touching=False,
+                       c=343., backend="auto",
                        precision="double", solver="direct", tol=1e-5, maxiter=None,
                        chief_band=False, integration="auto", dyn_quad=1, reuse_adjoint=False):
     """Refine a rigid STL or STEP model separately for each plane-wave frequency.
@@ -173,6 +174,8 @@ def refine_frequencies(model, mics, *, units, freqs, azimuths, edge_lengths, lim
         Phase origin at the first bounding box centre or the CAD origin.
     exterior_only : bool
         Remove enclosed shells.
+    fuse_touching : bool
+        Join STEP solids that share a face at each mesh resolution.
     c : float
         Sound speed in metres per second.
     backend, precision, solver, tol, maxiter, chief_band, integration, dyn_quad
@@ -198,7 +201,8 @@ def refine_frequencies(model, mics, *, units, freqs, azimuths, edge_lengths, lim
     if max_triangles is not None:
         max_triangles = positive_count(max_triangles, "max_triangles")
     options = dict(units=units, recenter=recenter, exterior_only=exterior_only, c=c,
-                   f_max=hz.max(), min_circle_segments=None, max_triangles=max_triangles)
+                   f_max=hz.max(), min_circle_segments=None, max_triangles=max_triangles,
+                   fuse_touching=fuse_touching)
     grid = direction_grid(azimuths, elevations)
     if reference is not None:
         if not isinstance(reference, Table) or reference._frequency_interpolated:

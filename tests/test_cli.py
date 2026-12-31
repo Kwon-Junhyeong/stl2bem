@@ -6,6 +6,100 @@ from stl2bem.analysis import load_table
 from stl2bem.shapes import icosphere
 
 
+@pytest.mark.parametrize("options", [["--rigid_plane_z", "-.5"],
+                                     ["--formulation", "burton-miller"]])
+def test_direct_solver_memory_warning(tmp_path, monkeypatch, capsys, options):
+    from stl2bem import run, write_stl
+    from stl2bem.shapes import box
+
+    v, t = box(.1, .1, .1, 2)
+    model = write_stl(tmp_path / "box.stl", v[t])
+    estimate = run.estimate_cost
+
+    def gpu_estimate(*args, **kwargs):
+        return dict(estimate(*args, **kwargs), gpu_gb=2.)
+
+    monkeypatch.setattr(run, "estimate_cost", gpu_estimate)
+    monkeypatch.setattr(run.Backend, "free_memory_gb", lambda self: 1.)
+    run.main(["--stl", str(model), "--units", "m", "--azimuths", "0", "--frequencies", "500",
+              "--backend", "numpy", "--dry_run", *options])
+    warning = capsys.readouterr().out.split("free GPU memory")[1].splitlines()[0]
+    assert "--backend numpy --dry_run" in warning
+    assert "--solver iterative" not in warning
+
+
+def test_precision_failure_on_resume(tmp_path, capsys):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    from stl2bem.shapes import box
+
+    model = tmp_path / "thin.stl"
+    v, t = box(.1, .08, .0005, (2, 2, 1))
+    write_stl(model, v[t])
+    args = ["--stl", str(model), "--units", "m", "--backend", "numpy",
+            "--n_receivers", "2", "--no_chief", "--n_az", "12", "--n_el", "1",
+            "--frequencies", "0", "50", "100", "150", "--solver", "iterative",
+            "--max_frequencies", "1", "--maxiter", "100"]
+    path = tmp_path / "single.h5"
+    single = args + ["--out", str(path)]
+    assert main(single + ["--dry_run"]) == 0
+    text = capsys.readouterr().out
+    assert "skip 3 of 3 solves" in text and "50 Hz" in text
+    assert "--precision double" in text and "new --out" in text
+    assert "iterations per solve" not in text and "time the first solve" not in text
+    with pytest.warns(RuntimeWarning, match="Single precision GMRES"):
+        with pytest.raises(SystemExit, match="50 Hz failed") as info:
+            main(single)
+    assert "new file" in str(info.value) and "--resume" not in str(info.value)
+    before = path.read_bytes()
+    capsys.readouterr()
+    assert main(single + ["--resume", "--dry_run"]) == 0
+    text = capsys.readouterr().out
+    assert "50 Hz (precision)" in text and "new --out" in text
+    assert path.read_bytes() == before
+    with pytest.raises(SystemExit, match="Paused before 100 Hz"):
+        main(args + ["--out", str(tmp_path / "double.h5"), "--precision", "double"])
+
+
+def test_resume_solve_mode(tmp_path):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    from stl2bem.shapes import box
+
+    v, t = box(.1, .08, .06, 1)
+    model = tmp_path / "box.stl"
+    write_stl(model, v[t])
+    args = ["--stl", str(model), "--units", "m", "--backend", "numpy",
+            "--out", str(tmp_path / "box.h5"), "--precision", "double", "--no_chief",
+            "--n_receivers", "2", "--n_az", "12", "--n_el", "1", "--solver", "iterative",
+            "--frequencies", "0", "100", "200", "--max_frequencies", "1"]
+    with pytest.raises(SystemExit, match="--resume"):
+        main(args + ["--budget_mb", ".001"])
+    preview = args + ["--budget_mb", ".0003", "--resume", "--dry_run"]
+    with pytest.raises(SystemExit, match="solves per receiver"):
+        main(preview)
+    assert main(preview + ["--solve_per", "receiver"]) == 0
+
+
+def test_open_mesh_preview(tmp_path):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    from stl2bem.shapes import box
+
+    model = tmp_path / "open.stl"
+    v, t = box(.1, .08, .06, 1)
+    write_stl(model, v[t[:-1]])
+    path = tmp_path / "box.h5"
+    args = ["--stl", str(model), "--units", "m", "--backend", "numpy",
+            "--out", str(path), "--allow_open_mesh", "--receivers", "snap",
+            "--n_receivers", "2", "--formulation", "burton-miller", "--n_az", "4",
+            "--n_el", "1", "--frequencies", "50", "100", "150"]
+    for extra in (["--dry_run"], []):
+        with pytest.raises(SystemExit, match="Burton-Miller requires closed surfaces"):
+            main(args + extra)
+        assert not path.exists()
+
+
 def test_resume_preview(tmp_path, monkeypatch, capsys):
     import h5py
     from stl2bem import write_stl
@@ -32,6 +126,10 @@ def test_resume_preview(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="--resume"):
         main(args + ["--max_frequencies", "1"])
     before = path.read_bytes()
+    capsys.readouterr()
+    assert main(args + ["--dry_run"]) == 0
+    assert "already exists" in capsys.readouterr().out
+    assert path.read_bytes() == before
     read = h5py.Dataset.__getitem__
 
     def read_metadata(dataset, key):
@@ -246,3 +344,20 @@ def test_mixed_preview_matches_actual_constraints(tmp_path, capsys):
             assert list(f["direct_method"]) == expected
         main([*args, "--solve_per", "direction", "--dry_run"])
         assert "LU refinement 0, QR refinement 0, double precision 2" in capsys.readouterr().out
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_source_clearance(tmp_path, dry):
+    from stl2bem import write_stl
+    from stl2bem.run import main
+    from stl2bem.shapes import box
+
+    v, t = box(.2, .2, .2, 2)
+    model = tmp_path / "cube.stl"
+    write_stl(model, v[t])
+    args = ["--stl", str(model), "--units", "m", "--backend", "numpy", "--no_chief",
+            "--source_distance", ".101", "--azimuths", "0", "--frequencies", "100", "300",
+            "--out", str(tmp_path)]
+    with pytest.warns(RuntimeWarning, match="Point source 1 is 1 mm") as notices:
+        main(args + (["--dry_run"] if dry else []))
+    assert len(notices) == 1
+    assert bool(list(tmp_path.glob("*.h5"))) != dry

@@ -12,7 +12,8 @@ import time
 
 import numpy as np
 
-from ._inputs import element_arrays
+from ._solid_angle import correct
+from ._inputs import SLENDER_RATIO, _close_edge, check_separation, element_arrays
 
 # symmetric triangle rules (barycentric coordinates, weights summing to 1); Dunavant (1985)
 _A7, _B7 = 0.059715871789770, 0.470142064105115
@@ -97,6 +98,16 @@ class Elements:
         self.centroids, self.normals, self.areas = asr(centroids), asr(normals), asr(areas)
         self.qp, self.qw = asr(qp), [float(x) for x in w]
         self.real_dtype = real_dtype
+        # At high aspect ratios the two arguments of atan2 can nearly cancel together.
+        # Select the compensated formula for sensitive pairs.
+        self._slender = False
+        if not centroid_rule:
+            for i in range(3):
+                edge = v[:, i] - v[:, i - 1]
+                if np.any((2 * SLENDER_RATIO) * areas < np.einsum("ij,ij->i", edge, edge)):
+                    self._slender = True
+                    break
+        self._guard_angles = self._slender or (not centroid_rule and _close_edge(v, centroids))
         self._near_self = None
         self._cache_boundary = False
         self._frequency_workers = 1
@@ -144,7 +155,7 @@ def _dynamic_factor(xp, k, r, cdtype):
 
 def _compiled_columns(el, out, budget_mb, hyper=False):
     """Use contiguous target columns when CPU geometry and output precision match."""
-    if (el.bk.gpu or el.n < 1024
+    if (el.bk.gpu or el.n < 1024 or (el._guard_angles and el.real_dtype != np.float64 and not hyper)
             or out.strides[0] != out.itemsize or out.strides[1] < el.n * out.itemsize):
         return False
     single = el.real_dtype == np.float32
@@ -236,7 +247,7 @@ def double_layer(k: float, targets, el: Elements, cdtype, integration: str = "an
     M = xp.empty((T, N), dtype=cdtype) if out is None else out
     if not isinstance(M, xp.ndarray) or M.shape != (T, N) or M.dtype != np.dtype(cdtype):
         raise ValueError(f"out must be a ({T}, {N}) {xp.__name__} array of {np.dtype(cdtype)}")
-    if bk.gpu and fused:
+    if bk.gpu and fused and (not el._guard_angles or el.real_dtype == np.float64):
         from .cuda_kernels import double_layer_gpu, supported
         if supported(el, M):
             return double_layer_gpu(k, x_all, el, M, integration, exclude_self)
@@ -314,6 +325,8 @@ def _fill_rows(k, x_all, el, M, t0, t1, cdtype, integration, cache=None, reuse=F
                    + (a * c).sum(-1) * lb + (b * c).sum(-1) * la)
             del a, b, c
             angle = _static_angle(xp, trip, den, la, lb, lc)
+            if el._guard_angles:
+                correct(xp, angle, trip, den, la, lb, lc, x[:, 0, :], (el.v0, el.v1, el.v2))
             del la, lb, lc
             del trip, den
             if cache is not None:
@@ -402,6 +415,62 @@ def plane_waves(k: float, doa, points, cdtype, xp, *, bm_normals=None, parallel=
         gain += 1
         out *= gain
     return out
+
+
+def _plane_origin(positions):
+    """Use the same nearby phase reference for every receiver block."""
+    # A receiver lies in the array plane even if the plane is inclined.
+    origin = np.asarray(positions[0], dtype=np.float64)
+    return origin if origin.any() else None
+
+
+def _plane_paths(x, grid):
+    """Sum the three delay components without losing a small difference."""
+    path = x[:, :1] * grid[:, 0]
+    correction = np.zeros_like(path)
+    for j in (1, 2):
+        term = x[:, j:j + 1] * grid[:, j]
+        total = path + term
+        # TwoSum retains the rounding error when the components nearly cancel.
+        part = total - path
+        correction += (path - (total - part)) + (term - part)
+        path = total
+    return path + correction
+
+
+def _point_paths(x, sources):
+    """Point source delays in metres and radii at the receivers and origin."""
+    s = np.asarray(sources, dtype=np.float64)
+    r = np.linalg.norm(x[:, None] - s[None], axis=2)
+    r0 = np.linalg.norm(s, axis=1)[None]
+    check_separation(r, r0)
+    if (r0 == 0).any():
+        raise ValueError("a point source at the origin cannot be normalized")
+    # Rationalize r0 - r for sources far from the receiver array.
+    path = (2 * _plane_paths(x, s) - (x * x).sum(1)[:, None]) / (r + r0)
+    return path, r, r0
+
+
+def _free_field_spectrum(out, k, positions, grid, sources, origin):
+    """Fill a complex128 block for all its frequencies using one set of distances."""
+    x = np.asarray(positions, dtype=np.float64)
+    if sources is None:
+        # Keep a large common phase out of the relative microphone delays.
+        path = _plane_paths(x if origin is None else x - origin, grid)
+    else:
+        path, r, r0 = _point_paths(x, sources)
+
+    out.real.fill(0.)
+    np.multiply(path[:, :, None], k, out=out.imag)
+    np.exp(out, out=out)
+    if sources is not None:
+        out *= (r0 / r)[:, :, None]
+    elif origin is not None:
+        shift = grid @ origin
+        step = max(1, 65536 // len(grid))
+        for start in range(0, len(k), step):
+            band = slice(start, start + step)
+            out[:, :, band] *= np.exp(1j * shift[:, None] * k[band])
 
 
 def point_sources(k: float, sources, points, cdtype, xp, *, bm_normals=None, fused=True):
@@ -537,7 +606,10 @@ def _triangle_inv_r(points, v0, v1, v2, normals, target_normals=None):
     height = np.abs(signed)
     la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
     den = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la
-    omega = 2 * np.arctan2(np.abs(dot(a, np.cross(b - a, c - a))), den)
+    trip = dot(a, np.cross(b - a, c - a))
+    angle = np.arctan2(trip, den)
+    correct(np, angle, trip, den, la, lb, lc, points, (v0, v1, v2))
+    omega = 2 * np.abs(angle)
     total = -height * omega
     if target_normals is not None:
         projection = dot(target_normals, normals)
