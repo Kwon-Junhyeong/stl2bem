@@ -1,10 +1,34 @@
 # Usage
 
-The [quick start](../README.md#quick-start) saves `table.h5` for four
-microphones, 72 horizontal directions at 5° intervals and 20 frequencies
-from 100 to 2,000 Hz in 100 Hz steps. After `table = bem.load_table("table.h5")`,
-`table.spectrum(0)` returns the complex responses for a source on +x.
-The four rows follow `mics.csv` and the 20 columns follow `table.freqs`.
+The [quick start](../README.md#quick-start) writes `sensor.h5` for microphones A and B, 72 horizontal directions at 5° intervals and one frequency, 2 kHz. Run the following in the folder containing that file.
+
+```python
+import stl2bem as bem
+
+table = bem.load_table("sensor.h5")
+print(table.p.shape)
+print(table.spectrum(0).shape)
+```
+
+The stored array has shape `(2, 72, 1)`. The spectrum for a source on +x has shape `(2, 1)`. Each complex value is total pressure relative to the incident pressure at the phase origin.
+
+## Four microphones on a housing
+
+The remaining housing examples use a separate model. [Download the housing STL](../examples/array/housing.stl) and save [the four microphone positions](../examples/array/mics.csv) in the same folder. In that folder, run
+
+```python
+import numpy as np
+import stl2bem as bem
+
+table = bem.simulate(
+    "housing.stl", "mics.csv", units="mm", backend="numpy",
+    freqs=np.arange(100, 2100, 100), azimuths=np.arange(0, 360, 5),
+    out="table.h5",
+)
+print(table.p.shape)
+```
+
+The result has shape `(4, 72, 20)`. Rows follow `mics.csv`. The 20 frequencies run from 100 to 2,000 Hz in 100 Hz steps. The [rigid plane](#reflection-from-a-rigid-plane) example requires 0.11.0.
 
 Run the housing examples in [examples/array](../examples/array) with
 `housing.stl`, `mics.csv` and, for STEP examples, `housing.step`.
@@ -440,7 +464,7 @@ python examples/devices/directivity.py speaker --out speaker-array.h5
 
 Azimuth increases from +x towards +y. The script prints the magnitude at
 270° (−y), the front of the example head. This head is a separate model
-from the Booster T1.
+from the [Booster T1](t1.md).
 
 ### Coordinates and units
 
@@ -1138,7 +1162,7 @@ sealed shell. In Python, pass `air_points=[[0, 0, 80]]`
 to `stl2bem.prep.voxel_union` and read `info["air_clearance"]` in input units.
 For surface microphones, place the check point in the adjacent air.
 
-In the [two-chamber example](../examples/devices/coupled.stl), the bore must
+In the two-chamber example ([download STL](../examples/devices/coupled.stl)), the bore must
 connect the chambers. Two points in air can still have a blocked path between them.
 Use `--air_path` with both endpoints to check the entire straight segment.
 
@@ -1196,7 +1220,7 @@ to subdivide the surface. This takes one closed, consistently wound STL.
 It preserves the existing facets and cannot restore a missing opening.
 
 For a global limit, subdivide the STL directly in the solver. The
-[slotted enclosure](../examples/devices/slit.stl) has a 2 mm opening
+slotted enclosure ([download STL](../examples/devices/slit.stl)) has a 2 mm opening
 and four microphones. From `examples/devices`, limit the edges to 8 mm and compute
 the response at 2 kHz for four azimuths. The solver stops if subdivision would
 exceed 3,000 triangles.
