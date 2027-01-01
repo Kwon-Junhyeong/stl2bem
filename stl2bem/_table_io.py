@@ -27,7 +27,8 @@ _RESERVED_ATTRS = {"c_sound", "use_chief", "layout", "n_panels", "n_full_mesh", 
                    "coordinate_precision", "matrix_precision", "normalized_directions",
                    "rigid_plane_z",
                    "receiver_mode", "integration", "dyn_quad", "precision", "backend", "convention",
-                   "incidence", "formulation", "adjoint", "setup_sha256", "solve_seconds", "solver",
+                   "incidence", "formulation", "adjoint", "setup_sha256", "mesh_sha256",
+                   "solve_seconds", "solver",
                    "solver_precision", "solver_method", "solver_tol", "solver_maxiter",
                    "preconditioner", "bm_coupling",
                    "nearfield_radius_m", "nearfield_nnz", "krylov", "thin_fraction",
@@ -569,6 +570,19 @@ def create_table(table, data, attrs, extra=None):
         table.create_dataset("solver_krylov", data=np.zeros(n, dtype="S5"))
         table.create_dataset("solver_chief_residual", data=np.full(n, np.nan))
     return p
+
+
+def mesh_fingerprint(verts, tris):
+    """Identify the same triangles across solver choices and mesh orderings."""
+    points, indices = np.unique(verts[tris.ravel()], axis=0, return_inverse=True)
+    points[points == 0] = 0.  # Treat both signs of zero as the same coordinate.
+    faces = np.sort(indices.reshape(-1, 3), axis=1)
+    faces = faces[np.lexsort(faces.T)]
+    digest = hashlib.sha256()
+    for a, dtype in ((points, "<f8"), (faces, "<i8")):
+        digest.update(str(a.shape).encode())
+        digest.update(np.ascontiguousarray(a, dtype=dtype))
+    return digest.hexdigest()
 
 
 def setup_fingerprint(arrays, attrs):

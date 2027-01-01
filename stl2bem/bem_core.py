@@ -28,8 +28,8 @@ from ._inputs import (axis_value, bm_lengths, check_source_distance, coordinates
                       workspace_mb)
 from ._metadata import file_label
 from ._table_io import (CONVENTION, NORMAL_TOL, ROW_TOL, check_previous_solve, create_table,
-                        krylov_failure, pressure_tile, rebuilt_matrices, resume_table,
-                        setup_fingerprint, table_axes, write_frequency)
+                        krylov_failure, mesh_fingerprint, pressure_tile, rebuilt_matrices,
+                        resume_table, setup_fingerprint, table_axes, write_frequency)
 from ._plane import (add_image, image_boundary, plane_gap, plane_height, plane_options,
                      reflected_wave)
 from .backend import Backend
@@ -1078,6 +1078,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
     wide_phase = adjoint and incidence == "plane" and "gmres_correction_tol" in attrs
     fingerprint = setup_fingerprint(arrays, attrs)
     attrs["setup_sha256"] = fingerprint(maxiter)
+    attrs["mesh_sha256"] = mesh_fingerprint(verts, tris)
 
     def table_state(f, new):
         if not new:

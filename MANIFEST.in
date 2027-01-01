@@ -1,3 +1,5 @@
+include examples/array/cover.py
+include examples/devices/lid.py
 include examples/array/housing.step
 include examples/array/housing.stl
 include examples/array/mics.csv

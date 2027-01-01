@@ -554,6 +554,40 @@ A poorly conditioned system can still give inaccurate pressures. Check
 the pressures against a double precision solution and assess mesh convergence
 separately.
 
+### Sharing a surface across designs
+
+For rigid bodies with common panels, put their equations first. At each
+frequency the boundary and CHIEF system and its receiver rows have the form
+
+    A = [ F  B ]      W = [ X  Y ]      t = [ t_f  t_m ].
+        [ C  D ]
+
+Only F depends exclusively on the unchanged triangles. The lower rows include
+all interior points for that design. With a single LU factorization of F,
+solve for P = t_f F^-1 and Q = C F^-1 by transposed solves. Eliminating X
+from W A = t gives
+
+    Y (D - Q B) = t_m - P B,       X = P - Y Q.
+
+A pivoted QR factorization of the reduced matrix gives a particular solution
+Y of minimum norm. The combined row [X Y] can still have a component in the
+left null space of A. Let N have orthonormal columns spanning the left null
+space of D - Q B, and let H = N^H Q. For this choice of Y, Y N = 0.
+Minimize the norm of the combined row by solving the small positive definite
+system
+
+    Z (I + H H^H) = X H^H
+
+and replacing X by X - Z H and Y by Y + Z N^H. Both the boundary equations
+and the minimum-norm condition matter when CHIEF adds rows.
+
+The implementation checks W A = t and reconstructs V to check A V = W^H.
+It also limits amplification in the elimination and receiver solves. If a
+conditioning, gain or residual check fails, the solver assembles the complete
+system and uses a separate pivoted QR solve. These tests concern the
+discretized equations. The [mesh comparison](usage.md#checking-a-change-on-finer-meshes)
+examines the response to refinement.
+
 ## Iterative solver
 
 `--solver iterative` (`solve_table(..., solver="iterative", tol=1e-5, maxiter=1000, krylov="auto")`) solves the

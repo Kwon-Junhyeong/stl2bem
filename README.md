@@ -13,7 +13,7 @@
 
 <p align="center">
   <span><a href="#install">Install</a>&nbsp;&nbsp;&nbsp;<a href="#quick-start">Quick start</a></span> &ensp;
-  <span><a href="#gallery">Gallery</a>&nbsp;&nbsp;&nbsp;<a href="#validation">Validation</a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md">Guide</a></span>
+  <span><a href="#gallery">Gallery</a>&nbsp;&nbsp;&nbsp;<a href="#validation">Validation</a>&nbsp;&nbsp;&nbsp;<a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md">Guide</a></span>
 </p>
 
 <p align="center">
@@ -35,7 +35,7 @@ With Python 3.10 or later, run
 python -m pip install stl2bem
 ```
 
-The default installation runs on the CPU. The ring above a rigid floor in the [gallery](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/experiments.md#model-and-solver) requires 0.11.0 or later. See the [installation options](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#optional-packages) for STEP meshing, compiled CPU kernels, NVIDIA GPUs and SOFA export.
+The default installation runs on the CPU. The ring above a rigid floor in the [gallery](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/experiments.md#model-and-solver) requires 0.11.0 or later. See the [installation options](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#optional-packages) for STEP meshing, compiled CPU kernels, NVIDIA GPUs and SOFA export.
 
 ## Quick start
 
@@ -81,7 +81,9 @@ The boundary element method (BEM) divides the surface into triangles. Solve for 
 
 The raised fins and four recesses are part of the same sensor housing. At 2 kHz a plane wave arrives from the right. Orange marks surface pressure above the incident amplitude and grey marks pressure below it. The microphones in the quick start sample two triangles hidden at the bottoms of the recesses. A microphone away from the housing samples the surrounding field.
 
-[Prepare a STEP model](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#preparing-cad) or [inspect the housing](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/sensor.md).
+How much does a raised lid change the sound at a fixed microphone? In stl2bem 0.12.0, [compare the two shapes](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#checking-a-change-on-finer-meshes) at two mesh resolutions. The example reuses unchanged triangles and shows which level changes need another check.
+
+[Prepare a STEP model](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#preparing-cad) or [inspect the housing](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/sensor.md).
 
 ## Gallery
 
@@ -173,7 +175,7 @@ Change the boundary without changing the shape. The left trefoil has rigid walls
   </picture>
 </p>
 
-The scale gives pressure magnitude relative to the incident wave. The high-pressure region on the upper loop shrinks. The magnitude still increases on some patches as the scattered wave changes. [Inspect the two solutions](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/knot.md) or [assign different materials to surface regions](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#surface-materials).
+The scale gives pressure magnitude relative to the incident wave. The high-pressure region on the upper loop shrinks. The magnitude still increases on some patches as the scattered wave changes. [Inspect the two solutions](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/knot.md) or [assign different materials to surface regions](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#surface-materials).
 
 ## Performance
 
@@ -201,22 +203,22 @@ The time axis is logarithmic. These are historical measurements for this box and
   </picture>
 </p>
 
-The largest error across these frequencies falls from **4.00% to 0.99%** when the surface mesh goes from 320 to 1,280 triangles. [Run this comparison](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/sphere.md) or [check convergence on your geometry](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#comparing-two-meshes).
+The largest error across these frequencies falls from **4.00% to 0.99%** when the surface mesh goes from 320 to 1,280 triangles. [Run this comparison](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/sphere.md) or [check convergence on your geometry](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#comparing-two-meshes).
 
 ## Documentation
 
-- [3D viewer guide](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/interactive.md), [model library](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/library.md) and [release notes](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/CHANGELOG.md)
-- [Input files and coordinate systems](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md) and [pressure in the air](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#pressure-around-the-body)
-- [Boundary integral formulation](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/method.md) and [numerical checks](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/validation.md)
-- [Reflection from a rigid plane](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#reflection-from-a-rigid-plane) and [comparisons with recordings](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#comparing-a-table-with-recordings)
-- [Impulse responses](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#impulse-response) and [SOFA export](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#sofa-export)
-- [Contributing and running the tests](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/usage.md#contributing)
+- [3D viewer guide](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/interactive.md), [model library](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/library.md) and [release notes](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/CHANGELOG.md)
+- [Input files and coordinate systems](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md) and [pressure in the air](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#pressure-around-the-body)
+- [Boundary integral formulation](https://github.com/Kwon-Junhyeong/stl2bem/blob/a7f86d9b00be40b519ce105149a0cb109e1f5d24/docs/method.md) and [numerical checks](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/docs/validation.md)
+- [Reflection from a rigid plane](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#reflection-from-a-rigid-plane) and [comparisons with recordings](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#comparing-a-table-with-recordings)
+- [Impulse responses](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#impulse-response) and [SOFA export](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#sofa-export)
+- [Contributing and running the tests](https://github.com/Kwon-Junhyeong/stl2bem/blob/3b776b4821d99181fc479de3f597f5f4a110afbe/docs/usage.md#contributing)
 
 ## Citation
 
 Kwon, J. *stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries.*
 [Zenodo](https://doi.org/10.5281/zenodo.24376763) lists the releases.
-See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/CITATION.cff).
+See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/a7f86d9b00be40b519ce105149a0cb109e1f5d24/CITATION.cff).
 
 ## License
 
