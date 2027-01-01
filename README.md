@@ -218,7 +218,7 @@ The largest error across these frequencies falls from **4.00% to 0.99%** when th
 
 Kwon, J. *stl2bem: microphone transfer functions from STL meshes with rigid or impedance boundaries.*
 [Zenodo](https://doi.org/10.5281/zenodo.24376763) lists the releases.
-See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/a24e82a76e928461dbe1a9c323efa62a27071431/CITATION.cff).
+See [CITATION.cff](https://github.com/Kwon-Junhyeong/stl2bem/blob/a7f86d9b00be40b519ce105149a0cb109e1f5d24/CITATION.cff).
 
 ## License
 
