@@ -4,6 +4,9 @@
 
 ### Added
 
+- `solve_variants` shares a factorization across rigid meshes with
+  unchanged triangles. It writes a pressure table for each design and
+  records which frequencies required a separate solve.
 - `design_changes` and `stl2bem changes` compare complex pressure at
   fixed microphones. Additional mesh pairs show how the level change
   varies with refinement.

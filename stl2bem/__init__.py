@@ -18,13 +18,14 @@ from .simulation import MicrophonePlacement, inspect_microphones, simulate
 from .step import mesh_from_step
 from .stl_io import Mesh, build_mesh, mesh_from_arrays, read_stl, write_stl
 from .vented import simulate_vented
+from .variants import solve_variants
 
 __version__ = "0.11.0"
 
 __all__ = [
     "refine_frequencies", "RefinementResult",
     "MicrophonePlacement", "inspect_microphones",
-    "simulate", "simulate_vented", "TimeLimitReached", "FrequencyLimitReached",
+    "simulate", "simulate_vented", "solve_variants", "TimeLimitReached", "FrequencyLimitReached",
     "load_table", "compare_tables", "compare_recordings", "design_changes",
     "join_frequencies", "evaluate_directions", "write_csv", "Table", "direction_grid",
     "build_mesh", "mesh_from_step", "mesh_from_arrays", "read_stl", "write_stl", "Mesh",
