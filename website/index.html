@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="canonical" href="https://kwon-junhyeong.github.io/stl2bem/">
+<meta name="description" content="Calculate acoustic scattering and sound pressure from STL and STEP models in Python. Explore boundary element simulations and compare designs on CPUs and NVIDIA GPUs.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="stl2bem | 3D acoustic simulation in Python">
+<meta property="og:description" content="Calculate acoustic scattering and sound pressure from STL and STEP models in Python. Explore boundary element simulations and compare designs on CPUs and NVIDIA GPUs.">
+<meta property="og:url" content="https://kwon-junhyeong.github.io/stl2bem/">
+<meta property="og:image" content="https://kwon-junhyeong.github.io/stl2bem/assets/impeller.png">
+<meta property="og:image:alt" content="An impeller surface mesh and the calculated sound pressure on the same blades">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="assets/impeller.js" as="script">
+<link rel="stylesheet" href="font.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "stl2bem",
+  "url": "https://kwon-junhyeong.github.io/stl2bem/",
+  "codeRepository": "https://github.com/Kwon-Junhyeong/stl2bem",
+  "programmingLanguage": "Python",
+  "license": "https://opensource.org/license/mit",
+  "description": "Calculate acoustic scattering and sound pressure from STL and STEP models in Python. Explore boundary element simulations and compare designs on CPUs and NVIDIA GPUs.",
+  "image": "https://kwon-junhyeong.github.io/stl2bem/assets/impeller.png",
+  "author": {
+    "@type": "Person",
+    "name": "Junhyeong Kwon",
+    "url": "https://kwon-junhyeong.github.io/"
+  }
+}
+</script>
+<title>stl2bem | 3D acoustic simulation in Python</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="render.js"></script>
+<script defer src="assets/impeller.js"></script>
+<script defer src="study.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<header>
+ <div class="container bar">
+  <a href="#home" class="brand" aria-label="stl2bem home"><img src="assets/stl2bem.png" alt="stl2bem"></a>
+  <nav id="nav">
+   <a href="#gallery">Gallery</a><a href="#method">How it works</a><a href="#validation">Validation</a><a href="#performance">Performance</a>
+   <a href="#docs">Docs</a>
+  </nav>
+  <div class="right"><a class="github" href="https://github.com/Kwon-Junhyeong/stl2bem" target="_blank" rel="noopener"><i data-i="github"></i>GitHub<i data-i="out"></i></a>
+  <button class="icon menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="nav"><i data-i="menu"></i></button></div>
+ </div>
+</header>
+<main id="home">
+<section class="hero">
+ <div class="container intro">
+  <div class="copy">
+    <a class="release" href="https://github.com/Kwon-Junhyeong/stl2bem/releases/tag/v0.13.0"><span>v0.13.0</span>Release notes<i data-i="right"></i></a>
+    <h1>3D acoustic<br>simulation<span>.</span></h1>
+    <p>Compute sound pressure and scattering from STL and STEP models in Python with the boundary element method.</p>
+    <div class="cta"><button class="solid" data-start>Get started<i data-i="arrow"></i></button><a class="outline" href="#gallery"><i data-i="grid"></i>Explore gallery</a></div>
+    <button class="command" data-copy="pip install stl2bem" aria-label="Copy pip install stl2bem"><span>$</span><code>pip install stl2bem</code><i data-i="copy"></i></button>
+  </div>
+  <div class="demo">
+    <div class="scene">
+     <canvas id="heroModel" tabindex="0" aria-label="Stationary impeller. Drag or use arrow keys to change the view. Select a triangle to inspect it."></canvas>
+     <div class="tools">
+       <button class="icon" id="change" title="Switch between split, pressure and mesh" aria-label="Switch display"><i data-i="split"></i></button>
+       <button class="icon" id="reset" title="Reset view" aria-label="Reset view"><i data-i="reset"></i></button>
+       <button class="icon" id="expand" title="Inspect the impeller" aria-label="Inspect the impeller"><i data-i="expand"></i></button>
+     </div>
+    </div>
+    <div class="transport">
+      <button class="icon player" id="play" aria-label="Play source sweep"><i data-i="play"></i></button>
+      <label for="angle">Source angle</label><input id="angle" type="range" min="0" max="355" step="5" value="310"><output for="angle" id="degrees">310°</output>
+    </div>
+    <div class="caption">Stationary impeller <span>/</span> <span id="cue">Mesh and pressure magnitude</span></div>
+  </div>
+ </div>
+</section>
+<section id="gallery" class="block container">
+ <div class="heading"><div><p class="kicker">Interactive studies</p><h2>Simulation gallery</h2></div>
+  <div class="filters" role="group" aria-label="Filter simulations">
+   <button aria-pressed="true" data-filter="All">All</button>
+   <button aria-pressed="false" data-filter="Scattering">Scattering</button>
+   <button aria-pressed="false" data-filter="Resonance">Resonance</button>
+   <button aria-pressed="false" data-filter="Boundaries">Boundaries</button>
+  </div>
+ </div>
+ <noscript>Enable JavaScript to rotate the models and inspect individual triangles. <a href="https://github.com/Kwon-Junhyeong/stl2bem/tree/v0.13.0#gallery">View the illustrated examples on GitHub</a>.</noscript>
+ <div id="studies"></div>
+ <p class="note">Rotate a model and select a triangle to inspect its complex pressure. Each study uses saved stl2bem results.</p>
+</section>
+<section id="method" class="wash">
+ <div class="block container">
+ <p class="kicker">How it works</p>
+ <h2>From geometry to pressure</h2>
+ <div class="workflow">
+  <div class="steps">
+    <button data-step="0" aria-pressed="true"><b>01</b><span><strong>Prepare a closed surface</strong>Use an STL mesh or generate triangles from a STEP solid. Check units and surface normals.</span></button>
+    <button data-step="1" aria-pressed="false"><b>02</b><span><strong>Solve the boundary problem</strong>Compute complex sound pressure on each triangle. The surrounding air needs no volume mesh.</span></button>
+    <button data-step="2" aria-pressed="false"><b>03</b><span><strong>Inspect the field</strong>Evaluate pressure at points in air or on the surface. Save magnitude and phase for each source direction and frequency.</span></button>
+    <button class="solid" data-start>Run the example<i data-i="arrow"></i></button>
+  </div>
+  <div class="process"><canvas id="processModel" aria-label="Sensor housing at the selected processing step"></canvas><p id="stepText">Sensor housing, surface mesh</p></div>
+ </div>
+ </div>
+</section>
+<section id="design" class="block container paired">
+ <div class="col"><p class="kicker">Design studies</p><h2>What changes when a plate moves?</h2><p>Compare the same receivers before and after a geometry change. Check the level difference on more than one mesh and see which results need another look.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/usage.md#checking-a-model-change-at-three-resolutions">Design study guide<i data-i="out"></i></a></div>
+ <div class="tech"><div class="smalltitle">Plate clearance <span>4 mm → 11 mm</span></div>
+ <p>Keep the source grid and four receiver positions fixed. Inspect each level change against a 0.5 dB threshold.</p>
+ <label class="freq">Frequency<select id="hz"></select></label>
+ <div id="studyRows" aria-live="polite"></div><p class="fine" id="studyNote"></p>
+ <a class="textlink" href="plate.html" target="_blank" rel="noopener">Open the interactive report<i data-i="out"></i></a></div>
+</section>
+<section id="validation" class="wash">
+ <div class="block container paired">
+  <div class="col"><p class="kicker">Validation</p><h2>Measured against real objects</h2><p>See how the calculated response compares with recordings. The experiments use different calibrations and frequency ranges.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/validation.md#comparisons-with-measurements">Measurement details<i data-i="out"></i></a></div>
+  <div class="tech"><div class="smalltitle">Median absolute difference</div><dl><div><dt>Rigid box<small>262 directions, 0.5–7 kHz</small></dt><dd>0.73 <small>dB</small></dd></div><div><dt>FABIAN head and torso<small>11,105 directions, 0.6–3.7 kHz</small></dt><dd>0.55 <small>dB</small></dd></div></dl><p class="fine">Level for the box and band level for FABIAN. Both comparisons use the numerical implementation of stl2bem 0.3.0.</p></div>
+ </div>
+</section>
+<section id="performance" class="block container paired">
+ <div class="col"><p class="kicker">Performance</p><h2>CPU and GPU solves</h2><p>One rigid box, eight microphones and 6,840 incoming directions. The direct solver reuses the same matrix factorization across directions.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/validation.md#direct-solver-on-a-rigid-box">Full benchmark<i data-i="out"></i></a></div>
+ <div class="tech"><table><caption>Mean time per frequency</caption><thead><tr><th>Elements</th><th>CPU</th><th>GPU</th></tr></thead><tbody><tr><td>1,200</td><td>0.39 s</td><td>0.014 s</td></tr><tr><td>4,800</td><td>2.7 s</td><td>0.11 s</td></tr><tr><td>10,800</td><td>24 s</td><td>0.74 s</td></tr></tbody></table>
+ <p class="fine">stl2bem 0.3.0, single precision, averaged over 800 and 1,000 Hz. Includes assembly and output.</p></div>
+</section>
+<section id="docs" class="wash"><div class="block container">
+ <p class="kicker">Documentation</p><h2>Start exploring</h2>
+ <div class="resources">
+ <button data-start>Quick start<i data-i="arrow"></i></button>
+ <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/usage.md">Python and CLI guide<i data-i="out"></i></a>
+ <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/method.md">Numerical method<i data-i="out"></i></a>
+ <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/validation.md#rigid-sphere-against-the-exact-solution">Sphere benchmark<i data-i="out"></i></a>
+ <a href="https://pypi.org/project/stl2bem/">PyPI package<i data-i="out"></i></a>
+ <a href="https://doi.org/10.5281/zenodo.24376763">Cite stl2bem<i data-i="out"></i></a>
+ </div>
+</div></section>
+</main>
+<footer class="container"><a href="#home" class="brand"><img src="assets/stl2bem.png" alt="stl2bem"></a><a href="assets/LICENSE.txt">MIT License</a><a href="assets/Booster-LICENSE.txt">Booster T1 credits</a><a href="assets/OFL.txt">Geist font license</a><a href="https://github.com/Kwon-Junhyeong/stl2bem">GitHub<i data-i="out"></i></a></footer>
+<dialog id="start" aria-label="Quick start">
+ <div class="dialogbar"><strong>Quick start</strong><button class="icon close" aria-label="Close"><i data-i="x"></i></button></div>
+ <div class="instructions">
+  <h2>Simulate a sensor housing</h2>
+  <p>Install stl2bem with Python 3.10 or later. The default package runs on the CPU.</p>
+  <div class="pre"><code>python -m pip install stl2bem</code><button class="icon" data-copy="python -m pip install stl2bem" aria-label="Copy command"><i data-i="copy"></i></button></div>
+  <p>Open <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/examples/scenes/sensor.stl">sensor.stl on GitHub</a> and save the file in an empty folder. Run this Python example in that folder.</p>
+  <div class="pre"><pre id="example"></pre><button class="icon" data-example aria-label="Copy code"><i data-i="copy"></i></button></div>
+  <p>The output has shape <code>(2, 72, 1)</code>. At 240°, the pressure level at B is 5.45 dB lower than at A.</p>
+  <a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/usage.md#optional-packages">STEP and GPU installation<i data-i="out"></i></a>
+ </div>
+</dialog>
+<dialog id="inspect" aria-labelledby="title">
+ <div class="dialogbar"><strong id="title"></strong><button class="icon close" aria-label="Close"><i data-i="x"></i></button></div>
+ <div class="viewer">
+    <div class="canvasbox"><canvas id="model" tabindex="0" aria-label="Drag or use arrows to rotate. Click a triangle to read pressure."></canvas>
+    <div class="zoom"><button class="icon" id="minus" aria-label="Zoom out"><i data-i="minus"></i></button><button class="icon" id="plus" aria-label="Zoom in"><i data-i="plus"></i></button><button class="icon" id="homeView" aria-label="Reset camera"><i data-i="reset"></i></button></div>
+    <div class="key"><div id="colors"></div><div id="limits"></div><span id="valueName"></span></div>
+    <output id="values" aria-live="polite"></output>
+  </div>
+  <div class="controls">
+   <p id="about"></p>
+   <label id="caseLabel" for="cases">Calculation</label><select id="cases"></select>
+   <label for="mode">Display</label><select id="mode"><option value="pressure">Pressure magnitude</option><option value="instant">Instantaneous pressure</option><option value="mesh">Surface mesh</option><option value="split">Mesh and magnitude</option></select>
+   <div id="phaseBox"><label for="phase">Phase <output for="phase">0°</output></label><input type="range" min="0" max="360" value="0" id="phase"></div>
+   <label class="check"><input id="flat" type="checkbox">Unshaded triangle values</label>
+   <label for="element">Triangle number <span id="maximum"></span></label>
+   <input id="element" type="number" min="0" step="1" placeholder="Pick on model or enter index">
+   <p class="fine" id="scaleNote"></p>
+   <a id="details" class="textlink" href="#docs" target="_blank" rel="noopener noreferrer">Calculation and code<i data-i="out"></i></a>
+  </div>
+ </div>
+</dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
