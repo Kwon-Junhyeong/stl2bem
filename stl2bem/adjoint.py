@@ -252,13 +252,14 @@ def evaluate_directions(path, azimuths, elevations=0, *, band=None, backend="num
         p[:, :, :1] = first.p
         for j, (_, table) in enumerate(columns, 1):
             p[:, :, j] = table.p[:, :, 0]
-    return Table(p, first.doa, freqs, first.positions, first.attrs)
+    return Table(p, first.doa, freqs, first.positions, first.attrs,
+                 requested_positions=first.requested_positions)
 
 
 def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, ordered,
                       precision):
     """Yield the selected frequency axis and one pressure table per frequency."""
-    from .analysis import Table, _band_mask
+    from .analysis import Table, _band_mask, _requested_positions
     from .bem_core import direction_grid
 
     if not isinstance(precision, str) or precision not in ("stored", "double"):
@@ -272,6 +273,9 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
             raise ValueError("missing pressure table data") from None
         if src is not None:
             raise ValueError("saved adjoint rows require plane waves")
+        targets = None
+        if "requested_positions" in f:
+            targets = _requested_positions(f["requested_positions"][:], positions)
         ids = np.flatnonzero(_band_mask(hz, band))
         if not ids.size:
             raise ValueError("no frequencies in the requested band")
@@ -327,7 +331,8 @@ def _direction_tables(path, azimuths, elevations, *, band, backend, doa_chunk, o
         selected = hz[ids]
         for index in ids:
             p = np.empty((len(rec), len(grid), 1), output)
-            table = Table(p, grid, hz[index:index + 1], positions, attrs)
+            table = Table(p, grid, hz[index:index + 1], positions, attrs,
+                          requested_positions=targets)
             if hz[index] == 0:
                 p.fill(1. if height is None else 2.)
                 yield selected, table

@@ -734,6 +734,13 @@ def _resume_settings(table, data, attrs, fingerprint, extra):
         if key not in table or not np.array_equal(
                 table[key][:], data[key].astype(table[key].dtype)):
             raise ValueError(f"cannot resume: {label} differ in dataset '{key}'")
+    if "requested_positions" in table:
+        if ("requested_positions" not in data or not np.array_equal(
+                table["requested_positions"][:], data["requested_positions"])):
+            raise ValueError("cannot resume: requested microphone positions differ")
+    elif "requested_positions" in data:
+        warnings.warn("This table has no requested microphone positions. "
+                      "Only evaluation positions can be checked.", stacklevel=3)
     for key in ("formulation", "integration", "precision", "receiver_mode", "incidence",
                 "n_full_mesh", "convention"):
         if _attribute(table, key) != attrs[key]:

@@ -1041,6 +1041,7 @@ def _run(args):
         result = solve_table(
             mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
             doa_grid if sources is None else None, str(out_path), sources=sources,
+            requested_positions=targets,
             chief_points=pts, use_chief=use_chief or args.chief_band,
             chief_band=args.chief_band, c=args.c_sound,
             doa_chunk=args.doa_chunk, precision=precision, backend=bk.name,

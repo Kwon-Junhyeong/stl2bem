@@ -431,7 +431,7 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
                 material_ids=None, rho=None, nearfield=None, check_pressure=False,
                 time_limit=None, chief_band=False, max_frequencies=None,
                 save_adjoint=False, overwrite=True, reuse_adjoint=False, frequency_workers=1,
-                rigid_plane_z=None, cpu_band_threads=None):
+                rigid_plane_z=None, cpu_band_threads=None, requested_positions=None):
     """Compute the table of the total pressure and write it to an HDF5 file.
 
     Parameters
@@ -454,6 +454,9 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         Receiver positions [m]. Alone they are exterior points, where p = p_inc - M p
         (``receiver_mode`` "representation"). With `receiver_elements` they are evaluation points
         just outside the surface ("surface").
+    requested_positions : array_like, shape (R, 3), optional
+        Original microphone targets in the solver frame [m], before placement.
+        Stored for comparison only. The solver uses the evaluation positions.
     panel_indices : array_like of int, shape (R,), optional
         Elements whose constant value is the receiver value ("element"). Exactly one of
         `receivers` and `panel_indices` is given.
@@ -993,6 +996,11 @@ def solve_table(verts, tris, centroids, normals, areas, freqs, doa_grid, out_h5_
         arrays += [("rho", rho, np.float64), ("impedance", z, np.complex128),
                    ("material_ids", ids, np.int64)]
     data = table_axes(freqs, input_grid, positions, sources)
+    if requested_positions is not None:
+        request = coordinates(requested_positions, "requested_positions")
+        if request.shape != positions.shape:
+            raise ValueError("one requested position is required per receiver")
+        data["requested_positions"] = request
     if shifted:
         data["operator_origin"] = origin
     attrs = dict(c_sound=c, use_chief=use_chief, n_full_mesh=N, receiver_mode=mode,

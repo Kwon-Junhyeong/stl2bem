@@ -15,7 +15,7 @@ from ._inputs import (axis_value, coordinates, directions, elevation_groups, fre
 from ._metadata import file_error, file_label
 from ._table_io import (plane_wave_dc, pressure_axes, previous_precision_notice, read_pressure,
                         warn_unverified_solve)
-from .analysis import Table, _ring_indices
+from .analysis import Table, _requested_positions, _ring_indices
 from .report import _azimuths, _csv_output, _mesh_summary
 
 
@@ -37,12 +37,15 @@ def _open(table):
         if table.attrs.get("incidence", expected) not in (expected, expected.encode()):
             raise ValueError("source_positions and incidence disagree")
         data = Table(table.p, grid, np.asarray(table.freqs), pos, table.attrs, sources,
+                     requested_positions=_requested_positions(table.requested_positions, pos),
                      _input_rows=table._input_rows)
         yield data, np.ones(len(hz), bool)
     else:
         with h5py.File(table, "r") as f:
             hz, grid, pos, sources, done = pressure_axes(f)
-            yield Table(f["p"], grid, hz, pos, dict(f.attrs), sources), done
+            points = f["requested_positions"][:] if "requested_positions" in f else None
+            yield Table(f["p"], grid, hz, pos, dict(f.attrs), sources,
+                        requested_positions=_requested_positions(points, pos)), done
 
 
 def _warn_selected(table, done, columns):
@@ -118,6 +121,11 @@ def _match(a, b, max_shift, *, joining=False):
                          f"Relative to the phase origin the table uses ({xyz(a.positions[i])}) mm "
                          f"and the reference uses ({xyz(b.positions[i])}) mm. "
                          "Check the channel order, units and surface projection.")
+    if a.requested_positions is not None and b.requested_positions is not None:
+        offsets = np.linalg.norm(a.requested_positions - b.requested_positions, axis=1)
+        if offsets.max() > max_shift:
+            warnings.warn(f"Requested positions differ for microphone {offsets.argmax()+1}. "
+                          "Calculations use the evaluated positions.", stacklevel=3)
     return shift
 
 
@@ -322,6 +330,7 @@ def join_frequencies(*tables):
     Table
         Complex pressures at the stored frequencies. The result keeps the acoustic
         coordinates and convention. Mesh and solver settings remain in the inputs.
+        Requested positions are kept only when all inputs record the same ones.
         If any input comes from frequency interpolation, the result has
         `attrs["frequency_interpolated"] = True`.
 
@@ -370,6 +379,9 @@ def join_frequencies(*tables):
                 "rigid_plane_z")
         attrs = {k: first.attrs[k] for k in keys if k in first.attrs}
         attrs["incidence"] = incidence
+        mode = first.attrs.get("receiver_mode")
+        if mode is not None and all(t.attrs.get("receiver_mode") == mode for t, _ in opened):
+            attrs["receiver_mode"] = mode
         if incidence == "point" and any(t.attrs.get("explicit_ranges") for t, _ in opened):
             attrs["explicit_ranges"] = True
         if any(table._frequency_interpolated for table, _ in opened):
@@ -398,8 +410,14 @@ def join_frequencies(*tables):
                     first.original_microphones, table.original_microphones):
                 rows = None
                 break
+        targets = first.requested_positions
+        if targets is not None:
+            if all(np.array_equal(targets, t.requested_positions) for t, _ in opened):
+                targets = targets.copy()
+            else:
+                targets = None
         return Table(p, first.doa.copy(), hz, first.positions.copy(), attrs, sources,
-                     _input_rows=rows)
+                     requested_positions=targets, _input_rows=rows)
 
 
 def compare_tables(table, reference, *, frequency=None, max_shift=1e-6, limits=None,

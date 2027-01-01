@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Tables from `simulate` and the model CLI record the requested microphone
+  coordinates in `requested_positions`. Compare them with `positions` to
+  see how far each microphone moved. `simulate` warns about placement
+  shifts of at least 0.001 mm.
+
 ## 0.12.0 - 2027-01-01
 
 ### Added
