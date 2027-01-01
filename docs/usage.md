@@ -1427,6 +1427,11 @@ for row in rows:
               row["min_db"], row["max_db"])
 ```
 
+The iterator reads one frequency at a time. A corrupt value at a later
+frequency can raise an error after you have seen earlier rows. Finish the
+iteration before using a summary. The CLI saves the CSV only after reading
+all selected frequencies.
+
 The dB and phase changes always refer to the first pair. The range
 `min_db` to `max_db` uses every combination of a supplied B magnitude and
 an A magnitude, including different mesh resolutions. The classification
@@ -1444,10 +1449,20 @@ to +0.54 dB extends to +0.48 to +0.57 dB and straddles a +0.5 dB threshold.
 The floor is a linear magnitude relative to the incident pressure at the
 origin. The default is zero. Choose a floor appropriate for the application.
 A threshold requires at least one additional pair. Repeat `--check` for
-more pairs. The command rejects repeated files or matching solver setup
-identifiers for the same design. Check mesh independence yourself, especially
-for imported tables. The CSV includes the number of pairs, floor and
-threshold. Two meshes can share the same bias. For example, two estimates
+more pairs. With checks, each input must be a different table. Reusing a
+file, a Python table object or a solver setup fails even if you switch
+the order of the designs.
+
+New tables from `solve_table` and `solve_variants` store a `mesh_sha256`
+identifier for the triangle coordinates. A check cannot reuse a mesh from
+an earlier pair, even with reordered triangles or a different solver.
+Both designs within one pair may share a mesh for a material change.
+Older or imported tables without mesh identifiers trigger a warning.
+Check that each pair really refines the same designs. A small coordinate
+change can give a new identifier without improving the resolution.
+
+The CSV includes the number of pairs, floor and threshold. Two meshes can
+share the same bias. For example, two estimates
 near +0.24 dB can both fall inside a 0.25 dB threshold, yet a third mesh
 can give +0.26 dB. Even the sign can change. Add the third pair with another
 `--check` to include it in the range. This sample range
