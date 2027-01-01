@@ -38,6 +38,7 @@ Commands with paths starting in `examples/` run from the repository root.
 - [Place microphones](#microphone-coordinates) on a [hollow body](#hollow-bodies) or in air
 - [Prepare a STEP or STL model](#preparing-cad) and [check openings](#checking-straight-passages)
 - [Assign surface materials](#surface-materials)
+- [Compare design changes](#comparing-design-changes) at fixed microphones
 - [Refine by frequency](#refining-by-frequency) or [compare meshes](#comparing-two-meshes)
 - [Estimate localization error](#localization-error-of-a-table) or [read a frequency response](#frequency-response-at-one-microphone)
 - [Resume a sweep](#pausing-and-resuming-a-sweep) or [export responses](#output)
@@ -1363,6 +1364,130 @@ from `stl_file`, `stl_path`, `step_file`, `mesh_file`, `sofa_file`, `body_id`,
 `reference_body` and the CLI's STL and STEP descriptions. Editing attributes in place can leave old text in unused
 file space. Review custom metadata, filenames and any SOFA contact details separately.
 
+## Comparing design changes
+
+A cover above a vent can change the pressure at a nearby microphone. To
+measure that change, keep both microphones fixed and vary the gap above the
+port. In an empty folder, put [cover.py](../examples/array/cover.py) beside
+[housing.stl](../examples/array/housing.stl). With stl2bem 0.12.0 or later, run
+
+```bash
+python cover.py
+stl2bem changes bare.h5 cover-4.h5 --frequency 4000 --floor 0.01 --csv gap4.csv
+stl2bem changes bare.h5 cover-12.h5 --frequency 4000 --floor 0.01 --csv gap12.csv
+```
+
+The script writes three tables for the same set of plane waves. It prints the
+largest absolute level change for each gap over the stored samples. The two
+maxima can occur at different angles. To compare gaps at one angle, match the
+same microphone, frequency and source in the CSV files. The microphone and
+source numbers start at one.
+
+If you already have two tables, start with `changes`. The first table A is
+the reference. For each microphone and incident field the command reports
+the complex difference B - A, the level change 20 log10(|B|/|A|) in dB and
+the phase of B/A in degrees from -180 up to 180. Positive dB means a higher
+pressure magnitude in B. The CSV includes the complex pressures, the
+reference coordinates in metres and the largest displacement among inputs.
+The example uses two exterior points and a coarse mesh. Check the mesh near
+the port and repeat on finer meshes before relying on a small change.
+
+### Checking a change on finer meshes
+
+Compute both designs again, preserving their physical dimensions. Use
+the same phase origin, sound speed, receiver definition, channel order,
+frequencies and ordered sources. A point source also needs the same distance.
+Check the actual microphone coordinates after projection. The default
+tolerance between any two tables is 0.001 mm. In Python, `max_shift` is in
+metres. A larger tolerance admits pressure differences due to motion.
+
+For a complete example, save [lid.py](../examples/devices/lid.py) in an empty
+folder. It builds an enclosure with a flat lid and one with a 16 mm rise.
+Each shape has two resolutions. Run the script there, then export the
+sample changes for a threshold of 0.5 dB.
+
+```bash
+python lid.py
+stl2bem changes flat.h5 raised.h5 --check flat-fine.h5 raised-fine.h5 --threshold-db 0.5 --floor 0.01 --csv checked.csv
+```
+
+The equivalent Python iterator lets you select samples that need another solve.
+
+```python
+import stl2bem as bem
+
+rows = bem.design_changes(
+    "flat.h5", "raised.h5",
+    checks=[("flat-fine.h5", "raised-fine.h5")],
+    threshold_db=0.5, floor=0.01,
+)
+for row in rows:
+    if row["status"] == "recheck":
+        print(row["frequency_hz"], row["microphone"], row["source"],
+              row["min_db"], row["max_db"])
+```
+
+The dB and phase changes always refer to the first pair. The range
+`min_db` to `max_db` uses every combination of a supplied B magnitude and
+an A magnitude, including different mesh resolutions. The classification
+adds one observed range width at each end. For example, a range of +0.51
+to +0.54 dB extends to +0.48 to +0.57 dB and straddles a +0.5 dB threshold.
+
+| Status | Meaning at this sample |
+|---|---|
+| `observed` | No threshold was requested. |
+| `sampled_increase` or `sampled_decrease` | The extended range lies entirely above the positive threshold or below the negative threshold. |
+| `sampled_within` | The extended range lies between the two thresholds, including the endpoints. |
+| `recheck` | The extended range crosses a decision boundary. |
+| `weak` | At least one magnitude is at or below the floor. Only the complex difference and the input pressures remain usable. |
+
+The floor is a linear magnitude relative to the incident pressure at the
+origin. The default is zero. Choose a floor appropriate for the application.
+A threshold requires at least one additional pair. Repeat `--check` for
+more pairs. The command rejects repeated files or matching solver setup
+identifiers for the same design. Check mesh independence yourself, especially
+for imported tables. The CSV includes the number of pairs, floor and
+threshold. Two meshes can share the same bias. For example, two estimates
+near +0.24 dB can both fall inside a 0.25 dB threshold, yet a third mesh
+can give +0.26 dB. Even the sign can change. Add the third pair with another
+`--check` to include it in the range. This sample range
+gives no bound on discretization error or on changes between frequencies.
+The threshold applies only to level. Check phase separately.
+
+### Sharing the unchanged surface
+
+The [cover example](../examples/array/cover.py) calls `solve_variants` with
+one complete mesh per design. For two closed, rigid STL models in the same
+millimetre frame the call looks like this.
+
+```python
+import stl2bem as bem
+
+meshes = [bem.build_mesh(name, units="mm", recenter="none", verbose=False)
+          for name in ("base.stl", "modified.stl")]
+bem.solve_variants(
+    meshes, [500, 1000, 2000], bem.direction_grid([0, 90, 180, 270]),
+    ["base.h5", "modified.h5"], receivers=[[0.12, 0.0, 0.0]],
+)
+```
+
+Supply meshes in metres to the solver and place each receiver in exterior
+air for every design. Preserve unchanged triangles including vertex order.
+Triangle order within the mesh may differ. Remeshing the entire solid can
+remove all exact matches. In that case run each model with `solve_table`.
+Keep distinct positive frequencies and distinct plane-wave directions.
+
+The solver [factors the common block](method.md#sharing-a-surface-across-designs)
+once per frequency on the CPU. It uses double precision, near integration,
+one quadrature point and automatic CHIEF points. Check `use_chief` in
+each table. A thin shell can have no suitable interior points.
+The `shared_panels` attribute counts matching triangles. A true entry of
+`independent_solve` means that frequency used a complete independent
+factorization. Many retries or a small common surface can make separate
+solves quicker. The workspace budget excludes dense factors and output
+arrays. Supply fresh paths in existing directories. A filesystem error can
+leave some finished files in place. These tables do not support resuming.
+
 ## Comparing two meshes
 
 Use the [STEP example](#step-solids) to create `cad.h5` with a target edge length
@@ -1599,8 +1724,16 @@ calculation, select a completed frequency with `--frequency`.
 stl2bem inspect high.h5
 stl2bem inspect high.h5 --frequency 2000 --azimuth 0
 stl2bem inspect high.h5 --frequency 2000 --csv high.csv
+stl2bem inspect high.h5 --frequency 2000 --relative-to-free-field --csv local.csv
 stl2bem inspect grid.h5 --csv all_frequencies.csv
 ```
+
+The default reference is the incident pressure at the phase origin.
+With `--relative-to-free-field`, the command divides each complex pressure
+by the free field at that microphone. A plane wave changes the phase
+reference only. For a point source the level also changes with distance.
+The five response columns in `local.csv` start with `relative_`.
+This option requires `--frequency` and leaves the HDF5 file unchanged.
 
 The CSV has one row per frequency, direction and microphone. It includes magnitude,
 relative level in dB, phase in degrees and both components of the complex pressure.
