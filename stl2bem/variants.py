@@ -13,8 +13,8 @@ from scipy import linalg
 from ._field import check_field_points, warn_resolution
 from ._inputs import (coordinates, directions, distinct_sources, frequencies, surface_vertices,
                       unit_directions, workspace_mb)
-from ._table_io import (CONVENTION, create_table, new_output, setup_fingerprint, table_axes,
-                        write_frequency)
+from ._table_io import (CONVENTION, create_table, mesh_fingerprint, new_output,
+                        setup_fingerprint, table_axes, write_frequency)
 from .backend import Backend
 from .bem_core import _assemble_direct
 from .chief import _interior_bound, _interior_notice, chief_points
@@ -213,6 +213,7 @@ def solve_variants(meshes, freqs, doa_grid, outputs, *, receivers, c=343., budge
             if design.interior is not None:
                 arrays.append(("chief_points", design.interior, np.float64))
             attrs["setup_sha256"] = setup_fingerprint(arrays, attrs)(None)
+            attrs["mesh_sha256"] = mesh_fingerprint(body.verts, body.tris)
             if design.interior is None:
                 bound = _interior_bound(surface_vertices(body.verts, body.tris), c)
                 if bound is not None:

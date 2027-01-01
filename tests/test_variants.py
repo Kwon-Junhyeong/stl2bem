@@ -57,6 +57,23 @@ def test_compare_full_pressure(tmp_path, monkeypatch, fallback):
     assert len(list(bem.design_changes(*targets[:2]))) == 32
 
 
+def test_repeated_mesh_with_different_solver(tmp_path):
+    bodies = [_assembly(), _assembly(.011)]
+    paths = [tmp_path / f"shared-{i}.h5" for i in range(2)]
+    refs = [tmp_path / f"full-{i}.h5" for i in range(2)]
+    points = [[.2, 0, 0]]
+    grid = bem.direction_grid([90])
+    bem.solve_variants(bodies, [660], grid, paths, receivers=points)
+    for body, path in zip(bodies, refs):
+        tri = np.roll(body.tris[::-1], 1, axis=1)
+        bem.solve_table(body.verts, tri, body.centroids[::-1], body.normals[::-1],
+                        body.areas[::-1], [660], grid, path, receivers=points, adjoint=False,
+                        precision="double", backend="numpy", integration="near", verbose=False)
+    for order in (refs, refs[::-1]):
+        with pytest.raises(ValueError, match="same mesh"):
+            list(bem.design_changes(*paths, checks=[order], threshold_db=.05))
+
+
 def test_reject_invalid_designs(tmp_path):
     targets = [tmp_path / "a.h5", tmp_path / "b.h5"]
     point = [[.2, 0, 0]]
@@ -105,8 +122,12 @@ def test_no_interior_point(tmp_path, monkeypatch):
         np.testing.assert_allclose(actual.p, bem.load_table(reference).p, rtol=1e-5, atol=1e-7)
     copy = tmp_path / "copy.h5"
     copy.write_bytes(paths[0].read_bytes())
-    with pytest.raises(ValueError, match="same solver setup"):
+    with pytest.raises(ValueError, match="different table"):
         list(bem.design_changes(*paths, checks=[(copy, paths[0])], threshold_db=.5))
+    other = tmp_path / "another.h5"
+    other.write_bytes(paths[1].read_bytes())
+    with pytest.raises(ValueError, match="same solver setup"):
+        list(bem.design_changes(*paths, checks=[(copy, other)], threshold_db=.5))
 
 
 def test_validate_axes_and_outputs(tmp_path):

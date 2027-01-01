@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import warnings
 from contextlib import ExitStack, closing
 from pathlib import Path
 
@@ -61,7 +62,7 @@ def _distinct(items):
             stat = Path(item).stat()
             key = ("file", stat.st_dev, stat.st_ino)
         if key in seen:
-            raise ValueError("use a different table for each mesh of a design")
+            raise ValueError("use a different table for every input when checking meshes")
         seen.add(key)
 
 
@@ -82,18 +83,33 @@ def _settings(table):
     return mode, table.attrs.get("rigid_plane_z")
 
 
+def _identifier(table, field):
+    key = table.attrs.get(field)
+    if isinstance(key, bytes):
+        key = key.decode()
+    if key is not None and (not isinstance(key, str) or not key):
+        raise ValueError(f"invalid {field}")
+    return key
+
+
 def _check_setups(tables):
     seen = set()
     for table in tables:
-        key = table.attrs.get("setup_sha256")
-        if isinstance(key, bytes):
-            key = key.decode()
+        key = _identifier(table, "setup_sha256")
         if key is not None:
-            if not isinstance(key, str) or not key:
-                raise ValueError("invalid setup_sha256")
             if key in seen:
-                raise ValueError("a check repeats the same solver setup for a design")
+                raise ValueError("a check repeats the same solver setup")
             seen.add(key)
+    # A pair can compare two materials on a common mesh. Its check needs a new mesh.
+    meshes = set()
+    for i in range(0, len(tables), 2):
+        pair = {_identifier(t, "mesh_sha256") for t in tables[i:i+2]}
+        if any(key is not None and key in meshes for key in pair):
+            raise ValueError("a check uses the same mesh as an earlier pair")
+        meshes.update(pair)
+    if None in meshes:
+        warnings.warn("Missing mesh identifiers. Check that each pair uses new meshes.",
+                      RuntimeWarning, stacklevel=3)
 
 
 def _number(value, label):
@@ -113,7 +129,9 @@ def design_changes(before, after, *, checks=(), threshold_db=None, floor=0.,
         Responses of the original and modified designs in a common frame.
     checks : iterable of pairs, optional
         Additional (before, after) tables, e.g. on finer meshes. Supply the same
-        physical cases and receiver definitions at each resolution.
+        physical cases and receiver definitions at each resolution. Use distinct
+        tables and solver setups throughout. Each pair needs new meshes. Missing
+        mesh identifiers trigger a warning.
     threshold_db : float, optional
         With at least one check pair, classify the range across all pairings.
         For the decision only, extend each end by the width of the range.
@@ -142,8 +160,7 @@ def design_changes(before, after, *, checks=(), threshold_db=None, floor=0.,
     for first, second in checks:
         inputs.extend([first, second])
     if len(inputs) > 2:
-        _distinct(inputs[::2])
-        _distinct(inputs[1::2])
+        _distinct(inputs)
     if threshold_db is not None:
         threshold_db = _number(threshold_db, "threshold_db")
         if len(inputs) == 2:
@@ -154,8 +171,7 @@ def design_changes(before, after, *, checks=(), threshold_db=None, floor=0.,
         opened = [stack.enter_context(_open(item)) for item in inputs]
         tables = [t for t, _ in opened]
         if len(tables) > 2:
-            _check_setups(tables[::2])
-            _check_setups(tables[1::2])
+            _check_setups(tables)
         base = tables[0]
         settings = _settings(base)
         shift = np.zeros(len(base.positions))

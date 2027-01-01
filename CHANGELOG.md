@@ -11,7 +11,8 @@
   records which frequencies required a separate solve.
 - `design_changes` and `stl2bem changes` compare complex pressure at
   fixed microphones. Additional mesh pairs show how the level change
-  varies with refinement.
+  varies with refinement. The comparison checks for repeated meshes
+  using the identifiers stored by `solve_table` and `solve_variants`.
 - `inspect --relative-to-free-field` reports complex pressure relative to
   the free field at each microphone for a selected frequency.
 

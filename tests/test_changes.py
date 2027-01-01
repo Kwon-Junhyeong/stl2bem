@@ -99,6 +99,43 @@ def test_check_identity_and_metadata(tmp_path):
         list(design_changes(table, table))
 
 
+def test_checks_require_distinct_tables_across_both_designs(tmp_path):
+    a, b, c, d = [sample([v]) for v in (1., 1.01, 1., 1.02)]
+    for pairs in ([(b, a)], [(c, c)], [(c, a)], [(c, d), (d, sample([1.]))]):
+        with pytest.raises(ValueError, match="different table"):
+            list(design_changes(a, b, checks=pairs, threshold_db=.25))
+    with pytest.warns(RuntimeWarning, match="Missing mesh identifiers"):
+        row, = design_changes(a, b, checks=[(c, d)], threshold_db=.25)
+    assert row["pairs"] == 2
+    assert row["status"] == "recheck"
+    paths = [tmp_path / f"table-{i}.h5" for i in range(3)]
+    for path in paths:
+        write_free_field([[.01, 0, 0]], direction_grid([0]), [660], path, verbose=False)
+    output = tmp_path / "rows.csv"
+    x, y, z = map(str, paths)
+    for check in ((y, x), (z, z), (z, x)):
+        with pytest.raises(SystemExit, match="different table"):
+            main(["changes", x, y, "--check", *check, "--threshold-db", ".25",
+                  "--csv", str(output)])
+        assert not output.exists()
+
+
+def test_check_rejects_setup_reused_across_designs():
+    a, b = sample([1]), sample([1.01], setup_sha256="repeated")
+    check = sample([1.01], setup_sha256=b"repeated"), sample([1.03])
+    with pytest.raises(ValueError, match="same solver setup"):
+        list(design_changes(a, b, checks=[check]))
+
+
+def test_material_changes_share_geometry_within_a_pair():
+    def pair(mesh):
+        return sample([1], mesh_sha256=mesh), sample([2], mesh_sha256=mesh)
+    row, = design_changes(*pair("coarse"), checks=[pair("fine")], threshold_db=.25)
+    assert row["status"] == "sampled_increase"
+    with pytest.raises(ValueError, match="same mesh"):
+        list(design_changes(*pair("coarse"), checks=[pair("fine"), pair(b"coarse")]))
+
+
 def test_near_threshold_is_inconclusive():
     a, b = sample([1]), sample([10**(-.51/20)])
     check = sample([1]), sample([10**(-.54/20)])
