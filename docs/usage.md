@@ -482,6 +482,20 @@ center. Set `recenter="none"` to keep the CAD origin. In either case,
 `table.positions` gives the evaluation points in metres relative to the
 phase origin.
 
+Starting with 0.13.0, a table from `simulate` or the model CLI also stores
+`table.requested_positions` in this frame when you supply microphones.
+Compare the two arrays to check for movement during snapping or projection.
+For example, `1000 * (table.positions - table.requested_positions)` gives
+the displacement vectors in millimetres. Calculations use `table.positions`.
+To recover CAD coordinates in metres, add `table.attrs["origin_shift"]`.
+
+Older files may have no request record. In that case the attribute is
+`None` and a resumed solve can check only the evaluation points. For files
+with a record, changing a requested coordinate prevents resuming even if
+the new point snaps to the same panel. A frequency join keeps the requests
+only if all inputs have matching records. Evaluating saved adjoint rows
+with `evaluate_directions` keeps the requested positions as well.
+
 In the [housing](../examples/array), `(12, 0, 20)` mm is in the air at the
 port opening. `(23, 11, 20)` mm is microphone 3 on the lid. Check the
 placement before solving.
@@ -1392,6 +1406,94 @@ reference coordinates in metres and the largest displacement among inputs.
 The example uses two exterior points and a coarse mesh. Check the mesh near
 the port and repeat on finer meshes before relying on a small change.
 
+### Checking a model change at three resolutions
+
+How much does lifting a plate above a box change the sound at a point in
+the air? Save [plate.py](../examples/devices/plate.py) in an empty folder
+and run it with stl2bem 0.13.0 or later.
+
+```bash
+python plate.py
+```
+
+Open `plate/study/index.html` in a browser. The file includes the meshes,
+pressure samples and decisions. You can move it on its own and use it
+offline. JavaScript must be enabled. The report contains the geometry
+of both designs, including the coordinates of the microphones.
+
+The script increases the gap from 4 to 11 mm and holds four microphones
+fixed. It calls `bem.check_design` with three pairs of meshes in metres,
+seven frequencies and 216 incident directions. A pair consists of the
+before and after design at one resolution. The first two pairs cover
+every frequency. The third pair covers 2750, 6875 and 8000 Hz.
+
+1. Rotate either model to turn both. Purple and orange show triangles
+   specific to one mesh. Remeshing an unchanged surface can also produce
+   these colors. Select **Side view** to see the gap. The microphone symbol
+   shows a projection onto the screen.
+2. Select a frequency and source direction in the map. The two plots use
+   the first pair throughout. The threshold scale saturates at the chosen
+   level change. Select **Full range** to see the largest differences.
+   Change the mesh level to see the corresponding
+   pressure level and phase differences. The third mesh can be viewed even
+   at frequencies where it has no pressure samples.
+3. Select **Next changed decision** to find where the third solve altered
+   the two-pair verdict. **Mesh checks** gives all available pressures.
+   Each decision uses the [range across all solved pairs](#checking-a-change-on-finer-meshes).
+   A third pair can reveal a disagreement even if the first two agree.
+   Adding a pair can widen the range. It cannot narrow it.
+
+For example, select microphone 1, 2750 Hz and source 6 (5° azimuth,
+35° elevation). The first pair gives +0.1604 dB. The first two pairs put
+the change within ±0.5 dB. After the third pair, the decision interval
+extends to +0.727 dB and the status becomes `recheck`.
+
+The script also writes STL files and microphone coordinates in millimetres.
+Run this smaller set of directions on the same two models with the CLI.
+
+```bash
+stl2bem study plate/before.stl plate/after.stl --mics plate/points.csv --units mm --edges 26 19 14 --frequencies 500 2750 6875 8000 --azimuths 0 90 180 270 --threshold-db 0.5 --floor 0.01 --max-checks 2 --out plate/cli
+```
+
+Use one coordinate frame. The command keeps the original origin. For STEP
+files install the [STEP option](#optional-packages). The three decreasing
+edge lengths set meshing targets for STEP and upper limits for STL. Splitting
+flat STL triangles preserves the original facets. It cannot recover curvature
+lost on export. Check panel counts and use `--max-triangles` to limit each
+mesh. Both designs must gain panels at each level. Counts alone cannot
+establish mesh quality or confirm that each pair represents the same change.
+
+The default solves every frequency on all three pairs. To limit the cost
+of the third pair, use one of these options.
+
+| CLI | Python | Third pair |
+| --- | --- | --- |
+| `--max-checks 2` | `max_checks=2` | First and last frequencies |
+| `--max-checks 0` | `max_checks=0` | No solves |
+| `--check-frequencies 2750 6875` | `check_frequencies=[2750, 6875]` | Only these frequencies |
+
+A count selects evenly spaced indices in the frequency list. One selects
+index `len(freqs) // 2`. This sampling can miss narrow peaks. Choose explicit
+frequencies for features you need to check. A partial third solve uses the
+full band's highest frequency to choose its interior points.
+
+Use a new directory in an existing parent. Each solved pair produces
+`before-1.h5` and `after-1.h5` or the corresponding numbered files.
+`changes.csv` has one row per frequency, microphone and source. Level and
+phase changes refer to the first pair. `initial_status` describes the first
+two pairs. `status` includes the third pair where available. A true `checked`
+means the third pair was solved at that frequency. Even then, the result
+can change on a finer mesh. The HTML view shows individual pairs with
+usable signals even when a weak signal in another pair prevents a decision.
+
+The study uses the direct CPU solver for rigid surfaces, plane waves and
+fixed points in exterior air. The first two pairs share work where panels
+match. The third pair always uses separate solves. All tables are loaded
+into memory for comparison. The HTML limit is 500,000 samples and 120,000
+panels across all six meshes. Use `--no-report` or `report=False` for just
+the tables and CSV. The workspace limit excludes dense matrices and
+results. Interrupted studies need a new run.
+
 ### Checking a change on finer meshes
 
 Compute both designs again, preserving their physical dimensions. Use
@@ -1502,6 +1604,35 @@ factorization. Many retries or a small common surface can make separate
 solves quicker. The workspace budget excludes dense factors and output
 arrays. Supply fresh paths in existing directories. A filesystem error can
 leave some finished files in place. These tables do not support resuming.
+
+### Reusing factors across runs
+
+When the same triangles stay fixed across several studies, supply a
+trusted local directory with `cache_dir` in `solve_variants` or
+`check_design`, or `--cache-dir` in `stl2bem study`. By default the solver
+writes no cache. On a later run it can reuse the common boundary matrix
+and its LU factorization, even if the changed panels, microphones or source
+directions move. Keep the common triangles and their order fixed.
+Extending the upper end of a sweep can change the automatically placed
+CHIEF points. Even at a reused frequency the pressure can therefore
+differ from a shorter sweep. Compare it with a fresh solve on the same band.
+
+The `stl2bem-lu` subdirectory holds one entry per common block and
+wavenumber. The key also depends on the calculation settings and software
+versions. With caching enabled, `factor_reused` in each shared table marks
+the frequencies that used a saved factor. An independent solve has a false
+entry even if another design used the factor. The second run still has to
+assemble and solve the changed part. Check the cost of writing and reading
+the files before using the cache for a large sweep.
+
+Each entry needs `32*N*N + 4*N + 64` bytes for N shared panels. For example,
+1,000 panels need about 30.5 MiB per frequency. Set `cache_mb` or
+`--cache-mb` to limit storage in MiB (default 1024). Once an entry no
+longer fits, the solver keeps existing entries and skips new writes.
+It recomputes an invalid entry in memory and leaves the file in place.
+Partial files after an interruption count towards the limit. Close all
+writers before cleaning the directory. The cache is disposable. Keep
+the pressure tables outside it.
 
 ## Comparing two meshes
 
@@ -2082,6 +2213,7 @@ and phase convention.
 | `solver_pressure_ratio` | (F,) | With `--check_pressure`, largest pressure difference divided by its tolerance |
 | `impedance` | (M, F) complex128 | for impedance input, Pa s/m in frequency order, with density in the `rho` attribute (kg/m³) |
 | `material_ids` | (N,) | for impedance input, one ID per triangle of the full mesh |
+| `requested_positions` | (R, 3) | Optional input points in metres relative to the phase origin, before snapping or projection. |
 | `positions` | (R, 3) | Evaluation points in metres relative to the phase origin. Since 0.9.0, `centroids` is a second HDF5 name for the same dataset. |
 | `operator_origin` | (3,) | local origin in metres when a single precision solve translates the surface internally |
 | `chief_points` | (N_c, 3) | interior points in metres, stored in double precision in new tables |

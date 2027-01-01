@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.13.0 - 2027-01-02
+
+### Added
+
+- Tables from `simulate` and the model CLI record the microphone coordinates
+  in `requested_positions` before surface placement. `simulate` warns about
+  placement shifts of at least 0.001 mm.
+- `solve_variants` accepts `cache_dir` and `cache_mb` to reuse common
+  boundary matrices and LU factors across runs. With caching enabled,
+  `factor_reused` records which frequencies used a saved factor.
+- `check_design` and `stl2bem study` compare two rigid models at fixed
+  microphones. Select frequencies for a third mesh pair and inspect
+  the results in a CSV file or an interactive offline HTML report.
+
 ## 0.12.0 - 2027-01-01
 
 ### Added

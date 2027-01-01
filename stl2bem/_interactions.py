@@ -17,32 +17,73 @@ def _sources(el, part):
     return e
 
 
+def _geometry(n, m, lower, budget, retain):
+    """Allocate angle rows first, then radii and normal projections where they fit."""
+    lengths = (lower, lower + n)
+    widths = (n, m)
+    pairs = sum(rows * cols for rows, cols in zip(lengths, widths))
+    if 24 * pairs <= budget // 4:
+        return (3, lower), (3, lower + n), budget - 24 * pairs
+    if not retain:
+        return (0, 0), (0, 0), budget
+    # Reserve a quarter of the workspace and at least two rows for assembly.
+    available = budget - max(budget // 4, 2 * 320 * max(n, m))
+    rows = []
+    for length, width in zip(lengths, widths):
+        count = max(0, min(length, available // (8 * width)))
+        rows.append(count)
+        available -= 8 * count * width
+        budget -= 8 * count * width
+    fields = [1, 1]
+    for i, width in enumerate(widths):
+        extra = 16 * rows[i] * width
+        if extra <= available:
+            fields[i] = 3
+            available -= extra
+            budget -= extra
+    return (fields[0], rows[0]), (fields[1], rows[1]), budget
+
+
 class _Rectangle:
-    def __init__(self, x, el, n_self, cache_geometry, tile_bytes):
+    def __init__(self, x, el, n_self, storage, tile_bytes):
         self.x, self.el = x, el
         self.tile = max(1, tile_bytes // (320 * el.n))
         self.near = _NearCorrection(x, el, n_self)
-        self.cache = np.empty((3, len(x), el.n)) if cache_geometry else None
+        fields, self.rows = storage
+        self.cache = np.empty((fields, self.rows, el.n)) if self.rows else None
         self.ready = False
 
     def assemble(self, k):
         x, el = self.x, self.el
         a = np.empty((len(x), el.n), dtype=np.complex128)
-        for i in range(0, len(x), self.tile):
-            j = min(i + self.tile, len(x))
-            cache = None if self.cache is None else self.cache[:, i:j]
+        for i in range(0, self.rows, self.tile):
+            j = min(i + self.tile, self.rows)
+            cache = self.cache[:, i:j]
+            angle = cache[0]
             if self.ready:
-                angle, radius, coeff = cache
+                if len(cache) == 3:
+                    radius, coeff = cache[1:]
+                else:
+                    delta = x[i:j, None, :] - el.qp[0]
+                    radius = np.sqrt(np.einsum("ijk,ijk->ij", delta, delta))
+                    coeff = np.einsum("ijk,jk->ij", delta, el.normals)
+                    del delta
+                    coeff /= np.where(radius > 0., radius, 1.)
+                    coeff *= el.areas
                 dynamic, _ = _dynamic_numpy(float(k), radius)
                 np.multiply(dynamic, coeff, out=a[i:j])
                 a[i:j].real += angle
             else:
-                _fill_rows(k, x, el, a, i, j, np.complex128, "analytic", cache, False)
-                if cache is not None:
-                    angle, radius, coeff = cache
-                    angle /= 2 * np.pi
+                work = cache if len(cache) == 3 else np.empty((3, j - i, el.n))
+                _fill_rows(k, x, el, a, i, j, np.complex128, "analytic", work, False)
+                np.divide(work[0], 2 * np.pi, out=angle)
+                if len(cache) == 3:
+                    radius, coeff = cache[1:]
                     coeff /= np.where(radius > 0., radius, 1.)
                     coeff *= el.areas
+        for i in range(self.rows, len(x), self.tile):
+            j = min(i + self.tile, len(x))
+            _fill_rows(k, x, el, a, i, j, np.complex128, "analytic")
         self.ready = self.cache is not None
         if k:
             self.near.add(a, k)
@@ -55,7 +96,7 @@ class CrossBlocks:
     matrix(k) returns B, C, D from [[A, B], [C, D]]. The lower block rows
     are moving panel equations followed by unweighted interior equations.
     """
-    def __init__(self, el, interior, n, budget_mb):
+    def __init__(self, el, interior, n, budget_mb, *, retain_blocks=False):
         if (el.bk.gpu or el.real_dtype != np.float64 or el.qw != [1.]
                 or not 0 < n < el.n):
             raise ValueError("expected CPU double, one quadrature point and two panel groups")
@@ -63,13 +104,11 @@ class CrossBlocks:
         if interior is not None:
             x = np.vstack((x, np.asarray(interior, dtype=np.float64)))
         self.m, self.lower = el.n - n, len(x)
-        pairs = len(x) * el.n + n * self.m
         budget = int(budget_mb * 2**20)
-        cache = 24 * pairs <= budget // 4
-        tile_bytes = budget - (24 * pairs if cache else 0)
-        self.fixed = _Rectangle(x, _sources(el, slice(n)), 0, cache, tile_bytes)
+        keep_left, keep_right, tile_bytes = _geometry(n, self.m, self.lower, budget, retain_blocks)
+        self.fixed = _Rectangle(x, _sources(el, slice(n)), 0, keep_left, tile_bytes)
         self.moving = _Rectangle(np.vstack((x, el.centroids[:n])),
-                                 _sources(el, slice(n, None)), self.m, cache, tile_bytes)
+                                 _sources(el, slice(n, None)), self.m, keep_right, tile_bytes)
 
     def matrix(self, k):
         c = self.fixed.assemble(k)

@@ -377,7 +377,9 @@ def simulate(model, mics, *, units, freqs, azimuths, elevations=0, out=None, tar
     receivers : {"surface", "field", "snap"}
         Project to the surface, evaluate in air, or use the nearest unused centroid.
         Surface placement warns if distinct inputs project to the same point.
-        Use `inspect_microphones` to check the placement in the CAD frame.
+        Moves of at least 0.001 mm trigger a warning for the largest shift.
+        Compare table.requested_positions with table.positions in metres,
+        or use `inspect_microphones` to check placement in the CAD frame.
     mic_units : {"mm", "cm", "m"}, optional
         Override the length unit of the microphone coordinates.
     max_receiver_dist : float
@@ -508,8 +510,13 @@ def _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist, freq
     points, inputs = microphone_positions(mesh, mics, mic_units)
     projections = []
     with microphone_errors(inputs):
-        _, options, _ = receiver_setup(mesh, points, receivers, max_receiver_dist,
-                                       projections=projections)
+        _, options, distance = receiver_setup(
+            mesh, points, receivers, max_receiver_dist, projections=projections)
+    if np.max(distance) >= 1e-6:
+        i = int(np.argmax(distance))
+        warnings.warn(f'{receivers} placement moved {_microphone_label(inputs, i)} by '
+                      f'{distance[i]*1000:.6g} mm. Use receivers="field" for points in air '
+                      'or inspect_microphones to review the placement.', stacklevel=3)
     for i, row in enumerate(projections):
         if row.ambiguous:
             warnings.warn(f"Several surface positions are equally close to "
@@ -524,7 +531,8 @@ def _solve_mesh(mesh, model, mics, mic_units, receivers, max_receiver_dist, freq
                            freqs, grid if sources is None else None, dest, sources=sources,
                            verbose=False, extra_metadata=meta, time_limit=budget,
                            max_frequencies=max_frequencies, resume=resume,
-                           save_adjoint=save_adjoint, overwrite=False, **settings, **options)
+                           save_adjoint=save_adjoint, overwrite=False, requested_positions=points,
+                           **settings, **options)
 
     if out is not None:
         if resume == "check":

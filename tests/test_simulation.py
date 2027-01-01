@@ -115,9 +115,11 @@ def test_inspect_microphones_in_input_units(device, origin):
     np.testing.assert_allclose(rows[0].projected, [-2.3, -1.1, 2.], atol=1e-14, rtol=0)
     np.testing.assert_allclose(rows[0].evaluated, [-2.3, -1.1, 2.0000001], atol=1e-14, rtol=0)
     np.testing.assert_allclose([r.distance_m for r in rows], [.002, 0, 0], atol=1e-16)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", UserWarning)
+    with pytest.warns(UserWarning, match=r"microphone 1 .*by 2 mm") as shifts:
         table = bem.simulate(body, mics, freqs=0, azimuths=0, backend="numpy", **opts)
+    assert len(shifts) == 1
+    np.testing.assert_allclose(table.requested_positions + table.attrs["origin_shift"],
+                               np.array([r.requested for r in rows]) * .01, atol=1e-16)
     np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
     np.testing.assert_allclose(np.array([r.evaluated for r in rows]) * .01,
                                table.positions + table.attrs["origin_shift"], atol=1e-16)
@@ -167,7 +169,8 @@ def test_shared_surface_projection():
     assert len(notices) == 1 and not any(r.ambiguous for r in rows)
     with pytest.warns(UserWarning, match=message) as notices:
         table = bem.simulate(body, mics, units="mm", freqs=1000, azimuths=0, backend="numpy")
-    assert len(notices) == 1
+    assert len(notices) == 2
+    assert any("moved microphone 4" in str(w.message) for w in notices)
     np.testing.assert_array_equal([r.position_m for r in rows], table.positions)
     np.testing.assert_allclose(table.p[0], table.p[3], atol=1e-12)
     repeated = np.repeat(np.array(mics, float)[[0, 3]], 2, axis=0)

@@ -19,11 +19,12 @@ from .step import mesh_from_step
 from .stl_io import Mesh, build_mesh, mesh_from_arrays, read_stl, write_stl
 from .vented import simulate_vented
 from .variants import solve_variants
+from .study import DesignStudy, check_design
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 __all__ = [
-    "refine_frequencies", "RefinementResult",
+    "refine_frequencies", "RefinementResult", "DesignStudy", "check_design",
     "MicrophonePlacement", "inspect_microphones",
     "simulate", "simulate_vented", "solve_variants", "TimeLimitReached", "FrequencyLimitReached",
     "load_table", "compare_tables", "compare_recordings", "design_changes",

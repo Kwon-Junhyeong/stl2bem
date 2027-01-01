@@ -79,6 +79,7 @@ def build_parser():
         epilog="Read a saved table with stl2bem inspect table.h5. "
                "Compare responses with stl2bem compare table.h5 reference.h5. "
                "Measure signed differences with stl2bem changes before.h5 after.h5. "
+               "Use stl2bem study --help to compare two models on three mesh pairs. "
                "Use stl2bem evaluate --help to add directions from saved adjoint rows.")
     g = p.add_argument_group("body")
     source = g.add_mutually_exclusive_group(required=True)
@@ -345,6 +346,9 @@ def main(argv=None):
             return inspect_table(args[1:])
         if args and args[0] == "evaluate":
             return _evaluate(args[1:])
+        if args and args[0] == "study":
+            from .study import main as study
+            return study(args[1:])
         if args and args[0] == "changes":
             from .changes import main as changes
             return changes(args[1:])
@@ -1041,6 +1045,7 @@ def _run(args):
         result = solve_table(
             mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas, freqs,
             doa_grid if sources is None else None, str(out_path), sources=sources,
+            requested_positions=targets,
             chief_points=pts, use_chief=use_chief or args.chief_band,
             chief_band=args.chief_band, c=args.c_sound,
             doa_chunk=args.doa_chunk, precision=precision, backend=bk.name,

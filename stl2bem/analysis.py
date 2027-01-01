@@ -34,6 +34,9 @@ class Table:
         Table metadata.
     sources : ndarray, shape (D, 3), optional
         Positions of the point sources [m] (near field). None for plane waves.
+    requested_positions : ndarray of float, shape (R, 3), or None
+        Microphone inputs before placement, in the same frame and units [m] as
+        positions. None if the table does not record these coordinates.
     original_microphones : ndarray of int, shape (R,), or None
         One-based row numbers in the original table, or None if the mapping is unknown.
     """
@@ -44,6 +47,7 @@ class Table:
     positions: np.ndarray
     attrs: dict = field(default_factory=dict)
     sources: np.ndarray | None = None
+    requested_positions: np.ndarray | None = field(default=None, kw_only=True)
     _input_rows: tuple[int, ...] | None = field(default=(), kw_only=True, repr=False)
 
     @property
@@ -286,7 +290,8 @@ class Table:
                 attrs["frequency_spline_residual"] = True
         sources = None if self.sources is None else self.sources.copy()
         return Table(result, self.doa.copy(), target.copy(), self.positions.copy(), attrs,
-                     sources, _input_rows=self._input_rows)
+                     sources, requested_positions=self.requested_positions,
+                     _input_rows=self._input_rows)
 
     @property
     def _frequency_interpolated(self):
@@ -626,7 +631,8 @@ class Table:
         attrs["free_field_normalized"] = bool(normalize)
         result = np.empty((len(self.positions), len(grid), len(f)), dtype=np.complex128)
         out = Table(result, grid, np.asarray(self.freqs).copy(), self.positions.copy(),
-                    attrs, sources, _input_rows=self._input_rows)
+                    attrs, sources, requested_positions=self.requested_positions,
+                    _input_rows=self._input_rows)
         size = max(len(grid), len(self.doa), aligned) * len(self.positions)
         step = max(1, _SPLINE_BLOCK_BYTES // max(1, 16 * size))
         keep = _stored_directions(self, grid, sources, exact)
@@ -654,7 +660,9 @@ class Table:
         if receivers is not None and rows is not None:
             rows = tuple(self.original_microphones[r].tolist())
         return Table(pressure, self.doa[d], self.freqs[f], self.positions[r], attrs,
-                     None if self.sources is None else self.sources[d], _input_rows=rows)
+                     None if self.sources is None else self.sources[d], _input_rows=rows,
+                     requested_positions=(None if self.requested_positions is None
+                                          else self.requested_positions[r]))
 
 
 def _check_duplicates(values, reference):
@@ -1267,6 +1275,15 @@ def _band_mask(freqs, band):
     return (freqs >= lo) & (freqs <= hi)
 
 
+def _requested_positions(points, positions):
+    if points is None:
+        return None
+    targets = coordinates(points, "requested_positions")
+    if targets.shape != positions.shape:
+        raise ValueError("expected one requested position per receiver")
+    return targets
+
+
 def load_table(path, receivers=None, elevations=None, band=None) -> Table:
     """Read a response table written by `solve_table`.
 
@@ -1341,6 +1358,9 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
             freqs = f["freqs"][:]
         attrs = {k: (v.decode() if isinstance(v, bytes) else v) for k, v in f.attrs.items()}
         r_idx = np.arange(len(pos))[_axis_index(receivers, "receivers", len(pos))]
+        targets = None
+        if "requested_positions" in f:
+            targets = _requested_positions(f["requested_positions"][:], pos)[r_idx]
         if ring is not None:
             d_idx = _ring_indices(doa, sources, *ring)
         elif elevations is not None:
@@ -1364,7 +1384,8 @@ def _load_table(path, receivers=None, elevations=None, band=None, *, ring=None):
     indices = d_idx if elevations is not None or ring is not None else None
     attrs = _selection_attrs(attrs, p.shape, len(doa), indices)
     rows = () if receivers is None else tuple((r_idx + 1).tolist())
-    return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src, _input_rows=rows)
+    return Table(p, doa[d_idx], freqs[f_idx], pos[r_idx], attrs, src, _input_rows=rows,
+                 requested_positions=targets)
 
 
 def _reference_blocks(reference, hz):
@@ -1411,6 +1432,7 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
            else coordinates(positions, "positions"))
     hz = unmasked(t.freqs, "freqs")
     rows = t._input_rows if positions is None else None
+    targets = t.requested_positions if positions is None else None
     if c is None:
         c = t.attrs.get("c_sound", 343.0)
     c = _scalar(c, "c")
@@ -1469,8 +1491,10 @@ def free_field(t: Table, positions=None, doa=None, c: float | None = None, *,
                     _free_field_spectrum(p[r:r + nr, j:j + nd, band], k[band], pos[r:r + nr],
                                          wave[j:j + nd], src, origin)
     if s is not None:
-        return Table(p, d.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows)
-    return Table(p, d, t.freqs.copy(), pos, attrs, _input_rows=rows)
+        return Table(p, d.copy(), t.freqs.copy(), pos, attrs, s.copy(), _input_rows=rows,
+                     requested_positions=targets)
+    return Table(p, d, t.freqs.copy(), pos, attrs, _input_rows=rows,
+                 requested_positions=targets)
 
 
 def azimuth_ring(n: int = 360, elevation_deg: float = 0.0) -> np.ndarray:
