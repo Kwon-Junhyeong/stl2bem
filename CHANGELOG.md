@@ -4,6 +4,9 @@
 
 ### Added
 
+- `design_changes` and `stl2bem changes` compare complex pressure at
+  fixed microphones. Additional mesh pairs show how the level change
+  varies with refinement.
 - `inspect --relative-to-free-field` reports complex pressure relative to
   the free field at each microphone for a selected frequency.
 

@@ -78,6 +78,7 @@ def build_parser():
         description="Compute microphone transfer functions from STL or STEP geometry.",
         epilog="Read a saved table with stl2bem inspect table.h5. "
                "Compare responses with stl2bem compare table.h5 reference.h5. "
+               "Measure signed differences with stl2bem changes before.h5 after.h5. "
                "Use stl2bem evaluate --help to add directions from saved adjoint rows.")
     g = p.add_argument_group("body")
     source = g.add_mutually_exclusive_group(required=True)
@@ -344,6 +345,9 @@ def main(argv=None):
             return inspect_table(args[1:])
         if args and args[0] == "evaluate":
             return _evaluate(args[1:])
+        if args and args[0] == "changes":
+            from .changes import main as changes
+            return changes(args[1:])
         if args and args[0] == "compare":
             from .comparison import main as compare
             return compare(args[1:])

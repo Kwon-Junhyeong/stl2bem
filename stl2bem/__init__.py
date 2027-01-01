@@ -8,6 +8,7 @@ from .bem_core import (FrequencyLimitReached, TimeLimitReached, compute_p_total_
                        write_free_field)
 from .chief import chief_points, points_inside
 from .comparison import compare_tables, join_frequencies
+from .changes import design_changes
 from .panels import (ReceiverProjection, auto_panel_targets, load_mic_positions, map_to_elements,
                      project_to_surface, receiver_projections, surface_receivers)
 from .recordings import compare_recordings
@@ -24,7 +25,7 @@ __all__ = [
     "refine_frequencies", "RefinementResult",
     "MicrophonePlacement", "inspect_microphones",
     "simulate", "simulate_vented", "TimeLimitReached", "FrequencyLimitReached",
-    "load_table", "compare_tables", "compare_recordings",
+    "load_table", "compare_tables", "compare_recordings", "design_changes",
     "join_frequencies", "evaluate_directions", "write_csv", "Table", "direction_grid",
     "build_mesh", "mesh_from_step", "mesh_from_arrays", "read_stl", "write_stl", "Mesh",
     "chief_points", "points_inside",

@@ -318,6 +318,17 @@ def directions(doa, *, stored=False):
     return grid
 
 
+def distinct_sources(points):
+    """Treat roundoff at a pole as one direction, preserving distinct source ranges."""
+    from scipy.spatial import cKDTree
+
+    if len(points) < 2:
+        return True
+    distance, _ = cKDTree(points).query(points, k=2, p=np.inf)
+    scale = np.max(np.abs(points), axis=1)
+    return np.all(distance[:, 1] > 16 * np.finfo(float).eps * scale)
+
+
 def unit_directions(grid):
     """Remove length errors in rounded directions before computing the incident phase."""
     norm = np.linalg.norm(grid, axis=1)
