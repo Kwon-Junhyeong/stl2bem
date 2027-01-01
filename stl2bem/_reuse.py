@@ -52,6 +52,25 @@ class SharedLU:
         _check_factor(lu, self._scale, "fixed block")
         self._factor = lu, piv
 
+    def arrays(self):
+        """Return the original and packed matrices in column order, then zero-based pivots."""
+        lu, piv = self._factor
+        return self._fixed.T, lu.T, np.asarray(piv, dtype=np.int32)
+
+    @classmethod
+    def from_factors(cls, f, lu, piv):
+        """Restore a verified record and repeat the fixed block safety checks."""
+        if not np.isfinite(f).all() or not np.isfinite(lu).all():
+            raise UnsafeUpdate("Nonfinite fixed block")
+        if np.any(piv < np.arange(len(f))) or np.any(piv >= len(f)):
+            raise UnsafeUpdate("Invalid LU pivots")
+        shared = cls.__new__(cls)
+        shared._fixed = f
+        shared._scale = _norm1(f)
+        _check_factor(lu, shared._scale, "fixed block")
+        shared._factor = lu, piv
+        return shared
+
     def adjoint(self, B, C, D, T):
         """Return W = T A^+ for one design, with weighted CHIEF rows last.
 

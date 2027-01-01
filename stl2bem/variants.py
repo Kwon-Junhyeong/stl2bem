@@ -22,9 +22,10 @@ from .kernels import Elements, double_layer, plane_waves
 from .stl_io import Mesh, mesh_from_arrays
 from ._interactions import CrossBlocks, _sources
 from ._reuse import SharedLU, UnsafeUpdate
+from ._variant_cache import FactorCache
 
 
-def _prepare(mesh, receivers):
+def _prepare(mesh, receivers, *, warn=True):
     if not isinstance(mesh, Mesh):
         raise TypeError("each design must be a Mesh with coordinates in metres")
     if np.any(mesh.info.get("origin_shift", 0)):
@@ -33,7 +34,8 @@ def _prepare(mesh, receivers):
     if len(body.tris) != len(mesh.tris):
         raise ValueError("remove enclosed shells and degenerate triangles before comparing designs")
     check_field_points(receivers, body.verts, body.tris, use_gpu=False)
-    warn_resolution(receivers, body.verts, body.tris, receiver=True)
+    if warn:
+        warn_resolution(receivers, body.verts, body.tris, receiver=True)
     return body
 
 
@@ -61,7 +63,7 @@ def _orders(bodies):
 
 
 class _Design:
-    def __init__(self, body, order, fixed, positions, k_max, budget):
+    def __init__(self, body, order, fixed, positions, k_max, budget, *, retain_blocks=False):
         self.positions = positions
         self.budget = budget
         self.interior = chief_points(body, n=20, seed=0, use_gpu=False, verbose=False,
@@ -71,7 +73,8 @@ class _Design:
         self.el = Elements(Backend("numpy"), body.verts, body.tris[order],
                            body.centroids[order], body.normals[order], body.areas[order],
                            dyn_quad=1, real_dtype=np.float64)
-        self.blocks = (CrossBlocks(self.el, self.interior, fixed, budget)
+        self.blocks = (CrossBlocks(self.el, self.interior, fixed, budget,
+                                   retain_blocks=retain_blocks)
                        if fixed < self.el.n else None)
         self.full = False
 
@@ -131,7 +134,8 @@ def _common_factor(k, fixed, budget):
         return None
 
 
-def solve_variants(meshes, freqs, doa_grid, outputs, *, receivers, c=343., budget_mb=128.):
+def solve_variants(meshes, freqs, doa_grid, outputs, *, receivers, c=343., budget_mb=128.,
+                   cache_dir=None, cache_mb=1024.):
     """Write one pressure table per rigid design, sharing a factorization at each frequency.
 
     Parameters
@@ -151,6 +155,19 @@ def solve_variants(meshes, freqs, doa_grid, outputs, *, receivers, c=343., budge
         Speed of sound in metres per second.
     budget_mb : float, optional
         Workspace for assembly in MiB. Excludes factors, mesh arrays and outputs.
+    cache_dir : path, optional
+        Reuse common boundary matrices and LU factors across calls. Use a trusted
+        local directory. Its stl2bem-lu subdirectory holds the cache. For a sweep,
+        retain more geometry in memory within budget_mb. By default no factors
+        are saved.
+    cache_mb : float, optional
+        Limit in MiB for writing to the cache. Existing entries are never evicted.
+        A common block of N panels takes 32 N² + 4 N + 64 bytes per frequency.
+
+    Returns
+    -------
+    None
+        The pressure tables are written to outputs.
 
     Notes
     -----
@@ -158,7 +175,12 @@ def solve_variants(meshes, freqs, doa_grid, outputs, *, receivers, c=343., budge
     one quadrature point and double precision. If no points fit inside a body,
     its system uses only boundary equations. Check the use_chief attribute.
     Each file records independent QR fallbacks in the boolean dataset
-    independent_solve. Pressures are stored as complex64. Each file is closed
+    independent_solve. With cache_dir, factor_reused marks frequencies solved
+    with a stored factor. A change in the ordered common panels or wavenumber
+    requires a new entry. Extending the frequency range can change the
+    automatic CHIEF points and hence the pressure even at a reused frequency.
+    Invalid entries are ignored and left in place.
+    Pressures are stored as complex64. Each file is closed
     before moving to its destination. A filesystem error can leave a subset of
     the completed files in place.
     """
@@ -190,9 +212,11 @@ def solve_variants(meshes, freqs, doa_grid, outputs, *, receivers, c=343., budge
         count, orders = _orders(bodies)
         # Match solve_table's operation order at CHIEF count transitions.
         k_max = 2 * np.pi * float(np.max(hz)) / c
-        designs = [_Design(body, order, count, positions, k_max, budget / len(meshes))
+        designs = [_Design(body, order, count, positions, k_max, budget / len(meshes),
+                           retain_blocks=cache_dir is not None and len(hz) > 1)
                    for body, order in zip(bodies, orders)]
         fixed = _sources(designs[0].el, slice(count))
+        cache = None if cache_dir is None else FactorCache(cache_dir, cache_mb, fixed, paths)
         tables = []
         for design, path, body in zip(designs, targets, bodies):
             f = stack.enter_context(h5py.File(path, "x"))
@@ -223,12 +247,21 @@ def solve_variants(meshes, freqs, doa_grid, outputs, *, receivers, c=343., budge
                         warnings.warn(notice, RuntimeWarning, stacklevel=2)
             create_table(f, data, attrs)
             f.create_dataset("independent_solve", shape=(len(hz),), dtype=bool)
+            if cache is not None:
+                f.create_dataset("factor_reused", shape=(len(hz),), dtype=bool)
             tables.append(f)
         for i, freq in enumerate(hz):
             k = 2 * np.pi * freq / c
-            shared = _common_factor(k, fixed, budget)
+            shared = None if cache is None else cache.read(k)
+            reused = shared is not None
+            if not reused:
+                shared = _common_factor(k, fixed, budget)
+                if cache is not None and shared is not None:
+                    cache.write(k, shared)
             for design, table in zip(designs, tables):
                 p = design.pressure(k, shared, wave)
                 table["independent_solve"][i] = design.full
+                if cache is not None:
+                    table["factor_reused"][i] = reused and not design.full
                 write_frequency(table, i, p)
             del shared

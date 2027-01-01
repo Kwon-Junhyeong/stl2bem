@@ -9,6 +9,10 @@
   see how far each microphone moved. `simulate` warns about placement
   shifts of at least 0.001 mm.
 
+- `solve_variants` accepts `cache_dir` and `cache_mb` to reuse common
+  boundary matrices and LU factors across runs. Each output records
+  which frequencies used a saved factor.
+
 ## 0.12.0 - 2027-01-01
 
 ### Added
