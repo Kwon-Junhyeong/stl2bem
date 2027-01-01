@@ -21,7 +21,7 @@ from .vented import simulate_vented
 from .variants import solve_variants
 from .study import DesignStudy, check_design
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 __all__ = [
     "refine_frequencies", "RefinementResult", "DesignStudy", "check_design",
