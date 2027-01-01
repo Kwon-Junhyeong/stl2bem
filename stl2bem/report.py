@@ -18,7 +18,7 @@ from ._table_io import (frequency_labels, frequency_status, new_output, plane_wa
                         pressure_axes, previous_precision_notice, previous_solves, read_pressure,
                         warn_unverified_solve)
 from .chief import _interior_notice
-from .analysis import Table, _load_table, _ring_indices, _rms_magnitude
+from .analysis import Table, _load_table, _ring_indices, _rms_magnitude, free_field
 from .bem_core import _format_size, _frequency_times, direction_grid
 
 _PREVIEW = 12
@@ -436,7 +436,7 @@ def _responses(table, args):
 
 
 def _rows(table, args):
-    """Return microphone values relative to the incident pressure at the origin."""
+    """Return microphone values in the selected pressure reference."""
     for az, el, distance, pressure in _responses(table, args):
         for mic, value in enumerate(pressure, 1):
             p = complex(value)
@@ -589,13 +589,23 @@ def _show(args):
     """Read the requested slice, print a preview and optionally save all rows."""
     ring = (args.elevation, args.distance) if args.ring else None
     table = _load_table(args.table, band=(args.frequency, args.frequency), ring=ring)
+    if args.relative_to_free_field:
+        incident = free_field(table).p
+        if not np.isfinite(incident).all() or np.any(incident == 0):
+            raise ValueError("invalid free-field pressure at a microphone")
+        table.p = table.p / incident
+        if not np.isfinite(table.p).all():
+            raise ValueError("non-finite pressure relative to the free field")
     rows = _rows(table, args)
     first = next(rows, None)
     if first is None:
         raise ValueError("no microphone responses in the selected table")
     count = len(table.positions) * (1 if args.azimuth is not None else len(table.doa))
     selected = chain([first], rows)
-    output = _csv_output(args.csv) if args.csv else nullcontext()
+    columns = None
+    if args.relative_to_free_field:
+        columns = _RESPONSE_COLUMNS[:5] + tuple("relative_" + key for key in _RESPONSE_COLUMNS[5:])
+    output = _csv_output(args.csv, columns) if args.csv else nullcontext()
     with output as writer:
         if writer is None:
             selected = islice(selected, _PREVIEW)
@@ -611,7 +621,10 @@ def _show(args):
                 else:
                     print(f"CHIEF weight: {weight:.6g}")
             _solve_time(f, hz, selected_hz)
-        print("Levels relative to the incident pressure at the origin. Angles in degrees.")
+        if args.relative_to_free_field:
+            print("Pressure relative to the free field at each microphone. Angles in degrees.")
+        else:
+            print("Levels relative to the incident pressure at the origin. Angles in degrees.")
         print("  Mic       Az       El   Range(m)   Magnitude   Level(dB)     Phase"
               "         Real         Imag")
         for index, row in enumerate(selected):
@@ -646,6 +659,9 @@ def main(argv=None):
     parser.add_argument("table", type=Path, help="HDF5 pressure table")
     view = parser.add_mutually_exclusive_group()
     view.add_argument("--frequency", type=float, help="stored frequency in Hz")
+    parser.add_argument("--relative-to-free-field", action="store_true",
+                        help="with --frequency, divide complex pressure by the free-field "
+                             "pressure at each microphone, including in CSV output")
     view.add_argument("--spectrum", type=int, metavar="MIC",
                       help="RMS over azimuth at one elevation for microphone MIC (starting at 1)")
     view.add_argument("--progress", action="store_true",
@@ -658,6 +674,8 @@ def main(argv=None):
     parser.add_argument("--csv", type=Path,
                         help="new CSV file for all frequencies or the selected frequency")
     args = parser.parse_args(argv)
+    if args.relative_to_free_field and args.frequency is None:
+        parser.error("--relative-to-free-field requires --frequency")
     if args.progress and (args.azimuth is not None or args.elevation is not None
                           or args.distance is not None):
         parser.error("--progress reports all directions together")

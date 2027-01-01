@@ -23,6 +23,23 @@ def table(tmp_path):
     return ["inspect", str(path)]
 
 
+def test_free_field_reference_at_receiver(tmp_path, capsys):
+    path = tmp_path / "point.h5"
+    out = tmp_path / "ratio.csv"
+    write_free_field([[.075, 0, 0]], None, [2000], path, sources=[[.15, 0, 0]], verbose=False)
+    with h5py.File(path, "r+") as f:
+        f["p"][...] = f["p"][:] * .5j
+    args = ["inspect", str(path), "--relative-to-free-field"]
+    with pytest.raises(SystemExit):
+        main(args)
+    main(args + ["--frequency", "2000", "--csv", str(out)])
+    assert "free field at each microphone" in capsys.readouterr().out
+    with out.open() as stream:
+        row, = csv.DictReader(stream)
+    assert float(row["relative_level_db"]) == pytest.approx(20 * np.log10(.5))
+    assert float(row["relative_phase_deg"]) == pytest.approx(90)
+
+
 def test_pending_frequency_next_to_completed_sample(table, tmp_path, capsys):
     with h5py.File(table[1], "r+") as f:
         f["freqs"][:] = [1371, 1371.00002]

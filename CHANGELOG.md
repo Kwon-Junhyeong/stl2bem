@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `inspect --relative-to-free-field` reports complex pressure relative to
+  the free field at each microphone for a selected frequency.
+
 ## 0.11.0 - 2026-12-31
 
 ### Added
