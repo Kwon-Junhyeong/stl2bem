@@ -20,7 +20,7 @@ from .stl_io import Mesh, build_mesh, mesh_from_arrays, read_stl, write_stl
 from .vented import simulate_vented
 from .variants import solve_variants
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 __all__ = [
     "refine_frequencies", "RefinementResult",

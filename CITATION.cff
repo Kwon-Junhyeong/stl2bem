@@ -5,9 +5,9 @@ type: software
 authors:
   - family-names: "Kwon"
     given-names: "Junhyeong"
-version: 0.11.0
+version: 0.12.0
 doi: 10.5281/zenodo.24376763
-date-released: 2026-12-31
+date-released: 2027-01-01
 license: MIT
 repository-code: "https://github.com/Kwon-Junhyeong/stl2bem"
 keywords:
