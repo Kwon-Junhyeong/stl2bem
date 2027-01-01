@@ -38,6 +38,13 @@ def _pair(pair):
             dict(_geometry(b), changed=_pack(different[len(a.tris):], "u1"))]
 
 
+def _signal_mask(pair, floor):
+    # Use the comparison precision. A browser's hypot can round to the other side
+    # of the floor. Bits 0 and 1 describe the two traces independently.
+    a, b = (np.abs(t.p.astype(np.complex128)) > floor for t in pair)
+    return _pack((a.astype("u1") + 2 * b).transpose(2, 0, 1), "u1")
+
+
 def write_report(root, models, tables, selection, threshold, floor):
     """Embed only numeric data and a fixed vocabulary. No filenames or user HTML."""
     base = tables[0][0]
@@ -56,6 +63,7 @@ def write_report(root, models, tables, selection, threshold, floor):
                 receivers=base.positions.tolist(), selected=selection.tolist(),
                 c=float(base.attrs["c_sound"]), threshold=threshold, floor=floor,
                 meshes=[_pair(pair) for pair in models],
+                usable=[_signal_mask(pair, floor) for pair in tables],
                 pressures=[[_pack(t.p.transpose(2, 0, 1), "<c8") for t in pair]
                            for pair in tables],
                 labels=labels, states=_pack(states, "u1"), levels=_pack(levels, "<f8"))

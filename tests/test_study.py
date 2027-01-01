@@ -158,11 +158,14 @@ def test_report_data(inputs, tmp_path, limit, floor):
     assert data["hz"] == inputs["freqs"]
     assert tuple(data["hz"][i] for i in data["selected"]) == study.checked_hz
     assert len(data["pressures"]) == len(study.tables)
-    for pair, paths in zip(data["pressures"], study.tables, strict=True):
-        for encoded, path in zip(pair, paths, strict=True):
+    for pair, mask, paths in zip(data["pressures"], data["usable"], study.tables, strict=True):
+        bits = np.frombuffer(base64.b64decode(mask), dtype="u1")
+        for k, (encoded, path) in enumerate(zip(pair, paths, strict=True)):
             p = bem.load_table(path).p.transpose(2, 0, 1)
             actual = np.frombuffer(base64.b64decode(encoded), dtype="<c8")
             np.testing.assert_array_equal(p.ravel(), actual)
+            usable = np.abs(actual.astype(np.complex128)) > floor
+            np.testing.assert_array_equal((bits >> k) & 1, usable)
     states = np.frombuffer(base64.b64decode(data["states"]), dtype="u1").reshape(-1, 2)
     values = np.frombuffer(base64.b64decode(data["levels"]), dtype="<f8").reshape(-1, 4)
     with study.csv.open(encoding="utf8") as stream:
@@ -173,6 +176,19 @@ def test_report_data(inputs, tmp_path, limit, floor):
             assert data["labels"][states[i, 1]] == row["status"]
             keys = ("change_db", "phase_deg", "min_db", "max_db")
             np.testing.assert_equal(values[i], [float(row[key]) for key in keys])
+
+
+def test_report_floor_rounding():
+    import base64
+    from types import SimpleNamespace
+
+    from stl2bem._study_report import _signal_mask
+
+    z = np.complex64(0.404680997133255 - 0.6564372181892395j)
+    pair = [SimpleNamespace(p=np.array([[[x]]], dtype=np.complex64)) for x in (1., z)]
+    floor = np.abs(pair[1].p.astype(np.complex128)).item()
+    assert base64.b64decode(_signal_mask(pair, floor)) == bytes([1])
+    assert base64.b64decode(_signal_mask(pair, np.nextafter(floor, 0.))) == bytes([3])
 
 
 def test_study_cache(inputs, tmp_path):

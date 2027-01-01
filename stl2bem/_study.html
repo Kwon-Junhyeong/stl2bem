@@ -186,6 +186,7 @@ function decode(s,Type) {
     return new Type(bytes.buffer);
 }
 const states=decode(data.states,Uint8Array),values=decode(data.levels,Float64Array);
+const usable=data.usable.map(bits=>decode(bits,Uint8Array));
 const pressures=data.pressures.map(pair=>pair.map(p=>decode(p,Float32Array)));
 const extra=new Int32Array(F).fill(-1);
 selected.forEach((i,j)=>extra[i]=j);
@@ -406,7 +407,7 @@ function plot() {
     const X=i=>axisHz.x[i];
     const ys=[0,1].map(side=>hz.map((_,i)=>{
         const p=magnitude(pressure(0,side,i));
-        return p>floor?20*Math.log10(p):NaN;
+        return usable[0][cell(i,r,s)]&(1<<side)?20*Math.log10(p):NaN;
     }));
     let min=Infinity,max=-Infinity;
     ys.forEach(series=>series.forEach(y=>{
@@ -442,7 +443,7 @@ const firstDb=new Float64Array(F*R*S);
 for(let i=0;i<firstDb.length;i++){
     const mag=p=>Math.hypot(p[i*2],p[i*2+1]);
     const a=mag(pressures[0][0]),b=mag(pressures[0][1]);
-    firstDb[i]=Math.min(a,b)>floor?20*Math.log10(b/a):NaN;
+    firstDb[i]=usable[0][i]===3?20*Math.log10(b/a):NaN;
 }
 // A common scale lets the same color carry the same meaning across receivers.
 let fullSpan=.01;
@@ -548,7 +549,7 @@ function update(){
         const fields=[labels[level],panels];
         let difference="Not solved",phase="n/a";
         if(a!==null){
-            const valid=Math.min(magnitude(a),magnitude(b))>floor;
+            const valid=usable[level][cell(level===2?extra[f]:f,r,s)]===3;
             if(valid){
                 const db=20*Math.log10(magnitude(b)/magnitude(a));
                 const angle=(Math.atan2(b[1],b[0])-Math.atan2(a[1],a[0]))*180/Math.PI;
