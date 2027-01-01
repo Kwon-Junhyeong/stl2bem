@@ -13,6 +13,10 @@
   boundary matrices and LU factors across runs. Each output records
   which frequencies used a saved factor.
 
+- `check_design` and `stl2bem study` compare two rigid models at fixed
+  microphones. Select frequencies for a third mesh pair and inspect
+  the results in a CSV file or an interactive offline HTML report.
+
 ## 0.12.0 - 2027-01-01
 
 ### Added

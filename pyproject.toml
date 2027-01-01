@@ -44,5 +44,8 @@ stl2bem-prep = "stl2bem.prep:main"
 [tool.setuptools]
 packages = ["stl2bem"]
 
+[tool.setuptools.package-data]
+stl2bem = ["_study.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

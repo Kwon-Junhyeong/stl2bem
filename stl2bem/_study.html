@@ -1,0 +1,640 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>stl2bem design comparison</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f5f1;color:#000;font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,header{max-width:1280px;margin:auto;padding:0 3vw}
+header,nav,.row,.actions,.keys{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding-top:22px;padding-bottom:18px;justify-content:space-between}
+header strong{font:bold 22px/1 Arial;letter-spacing:-1px}
+nav{font-size:13px}
+a,button,select{color:#000}
+nav a{padding:4px;text-underline-offset:4px}
+h1,h2,p,figure{margin:0}
+h1{font-size:clamp(28px,3.5vw,48px);letter-spacing:-.05em;line-height:1.13}
+h2{font-size:21px;letter-spacing:-.035em}
+p{max-width:83ch}
+button,select{border:1px solid #bcbdb7;border-radius:7px;padding:7px 11px;background:#fff;font:inherit;cursor:pointer}
+button:hover,select:hover{background:#f9eed7;border-color:#000}
+button:active{transform:translateY(1px)}
+:focus-visible{outline:2px solid #000;outline-offset:1px}
+canvas:focus-visible{outline-offset:-2px}
+#compact{display:none}
+tbody tr.current{background:#fff1d6}
+#reading{font-weight:650;margin-top:6px;white-space:pre-line}
+#difference{overflow-wrap:anywhere}
+[disabled]{cursor:default;background:#f6f6f5;border-style:dashed;color:#000;opacity:1}
+label{display:grid;gap:3px;font-size:13px;font-weight:600}
+select{font-size:14px;max-width:100%;width:100%;min-height:37px}
+.intro{padding:16px 0 24px;border-top:1px solid #b7bab6}
+.intro p{margin-top:7px}
+.controls{display:grid;grid-template-columns:1fr 1fr 1.25fr;gap:14px;margin:0 0 15px}
+.panel{background:#fff;border:1px solid #d7d9d5;border-radius:15px;margin-bottom:15px;padding:20px;min-width:0}
+.split{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr);gap:15px}
+.row{justify-content:space-between}
+.row label{display:flex;align-items:center;gap:8px}
+.row select{width:auto}
+.views{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;background:#dededb;border-radius:11px;overflow:hidden;margin:16px 0 12px}
+figure{background:radial-gradient(ellipse at 46% 41%,#fff 20%,#f0f2f4);display:flex;flex-direction:column}
+figcaption{padding:12px 14px 0;font-weight:700}
+.view{position:relative;aspect-ratio:1.24}
+.view canvas{cursor:grab;touch-action:none;width:100%;height:100%;position:absolute;inset:0}
+.view canvas:active{cursor:grabbing}
+.stats{padding:0 14px 12px;font-size:12px}
+.keys{font-size:13px;column-gap:15px;row-gap:3px}
+.keys span:before,.dot{display:inline-block;width:10px;height:10px;background:var(--ink);margin-right:6px;content:"";border-radius:3px}
+.keys .mic:before{border:2px solid black;background:white;border-radius:50%;width:8px;height:8px}
+.small{font-size:13px}
+.hint{margin-top:10px}
+#difference{font-size:clamp(32px,3.6vw,46px);font-weight:650;letter-spacing:-.045em;line-height:1.18;margin:12px 0 9px}
+#verdict{display:inline-block;font-size:14px;font-weight:700;background:#ffdfa2;border-radius:5px;padding:4px 9px}
+.details{display:grid;grid-template-columns:1fr auto;column-gap:8px;font-size:14px;margin:13px 0}
+.details>*{border-bottom:1px solid #e7e7e4;padding:6px 0}
+.details dd{margin:0;text-align:right;font-weight:600}
+.actions{margin-top:16px}
+.actions button{font-size:13px;flex:auto}
+#largest{background:#ffb570;border-color:#f29745;font-weight:650}
+#largest:hover{background:#ff9e44}
+#coverage{font-weight:650;margin-top:10px}
+#plot{display:block;width:100%;height:186px;margin:12px 0;cursor:crosshair}
+#heat{display:block;width:100%;height:174px;cursor:crosshair}
+.legend{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:12px;max-width:100%;flex-wrap:wrap}
+.ramp{height:8px;width:116px;background:linear-gradient(90deg,#6142bb,#f6f4ee,#f66d19)}
+.scroll{overflow:auto}
+table{border-collapse:collapse;white-space:nowrap;width:100%;text-align:right;font-size:14px;margin:12px 0}
+td,th{padding:10px 7px;border-bottom:1px solid #dedfdc}
+td:first-child,th:first-child{text-align:left}
+footer{padding:4px 0 40px}
+aside .small{line-height:1.5}
+#warning{margin:10px 0 0;border-left:4px solid #df7722;padding-left:10px}
+#summary{display:flex;gap:12px 24px;flex-wrap:wrap;font-size:14px;margin:14px 0}
+#summary b{font-size:21px;display:block;line-height:1.1}
+@media(max-width:920px){.split{display:block}}
+@media(max-width:600px){
+ header{padding-top:15px;padding-bottom:13px}nav{gap:4px}main,header{padding-left:12px;padding-right:12px}
+ .panel{padding:14px;border-radius:12px}.intro{padding:12px 0 16px}.controls{grid-template-columns:1fr 1fr;gap:8px}
+ .controls label:last-child{grid-column:span 2}.row{gap:7px}h2{font-size:18px}
+ .view{aspect-ratio:.92}figcaption,.stats{padding-left:8px;padding-right:5px}
+ button,select{padding:8px}.row label{flex-wrap:wrap}.views{margin-top:12px}.keys{font-size:12px}
+ #summary{gap:13px}.hint{font-size:12px}
+ .details{font-size:13px}
+}
+@media(max-width:920px){
+ #compact{display:block;margin-bottom:12px;padding:10px;background:#fff1d6;border-radius:8px;font-weight:650}
+ table,tbody,tr,td{display:block}
+ table{white-space:normal;font-size:13px}
+ thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+ tr{margin-bottom:10px;padding:6px 10px;border:1px solid #dedfdc;border-radius:8px}
+ td{display:flex;justify-content:space-between;gap:5px;padding:4px 0;flex-wrap:wrap}
+ td:before{content:attr(data-title);font-weight:600}
+ td:last-child{border:0}
+}
+</style>
+</head>
+<body>
+<header><strong>stl2bem</strong><nav><a href="#geometry">Shapes</a><a href="#response">Response</a><a href="#levels">Mesh checks</a></nav></header>
+<main>
+<div class="intro"><h1>Design comparison</h1><p id="subtitle"></p></div>
+<noscript>This report needs JavaScript. Open changes.csv for the numeric results.</noscript>
+<div class="controls">
+<label>Microphone<select id="receiver"></select></label>
+<label>Frequency<select id="freq"></select></label>
+<label>Source direction<select id="source"></select></label>
+</div>
+<div id="compact" aria-live="polite"></div>
+<div class="split">
+<section id="geometry" class="panel">
+<div class="row"><h2>Geometry</h2><label>Mesh level<select id="level"></select></label>
+<div class="row"><button id="side">Side view</button><button id="reset">Reset view</button></div></div>
+<div class="views">
+<figure><figcaption>Before (A)</figcaption><div class="view"><canvas id="before" tabindex="0" aria-label="Before. Arrow keys rotate both shapes. Plus and minus zoom."></canvas></div><div id="statsA" class="stats"></div></figure>
+<figure><figcaption>After (B)</figcaption><div class="view"><canvas id="after" tabindex="0" aria-label="After. Arrow keys rotate both shapes. Plus and minus zoom."></canvas></div><div id="statsB" class="stats"></div></figure>
+</div>
+<div class="keys"><span style="--ink:#b0bdc5">Matching panels</span><span style="--ink:#9474de">Only A</span><span style="--ink:#f57a26">Only B</span><span class="mic">Microphone</span></div>
+<p class="small hint">Colors show which triangles match across designs. Remeshing alone can change them. Drag to rotate both models or use the arrow keys. Scroll to zoom.</p>
+<p id="position" class="small hint"></p>
+</section>
+<aside class="panel" aria-live="polite">
+<h2>Level change of B relative to A</h2>
+<b class="small" id="pair"></b>
+<div id="difference"></div>
+<div id="verdict"></div>
+<dl class="details">
+<dt>Phase change</dt><dd id="phase"></dd>
+<dt>Cross-pair range</dt><dd id="range"></dd>
+<dt>Decision interval</dt><dd id="interval"></dd>
+<dt>Threshold</dt><dd id="threshold"></dd>
+<dt>Third pair</dt><dd id="checked"></dd>
+</dl>
+<p id="explain" class="small"></p>
+<p class="small hint">A finer mesh can still change the decision. Agreement between meshes alone cannot establish accuracy against measurements.</p>
+<div class="actions"><button id="largest">Largest on first pair</button><button id="next">Next recheck</button>
+<button id="changed">Next changed decision</button></div>
+<p class="small hint" id="history"></p>
+</aside>
+</div>
+<section id="response" class="panel">
+<div class="row"><h2>Frequency response on the first pair</h2><div class="keys"><span style="--ink:#6142bb">Before</span><span style="--ink:#eb641b">After</span></div></div>
+<p class="small" id="responseCaption"></p>
+<canvas id="plot" aria-label="Level at each directly solved frequency. Use the frequency selector to inspect a point."></canvas>
+<h2>Change by source direction on the first pair</h2>
+<div class="row"><p class="small">Rows follow the source list. Columns follow the frequency axis. Select a cell to see its value.</p>
+<label>Color scale<select id="scale"></select></label>
+<div class="legend"><span id="neg"></span><div class="ramp"></div><span id="pos"></span></div></div>
+<canvas id="heat" aria-label="Level change by direction and frequency. Select a source and frequency above to inspect a cell."></canvas>
+<p id="reading" aria-live="polite"></p>
+<div class="row">
+<button id="previousRow">Previous source</button><button id="nextRow">Next source</button>
+<a href="#geometry">View models</a>
+</div><p class="small hint" id="heatCaption"></p>
+</section>
+<section id="levels" class="panel">
+<div class="row"><h2>Mesh checks</h2><b id="sample"></b></div>
+<p class="small">Each row uses its own pair of meshes. Pressures are complex ratios to the incident wave at the origin.</p>
+<div class="scroll" tabindex="0"><table><thead><tr><th>Level</th><th>Panels A / B</th><th>Change</th><th>Phase</th><th>Pressure A</th><th>Pressure B</th></tr></thead><tbody id="table"></tbody></table></div>
+<p id="warning"></p><p id="rule" class="small hint"></p>
+</section>
+<section class="panel">
+<h2>All samples</h2><div id="summary"></div>
+<p id="coverage"></p>
+<p id="revisions"></p>
+<p class="small hint">Each decision describes only the supplied meshes and sampled frequencies. A finer mesh may reverse the sign. A third solve does not establish convergence.</p>
+</section>
+<footer class="small" id="conditions"></footer>
+</main>
+<script type="application/json" id="data">__STUDY_DATA__</script>
+<script>
+"use strict";
+const elem=id=>document.getElementById(id);
+const data=JSON.parse(elem("data").textContent);
+const {hz,receivers,directions,meshes,selected,threshold,floor}=data;
+const F=hz.length,R=receivers.length,S=directions.length;
+function quantity(n,label,plural=label+"s"){return n+" "+(n===1?label:plural)}
+const number=(x,n=2)=>Number.isFinite(x)?x.toFixed(n):"n/a";
+const signed=(x,n=2)=>Number.isFinite(x)?(x>0?"+":"")+number(x,n):"n/a";
+const count=x=>x.toLocaleString("en-US");
+function decode(s,Type) {
+    const bytes=Uint8Array.from(atob(s),v=>v.charCodeAt(0));
+    const size=Type.BYTES_PER_ELEMENT;
+    if(new Uint8Array(new Uint16Array([1]).buffer)[0]!==1)
+        for(let i=0;i<bytes.length;i+=size)bytes.subarray(i,i+size).reverse();
+    return new Type(bytes.buffer);
+}
+const states=decode(data.states,Uint8Array),values=decode(data.levels,Float64Array);
+const pressures=data.pressures.map(pair=>pair.map(p=>decode(p,Float32Array)));
+const extra=new Int32Array(F).fill(-1);
+selected.forEach((i,j)=>extra[i]=j);
+const names=["Within threshold","Increase","Decrease","Recheck","Weak signal"];
+const shades=["#e5e8eb","#ffd0a4","#e1d6fc","#ffe399","#e6e6e6"];
+const labels=["First","Second","Third"];
+const angles=directions.map(([x,y,z])=>{
+    const az=(Math.atan2(y,x)*180/Math.PI+360)%360;
+    return +number(az,3)%360+"° az, "+(+number(Math.atan2(z,Math.hypot(x,y))*180/Math.PI,3))+"° el";
+});
+function menu(name,items) {
+    items.forEach((option,i)=>elem(name).add(new Option(option,i)));
+    elem(name).onchange=update;
+}
+menu("receiver",receivers.map((_,i)=>"Mic "+(i+1)));
+menu("source",angles.map((a,i)=>(i+1)+") "+a));
+menu("freq",hz.map(x=>x+" Hz"));
+menu("level",labels);
+let f=0,r=0,s=0,l=0;
+const cell=(i,j,k)=>(i*R+j)*S+k;
+function pressure(level,side,i) {
+    const n=level===2?extra[i]:i;
+    if(n<0)return null;
+    const p=pressures[level][side], j=2*cell(n,r,s);
+    return [p[j],p[j+1]];
+}
+function magnitude(p){return Math.hypot(p[0],p[1])}
+const complex=p=>number(p[0],5)+(p[1]<0?" − ":" + ")+number(Math.abs(p[1]),5)+"i";
+function canvas(target) {
+    const ratio=Math.min(2,devicePixelRatio||1);
+    const w=target.clientWidth,h=target.clientHeight;
+    target.width=Math.round(w*ratio);target.height=Math.round(h*ratio);
+    const ctx=target.getContext("2d");
+    ctx.scale(ratio,ratio);
+    ctx.fillStyle="#000";ctx.strokeStyle="#000";ctx.font="12px system-ui, sans-serif";
+    return {ctx,w,h,ratio};
+}
+
+// Orthographic view shared by both bodies. The depth buffer also handles
+// interlocking parts, for which sorting triangles by centre is ambiguous.
+let yaw=-.67,zoom=1;
+const low=[Infinity,Infinity,Infinity],high=low.map(x=>-x);
+for(const pair of meshes)for(const model of pair) {
+    model.xyz=decode(model.vertices,Float64Array);
+    model.tri=decode(model.faces,Uint32Array);
+    model.only=decode(model.changed,Uint8Array);
+    model.xyz.forEach((x,i)=>{
+        low[i%3]=Math.min(low[i%3],x);
+        high[i%3]=Math.max(high[i%3],x);
+    });
+}
+const centre=low.map((x,i)=>(x+high[i])/2);
+const extent=Math.hypot(...low.map((x,i)=>high[i]-x));
+function verticalGap({xyz,tri}) {
+    const spans=[];
+    for(let i=0;i<tri.length;i+=3) {
+        const a=xyz[3*tri[i]+2],b=xyz[3*tri[i+1]+2],c=xyz[3*tri[i+2]+2];
+        spans.push([Math.min(a,b,c),Math.max(a,b,c)]);
+    }
+    spans.sort((a,b)=>a[0]-b[0]);
+    let top=-Infinity,gap=0;
+    for(const [bottom,end] of spans) {
+        if(Number.isFinite(top))gap=Math.max(gap,bottom-top);
+        top=Math.max(top,end);
+    }
+    return gap;
+}
+// A view from above can hide the space between vertically separated parts.
+const [gapA,gapB]=meshes[0].map(verticalGap);
+const initialPitch=Math.abs(gapA-gapB)>extent*.001 ? .015 : .58;
+let pitch=initialPitch;
+function rotate(x,y,z) {
+    const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),d=Math.sin(pitch);
+    const u=a*x+b*y, v=-b*x+a*y;
+    return [u,-d*v-c*z,d*z-c*v];
+}
+function drawModel(side) {
+    const target=elem(side?"after":"before");
+    const {ctx,w,h,ratio}=canvas(target);
+    const W=target.width,H=target.height;
+    if(!W||!H)return;
+    const image=ctx.createImageData(W,H), pixels=image.data;
+    const zbuffer=new Float32Array(W*H).fill(-Infinity);
+    const offset=Math.hypot(...receivers[r].map((x,i)=>x-centre[i]));
+    const frame=Math.max(extent,Math.min(1.3*extent,2*offset));
+    const scale=.86*Math.min(W,H)*zoom/frame;
+    function project(x,y,z) {
+        const [u,v,d]=rotate(x-centre[0],y-centre[1],z-centre[2]);
+        return [W*.5+u*scale,H*.5+v*scale,d*scale];
+    }
+    const model=meshes[l][side],xyz=model.xyz,tri=model.tri;
+    const vertices=[];
+    for(let i=0;i<xyz.length;i+=3)vertices.push(project(xyz[i],xyz[i+1],xyz[i+2]));
+    for(let i=0;i<tri.length;i+=3) {
+        const [x,y,z]=vertices[tri[i]],[a,b,c]=vertices[tri[i+1]],[d,e,g]=vertices[tri[i+2]];
+        const dx=a-x,dy=b-y,ex=d-x,ey=e-y;
+        const det=dx*ey-dy*ex;
+        if(Math.abs(det)<1e-10)continue;
+        const left=Math.max(0,Math.ceil(Math.min(x,a,d)));
+        const right=Math.min(W-1,Math.floor(Math.max(x,a,d)));
+        const top=Math.max(0,Math.ceil(Math.min(y,b,e)));
+        const bottom=Math.min(H-1,Math.floor(Math.max(y,b,e)));
+        const nx=((b-y)*(g-z)-(c-z)*(e-y))/det;
+        const ny=((c-z)*(d-x)-(a-x)*(g-z))/det;
+        const len=Math.hypot(nx,ny,1);
+        const brightness=Math.max(0,(-.35*nx-.72*ny+.61)/len);
+        const spec=60*Math.max(0,(-.18*nx-.36*ny+.91)/len)**18;
+        const color=model.only[i/3]?(side?[255,128,39]:[150,117,242]):[187,204,215];
+        const rgb=color.map((t,k)=>t*(.47+.61*brightness)+spec+7*k);
+        const lineWidth=.5*ratio/Math.max(1,Math.sqrt(Math.abs(det)));
+        for(let j=top;j<=bottom;j++)for(let k=left;k<=right;k++) {
+            const u=((k-x)*ey-(j-y)*ex)/det;
+            const v=((j-y)*dx-(k-x)*dy)/det;
+            if(u<0||v<0||u+v>1)continue;
+            const depth=z+u*(c-z)+v*(g-z), index=j*W+k;
+            if(depth<zbuffer[index])continue;
+            zbuffer[index]=depth;
+            const edge=Math.min(u,v,1-u-v)<lineWidth?.88:1;
+            for(let t=0;t<3;t++)pixels[4*index+t]=rgb[t]*edge;
+            pixels[4*index+3]=255;
+        }
+    }
+    ctx.putImageData(image,0,0);
+    const [u,v]=project(...receivers[r]);
+    const px=Math.min(w-9,Math.max(9,u/ratio)),py=Math.min(h-9,Math.max(9,v/ratio));
+    const outside=px!==u/ratio||py!==v/ratio;
+    if(!outside) {
+        ctx.lineWidth=2;ctx.fillStyle="#fff";ctx.beginPath();
+        ctx.arc(px,py,6,0,2*Math.PI);ctx.fill();ctx.stroke();
+        ctx.fillStyle="#000";ctx.beginPath();ctx.arc(px,py,2,0,2*Math.PI);ctx.fill();
+    }
+    elem(side?"statsB":"statsA").textContent=count(tri.length/3)+" panels, longest edge "+
+        number(model.edge*1000,2)+" mm"+(outside?". Mic off screen":"");
+}
+function drawModels(){drawModel(0);drawModel(1)}
+let pending=false;
+function requestModels(){
+    if(!pending)requestAnimationFrame(()=>{pending=false;drawModels()});
+    pending=true;
+}
+for(const id of ["before","after"]){
+    const el=elem(id);
+    let drag=null;
+    el.onpointerdown=e=>{
+        el.setPointerCapture(e.pointerId);drag=[e.clientX,e.clientY,yaw,pitch];
+    };
+    el.onpointermove=e=>{
+        if(!drag)return;
+        yaw=drag[2]-(e.clientX-drag[0])*.012;
+        pitch=drag[3]+(e.clientY-drag[1])*.012;
+        requestModels();
+    };
+    el.onlostpointercapture=()=>{drag=null};
+    el.onwheel=e=>{
+        e.preventDefault();zoom=Math.max(.3,Math.min(6,zoom*Math.exp(-e.deltaY*.001)));
+        requestModels();
+    };
+    el.onkeydown=e=>{
+        switch(e.key){
+            case "ArrowRight":yaw-=.15;break;
+            case "ArrowLeft":yaw+=.15;break;
+            case "ArrowUp":pitch-=.15;break;
+            case "ArrowDown":pitch+=.15;break;
+            case "+":case "=":zoom=Math.min(6,zoom*1.2);break;
+            case "-":zoom=Math.max(.3,zoom/1.2);break;
+            default:return;
+        }
+        e.preventDefault(); requestModels();
+    };
+}
+elem("reset").onclick=()=>{yaw=-.67;pitch=initialPitch;zoom=1;drawModels()};
+elem("side").onclick=()=>{yaw=0;pitch=0;zoom=1;drawModels()};
+
+function line(ctx,x,y,u,v){
+    ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(u,v);ctx.stroke();
+}
+// Give each sampled frequency its nearest cells on both charts.
+function axis(width) {
+    const x0=50,x1=width-8;
+    const low=F===1?hz[0]-.5:hz[0]-(hz[1]-hz[0])/2;
+    const high=F===1?hz[0]+.5:hz[F-1]+(hz[F-1]-hz[F-2])/2;
+    const x=hz.map(h=>x0+(x1-x0)*(h-low)/(high-low));
+    const edges=x.map((u,i)=>i?(x[i-1]+u)/2:x0);
+    edges.push(x1);
+    function index(u){
+        const k=edges.findIndex(t=>t>u);
+        return k<0?F-1:Math.max(0,k-1);
+    }
+    return {x0,x1,x,edges,index};
+}
+function ticks(ctx,axis,bottom){
+    ctx.fillStyle="#000";
+    ctx.strokeStyle="#000";
+    const {x0,x1,x}=axis;
+    ctx.lineWidth=2;
+    line(ctx,x0,bottom,x1,bottom);
+    // Keep the selected label even if only a few fit at phone width.
+    const occupied=[];
+    function label(i){
+        const text=hz[i]+" Hz";
+        const width=ctx.measureText(text).width;
+        const left=Math.max(x0,Math.min(x1-width,x[i]-width/2));
+        const right=left+width;
+        if(occupied.some(([a,b])=>left<b+5&&right>a-5))return;
+        occupied.push([left,right]);
+        line(ctx,x[i],bottom,x[i],bottom+5);
+        ctx.textAlign="left";
+        ctx.fillText(text,left,bottom+20,x1-x0);
+    }
+    label(f);
+    label(0);
+    label(F-1);
+    for(let i=1;i<F-1;i++)label(i);
+}
+function plot() {
+    const {ctx,w,h}=canvas(elem("plot")),bottom=h-28;
+    const axisHz=axis(w),{x0,x1}=axisHz;
+    const X=i=>axisHz.x[i];
+    const ys=[0,1].map(side=>hz.map((_,i)=>{
+        const p=magnitude(pressure(0,side,i));
+        return p>floor?20*Math.log10(p):NaN;
+    }));
+    let min=Infinity,max=-Infinity;
+    ys.forEach(series=>series.forEach(y=>{
+        if(Number.isFinite(y)){min=Math.min(min,y);max=Math.max(max,y)}
+    }));
+    if(min===Infinity){min=-1;max=1}
+    min=Math.floor(min-.5);max=Math.ceil(max+.5);
+    const Y=y=>bottom-(bottom-13)*(y-min)/(max-min);
+    ctx.lineWidth=2;ctx.textAlign="right";
+    for(const y of [min,(min+max)/2,max]){
+        ctx.fillText(number(y,1),x0-7,Y(y)+4);
+        line(ctx,x0-3,Y(y),x0,Y(y));
+    }
+    line(ctx,x0,8,x0,bottom);
+    ticks(ctx,axisHz,bottom);
+    ctx.setLineDash([3,4]);line(ctx,X(f),6,X(f),bottom);ctx.setLineDash([]);
+    ys.forEach((series,j)=>{
+        const color=j?"#e45e14":"#6240bf";
+        ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=2;
+        series.forEach((y,i)=>{
+            if(!Number.isFinite(y))return;
+            if(i&&Number.isFinite(series[i-1]))line(ctx,X(i-1),Y(series[i-1]),X(i),Y(y));
+            ctx.beginPath();ctx.arc(X(i),Y(y),i===f?5:2.6,0,Math.PI*2);ctx.fill();
+        });
+    });
+    elem("plot").onclick=e=>{
+        const nearest=axisHz.index(e.offsetX);
+        elem("freq").selectedIndex=nearest;update();
+    };
+}
+// The first pair can still be usable when a finer mesh hits the floor.
+const firstDb=new Float64Array(F*R*S);
+for(let i=0;i<firstDb.length;i++){
+    const mag=p=>Math.hypot(p[i*2],p[i*2+1]);
+    const a=mag(pressures[0][0]),b=mag(pressures[0][1]);
+    firstDb[i]=Math.min(a,b)>floor?20*Math.log10(b/a):NaN;
+}
+// A common scale lets the same color carry the same meaning across receivers.
+let fullSpan=.01;
+for(const db of firstDb)if(Number.isFinite(db))fullSpan=Math.max(fullSpan,Math.abs(db));
+fullSpan=Math.ceil(fullSpan*100)/100;
+const limited=threshold>0&&threshold<fullSpan;
+menu("scale",limited?["Threshold","Full range"]:["Full range"]);
+function heat(){
+    const clipped=limited&&elem("scale").selectedIndex===0;
+    const span=clipped?threshold:fullSpan;
+    elem("neg").textContent=(clipped?"≤ ":"")+"−"+span+" dB";
+    elem("pos").textContent=(clipped?"≥ ":"")+"+"+span+" dB";
+    const target=elem("heat");
+    target.style.height=Math.max(174,Math.min(410,S*1.5+38))+"px";
+    const {ctx,w,h}=canvas(target);
+    const axisHz=axis(w),{x0,x1,edges}=axisHz;
+    const y0=10,y1=h-28,dy=(y1-y0)/S;
+    for(let i=0;i<F;i++)for(let j=0;j<S;j++){
+        const x=firstDb[cell(i,r,j)];
+        const color=x<0?[97,66,187]:[246,109,25];
+        const rgb=[246,244,238].map((b,k)=>Math.round(b+(color[k]-b)*Math.min(1,Math.abs(x)/span)));
+        ctx.fillStyle=Number.isFinite(x)?"rgb("+rgb.join(",")+")":"#737373";
+        ctx.fillRect(edges[i],y0+j*dy,edges[i+1]-edges[i]+.4,dy+.4);
+    }
+    ctx.fillStyle="#000";
+    ctx.textAlign="right";
+    ctx.lineWidth=2;
+    line(ctx,x0,y0,x0,y1);
+    const rowTicks=S>4?[0,Math.floor(S/2),S-1]:Array.from({length:S},(_,i)=>i);
+    for(const j of rowTicks){
+        const y=y0+(j+.5)*dy;
+        ctx.fillText(String(j+1),x0-10,y+4);
+        line(ctx,x0-4,y,x0,y);
+    }
+    ticks(ctx,axisHz,y1);
+    ctx.lineWidth=2;
+    const x=axisHz.x[f],y=y0+(s+.5)*dy,dx=edges[f+1]-edges[f];
+    line(ctx,x,y0-8,x,y0);
+    line(ctx,x0-8,y,x0,y);line(ctx,x1,y,x1+6,y);
+    if(dx>6&&dy>6)ctx.strokeRect(edges[f]+1,y0+s*dy+1,dx-2,dy-2);
+    elem("heat").onclick=e=>{
+        if(e.offsetX<x0||e.offsetY<y0||e.offsetX>=x1||e.offsetY>=y1)return;
+        elem("freq").selectedIndex=axisHz.index(e.offsetX);
+        elem("source").selectedIndex=Math.floor((e.offsetY-y0)/dy);
+        update();
+    };
+}
+for(const [id,step] of [["previousRow",-1],["nextRow",1]]){
+    elem(id).onclick=()=>{
+        elem("source").selectedIndex=(s+S+step)%S;
+        update();
+    };
+    elem(id).disabled=S===1;
+}
+
+function update(){
+    f=elem("freq").selectedIndex;r=elem("receiver").selectedIndex;
+    s=elem("source").selectedIndex;l=elem("level").selectedIndex;
+    const i=cell(f,r,s),j=4*i;
+    const start=states[i*2],status=states[i*2+1];
+    const sample=hz[f]+" Hz, Mic "+(r+1)+", Source "+(s+1);
+    const weak=status===4;
+    const lo=values[j+2],hi=values[j+3],width=hi-lo;
+    elem("position").textContent="Mic "+(r+1)+" at ("+receivers[r].map(x=>number(1000*x,3)).join(", ")+") mm. The marker shows the projected location even behind a surface.";
+    elem("pair").textContent=labels[l]+" pair, "+sample;
+    elem("verdict").textContent=names[status]+" ("+(extra[f]>=0?"three":"two")+" pairs)";
+    elem("verdict").style.background=shades[status];
+    function bound(x){
+        for(let digits=3;digits<=7;digits++){
+            const rounded=Number(x.toFixed(digits));
+            if(Math.sign(Math.abs(rounded)-threshold)===Math.sign(Math.abs(x)-threshold))
+                return signed(x,digits);
+        }
+        return String(x);
+    }
+    const range=(a,b)=>weak?"n/a":bound(a)+" to "+bound(b)+" dB";
+    elem("range").textContent=range(lo,hi);
+    elem("interval").textContent=range(lo-width,hi+width);
+    elem("threshold").textContent="±"+threshold+" dB";
+    elem("checked").textContent=extra[f]>=0?"Solved":"Not solved";
+    elem("explain").textContent=weak?
+        "At least one magnitude is at or below the floor. Only individual pairs with usable signals show a change.":
+        "The interval adds one cross-pair width at each end. "+
+        (status===3?"It reaches a threshold boundary. Check a finer mesh.":
+         status===0?"It stays within the threshold.":"It lies beyond the threshold.");
+    elem("sample").textContent=sample;
+    elem("responseCaption").textContent="First pair, Mic "+(r+1)+", Source "+(s+1)+", "+angles[s]+
+        ". Levels in dB relative to the incident wave at the origin. Lines connect samples. Gaps indicate weak signals.";
+    elem("reading").textContent=sample+", "+angles[s]+"\nFirst pair "+
+        (Number.isFinite(firstDb[i])?signed(firstDb[i],3)+" dB":"unavailable")+
+        "\nDecision from "+(extra[f]>=0?"three":"two")+" pairs is "+names[status]+".";
+    elem("heatCaption").textContent=quantity(F,"frequency","frequencies")+" × "+quantity(S,"direction")+
+        ". Gray indicates an unavailable change. "+
+        "The scale covers all microphones. "+
+        (limited&&elem("scale").selectedIndex===0?"Colors stop at the threshold. ":"")+
+        "The decision uses all solved pairs.";
+    const table=elem("table");
+    table.replaceChildren();
+    const changes=[];
+    for(let level=0;level<3;level++){
+        const a=pressure(level,0,f),b=pressure(level,1,f);
+        const panels=meshes[level].map(t=>count(t.tri.length/3)).join(" / ");
+        const fields=[labels[level],panels];
+        let difference="Not solved",phase="n/a";
+        if(a!==null){
+            const valid=Math.min(magnitude(a),magnitude(b))>floor;
+            if(valid){
+                const db=20*Math.log10(magnitude(b)/magnitude(a));
+                const angle=(Math.atan2(b[1],b[0])-Math.atan2(a[1],a[0]))*180/Math.PI;
+                changes.push(db);
+                difference=signed(db,4)+" dB";
+                phase=signed((angle+540)%360-180)+"°";
+            }else difference="Weak signal";
+        }
+        fields.push(difference,phase,a?complex(a):"n/a",b?complex(b):"n/a");
+        const tr=table.insertRow();
+        if(level===l){
+            tr.className="current";
+            elem("difference").textContent=difference;
+            elem("phase").textContent=phase;
+            if(!a)elem("pair").textContent+=". Geometry only";
+            elem("compact").textContent=labels[l]+" pair (B relative to A) "+
+                difference.replace(" dB","\u00a0dB")+", "+elem("verdict").textContent;
+        }
+        fields.forEach((item,k)=>{
+            const td=tr.insertCell();
+            td.dataset.title=document.querySelectorAll("thead th")[k].textContent;
+            td.textContent=item;
+        });
+    }
+    const reversal=Math.min(...changes)<0&&Math.max(...changes)>0;
+    elem("warning").textContent=(reversal?"Sign reversal between meshes. ":"")+
+        "Two pairs gave “"+names[start]+"”. "+(extra[f]>=0?"Three pairs gave “"+names[status]+"”.":"No third solve for this frequency.");
+    elem("history").textContent=elem("warning").textContent;
+    elem("rule").textContent=weak?"The signal floor is "+floor+".":
+        "The range compares every solved B magnitude with every solved A magnitude. For the decision, each end is extended by one observed width, giving "+
+        signed(lo-width,4)+" to "+signed(hi+width,4)+" dB. This is not an error bound.";
+    drawModels();plot();heat();
+}
+const totals=[0,0,0,0,0];
+let largest=0,peak=-1,revisions=0;
+for(let i=0;i<F*R*S;i++) {
+    totals[states[i*2+1]]++;
+    if(states[i*2]!==states[i*2+1])revisions++;
+    if(Math.abs(firstDb[i])>peak){peak=Math.abs(firstDb[i]);largest=i}
+}
+function choose(i) {
+    elem("receiver").selectedIndex=Math.floor(i/S)%R;
+    elem("source").selectedIndex=i%S;
+    elem("freq").selectedIndex=Math.floor(i/S/R);
+    update();
+}
+elem("largest").disabled=peak<0;
+elem("largest").onclick=()=>{elem("level").selectedIndex=0;choose(largest)};
+function advance(matches){
+    const current=cell(f,r,s);
+    for(let j=1;j<=F*R*S;j++){
+        const i=(j+current)%(F*R*S);
+        if(matches(i)){
+            elem("level").selectedIndex=extra[Math.floor(i/S/R)]<0?1:2;
+            choose(i);
+            break;
+        }
+    }
+}
+elem("next").disabled=!totals[3];
+elem("next").onclick=()=>advance(i=>states[2*i+1]===3);
+elem("changed").disabled=!revisions;
+elem("changed").onclick=()=>advance(i=>states[2*i]!==states[2*i+1]);
+elem("subtitle").textContent=quantity(R,"microphone")+", "+quantity(S,"incident direction")+", "+
+    quantity(F,"frequency","frequencies")+". Third pair solved at "+selected.length+" of "+quantity(F,"frequency","frequencies")+".";
+totals.forEach((total,i)=>{
+    const item=document.createElement("div");
+    const num=document.createElement("b");
+    num.textContent=count(total);item.append(num,names[i]);elem("summary").append(item);
+});
+elem("coverage").textContent="Third pair solved for "+count(selected.length*S*R)+" of "+count(F*S*R)+" samples.";
+elem("revisions").textContent=selected.length?
+    "Adding the third pair changed "+quantity(revisions,"decision")+".":"No third-pair calculations requested.";
+elem("conditions").textContent="Rigid bodies, plane waves, sound speed "+data.c+" m/s, magnitude floor "+floor+
+    ", phase convention exp(+iωt). Azimuth and elevation point towards the source.";
+function redraw(){
+    if(elem("before").clientWidth&&elem("plot").clientWidth){
+        requestModels();plot();heat();
+    }
+}
+window.onresize=redraw;
+if(typeof ResizeObserver!=="undefined"){
+    const observer=new ResizeObserver(redraw);
+    for(const target of document.querySelectorAll(".view,#response"))observer.observe(target);
+}
+choose(largest);
+</script>
+</body>
+</html>
