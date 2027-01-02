@@ -16,8 +16,20 @@ from .report import _azimuths, _csv_output
 
 
 def _bounds(p):
-    magnitudes = np.abs(p)
+    p = np.asarray(p)
+    magnitudes = np.hypot(p.real, p.imag)
     return magnitudes.min(axis=0), magnitudes.max(axis=0)
+
+
+def _level_change(after, before):
+    # Divide first so a tenfold gain gives exactly 20 dB even for 7 to 70.
+    with np.errstate(over="ignore", under="ignore"):
+        ratio = after / before
+    outside = ~np.isfinite(ratio) | (ratio < np.finfo(float).tiny)
+    result = 20 * np.log10(np.where(outside, 1., ratio))
+    if outside.any():
+        result[outside] = 20 * (np.log10(after[outside]) - np.log10(before[outside]))
+    return result
 
 
 def _levels(p, q, floor):
@@ -30,10 +42,10 @@ def _levels(p, q, floor):
         raise ValueError("pressure change exceeds the supported numeric range")
     db, phase, low, high = np.full((4, *a.shape), np.nan)
     x, y = p[0][valid], q[0][valid]
-    db[valid] = 20 * (np.log10(abs(y)) - np.log10(abs(x)))
+    db[valid] = _level_change(np.hypot(y.real, y.imag), np.hypot(x.real, x.imag))
     phase[valid] = (np.angle(y, deg=True) - np.angle(x, deg=True) + 180) % 360 - 180
-    low[valid] = 20 * (np.log10(c[valid]) - np.log10(b[valid]))
-    high[valid] = 20 * (np.log10(d[valid]) - np.log10(a[valid]))
+    low[valid] = _level_change(c[valid], b[valid])
+    high[valid] = _level_change(d[valid], a[valid])
     return delta, db, phase, low, high
 
 

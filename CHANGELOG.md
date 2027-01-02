@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- `design_changes` uses a consistent pressure magnitude at the weak-signal
+  floor and divides magnitudes before taking logarithms to reduce
+  rounding errors at a threshold.
+
 ## 0.13.0 - 2027-01-02
 
 ### Added
