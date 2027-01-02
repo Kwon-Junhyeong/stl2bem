@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.14.0 - 2027-01-03
+
+### Added
+
+- `pressure_ratios` and `stl2bem ratio` give the complex pressure ratio
+  between two microphones and its change in level and phase across
+  designs. The command can export samples to CSV.
+- `check_limits` and `stl2bem limits` test a one-sided limit on increases
+  in microphone level or in the level of a pressure ratio. Inspect the
+  evidence across two or more pairs of complete pressure tables.
+- `refine_limits` and `stl2bem limits --refine` add a finer pair of rigid
+  meshes. Check selected frequencies, resume from saved batches and
+  see which earlier violations still hold on the sampled grid.
+
+### Fixed
+
+- `design_changes` and `stl2bem changes` reject text in the pressure
+  dataset, including strings that look like numbers.
+- `design_changes` uses a consistent pressure magnitude at the weak-signal
+  floor and divides magnitudes before taking logarithms to reduce
+  rounding errors at a threshold.
+
 ## 0.13.0 - 2027-01-02
 
 ### Added

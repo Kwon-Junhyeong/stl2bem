@@ -55,7 +55,7 @@
 <section class="hero">
  <div class="container intro">
   <div class="copy">
-    <a class="release" href="https://github.com/Kwon-Junhyeong/stl2bem/releases/tag/v0.13.0"><span>v0.13.0</span>Release notes<i data-i="right"></i></a>
+    <a class="release" href="https://github.com/Kwon-Junhyeong/stl2bem/releases/tag/v0.14.0"><span>v0.14.0</span>Release notes<i data-i="right"></i></a>
     <h1>3D acoustic<br>simulation<span>.</span></h1>
     <p>Compute sound pressure and scattering from STL and STEP models in Python with the boundary element method.</p>
     <div class="cta"><button class="solid" data-start>Get started<i data-i="arrow"></i></button><a class="outline" href="#gallery"><i data-i="grid"></i>Explore gallery</a></div>
@@ -87,7 +87,7 @@
    <button aria-pressed="false" data-filter="Boundaries">Boundaries</button>
   </div>
  </div>
- <noscript>Enable JavaScript to rotate the models and inspect individual triangles. <a href="https://github.com/Kwon-Junhyeong/stl2bem/tree/v0.13.0#gallery">View the illustrated examples on GitHub</a>.</noscript>
+ <noscript>Enable JavaScript to rotate the models and inspect individual triangles. <a href="https://github.com/Kwon-Junhyeong/stl2bem/tree/v0.14.0#gallery">View the illustrated examples on GitHub</a>.</noscript>
  <div id="studies"></div>
  <p class="note">Rotate a model and select a triangle to inspect its complex pressure. Each study uses saved stl2bem results.</p>
 </section>
@@ -107,7 +107,7 @@
  </div>
 </section>
 <section id="design" class="block container paired">
- <div class="col"><p class="kicker">Design studies</p><h2>What changes when a plate moves?</h2><p>Compare the same receivers before and after a geometry change. Check the level difference on more than one mesh and see which results need another look.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/usage.md#checking-a-model-change-at-three-resolutions">Design study guide<i data-i="out"></i></a></div>
+ <div class="col"><p class="kicker">Design studies</p><h2>What changes when a plate moves?</h2><p>Compare the same receivers before and after a geometry change. Check the level difference on more than one mesh and see which results need another look.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/docs/usage.md#checking-a-model-change-at-three-resolutions">Design study guide<i data-i="out"></i></a></div>
  <div class="tech"><div class="smalltitle">Plate clearance <span>4 mm → 11 mm</span></div>
  <p>Keep the source grid and four receiver positions fixed. Inspect each level change against a 0.5 dB threshold.</p>
  <label class="freq">Frequency<select id="hz"></select></label>
@@ -116,12 +116,12 @@
 </section>
 <section id="validation" class="wash">
  <div class="block container paired">
-  <div class="col"><p class="kicker">Validation</p><h2>Measured against real objects</h2><p>See how the calculated response compares with recordings. The experiments use different calibrations and frequency ranges.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/validation.md#comparisons-with-measurements">Measurement details<i data-i="out"></i></a></div>
+  <div class="col"><p class="kicker">Validation</p><h2>Measured against real objects</h2><p>See how the calculated response compares with recordings. The experiments use different calibrations and frequency ranges.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/docs/validation.md#comparisons-with-measurements">Measurement details<i data-i="out"></i></a></div>
   <div class="tech"><div class="smalltitle">Median absolute difference</div><dl><div><dt>Rigid box<small>262 directions, 0.5–7 kHz</small></dt><dd>0.73 <small>dB</small></dd></div><div><dt>FABIAN head and torso<small>11,105 directions, 0.6–3.7 kHz</small></dt><dd>0.55 <small>dB</small></dd></div></dl><p class="fine">Level for the box and band level for FABIAN. Both comparisons use the numerical implementation of stl2bem 0.3.0.</p></div>
  </div>
 </section>
 <section id="performance" class="block container paired">
- <div class="col"><p class="kicker">Performance</p><h2>CPU and GPU solves</h2><p>One rigid box, eight microphones and 6,840 incoming directions. The direct solver reuses the same matrix factorization across directions.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/validation.md#direct-solver-on-a-rigid-box">Full benchmark<i data-i="out"></i></a></div>
+ <div class="col"><p class="kicker">Performance</p><h2>CPU and GPU solves</h2><p>One rigid box, eight microphones and 6,840 incoming directions. The direct solver reuses the same matrix factorization across directions.</p><a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/docs/validation.md#direct-solver-on-a-rigid-box">Full benchmark<i data-i="out"></i></a></div>
  <div class="tech"><table><caption>Mean time per frequency</caption><thead><tr><th>Elements</th><th>CPU</th><th>GPU</th></tr></thead><tbody><tr><td>1,200</td><td>0.39 s</td><td>0.014 s</td></tr><tr><td>4,800</td><td>2.7 s</td><td>0.11 s</td></tr><tr><td>10,800</td><td>24 s</td><td>0.74 s</td></tr></tbody></table>
  <p class="fine">stl2bem 0.3.0, single precision, averaged over 800 and 1,000 Hz. Includes assembly and output.</p></div>
 </section>
@@ -129,9 +129,9 @@
  <p class="kicker">Documentation</p><h2>Start exploring</h2>
  <div class="resources">
  <button data-start>Quick start<i data-i="arrow"></i></button>
- <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/usage.md">Python and CLI guide<i data-i="out"></i></a>
- <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/method.md">Numerical method<i data-i="out"></i></a>
- <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/validation.md#rigid-sphere-against-the-exact-solution">Sphere benchmark<i data-i="out"></i></a>
+ <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/docs/usage.md">Python and CLI guide<i data-i="out"></i></a>
+ <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/docs/method.md">Numerical method<i data-i="out"></i></a>
+ <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/docs/validation.md#rigid-sphere-against-the-exact-solution">Sphere benchmark<i data-i="out"></i></a>
  <a href="https://pypi.org/project/stl2bem/">PyPI package<i data-i="out"></i></a>
  <a href="https://doi.org/10.5281/zenodo.24376763">Cite stl2bem<i data-i="out"></i></a>
  </div>
@@ -144,10 +144,10 @@
   <h2>Simulate a sensor housing</h2>
   <p>Install stl2bem with Python 3.10 or later. The default package runs on the CPU.</p>
   <div class="pre"><code>python -m pip install stl2bem</code><button class="icon" data-copy="python -m pip install stl2bem" aria-label="Copy command"><i data-i="copy"></i></button></div>
-  <p>Open <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/examples/scenes/sensor.stl">sensor.stl on GitHub</a> and save the file in an empty folder. Run this Python example in that folder.</p>
+  <p>Open <a href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/examples/scenes/sensor.stl">sensor.stl on GitHub</a> and save the file in an empty folder. Run this Python example in that folder.</p>
   <div class="pre"><pre id="example"></pre><button class="icon" data-example aria-label="Copy code"><i data-i="copy"></i></button></div>
   <p>The output has shape <code>(2, 72, 1)</code>. At 240°, the pressure level at B is 5.45 dB lower than at A.</p>
-  <a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/usage.md#optional-packages">STEP and GPU installation<i data-i="out"></i></a>
+  <a class="textlink" href="https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/docs/usage.md#optional-packages">STEP and GPU installation<i data-i="out"></i></a>
  </div>
 </dialog>
 <dialog id="inspect" aria-labelledby="title">

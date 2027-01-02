@@ -3,21 +3,33 @@ from __future__ import annotations
 
 import argparse
 import warnings
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import numpy as np
 
 from .comparison import (_frequency_indices, _match, _open, _pressure, _warn_selected)
-from ._inputs import axis_value, distinct_sources
+from ._inputs import axis_value, distinct_sources, unmasked
 from ._metadata import file_label
 from .analysis import Table
 from .report import _azimuths, _csv_output
 
 
 def _bounds(p):
-    magnitudes = np.abs(p)
+    p = np.asarray(p)
+    magnitudes = np.hypot(p.real, p.imag)
     return magnitudes.min(axis=0), magnitudes.max(axis=0)
+
+
+def _level_change(after, before):
+    # Divide first so a tenfold gain gives exactly 20 dB even for 7 to 70.
+    with np.errstate(over="ignore", under="ignore"):
+        ratio = after / before
+    outside = ~np.isfinite(ratio) | (ratio < np.finfo(float).tiny)
+    result = 20 * np.log10(np.where(outside, 1., ratio))
+    if outside.any():
+        result[outside] = 20 * (np.log10(after[outside]) - np.log10(before[outside]))
+    return result
 
 
 def _levels(p, q, floor):
@@ -30,10 +42,10 @@ def _levels(p, q, floor):
         raise ValueError("pressure change exceeds the supported numeric range")
     db, phase, low, high = np.full((4, *a.shape), np.nan)
     x, y = p[0][valid], q[0][valid]
-    db[valid] = 20 * (np.log10(abs(y)) - np.log10(abs(x)))
+    db[valid] = _level_change(np.hypot(y.real, y.imag), np.hypot(x.real, x.imag))
     phase[valid] = (np.angle(y, deg=True) - np.angle(x, deg=True) + 180) % 360 - 180
-    low[valid] = 20 * (np.log10(c[valid]) - np.log10(b[valid]))
-    high[valid] = 20 * (np.log10(d[valid]) - np.log10(a[valid]))
+    low[valid] = _level_change(c[valid], b[valid])
+    high[valid] = _level_change(d[valid], a[valid])
     return delta, db, phase, low, high
 
 
@@ -80,6 +92,8 @@ def _settings(table):
     mode = table.attrs.get("receiver_mode")
     if isinstance(mode, bytes):
         mode = mode.decode()
+    if mode is not None and not isinstance(mode, str):
+        raise ValueError("receiver_mode must be a string")
     return mode, table.attrs.get("rigid_plane_z")
 
 
@@ -109,14 +123,64 @@ def _check_setups(tables):
         meshes.update(pair)
     if None in meshes:
         warnings.warn("Missing mesh identifiers. Check that each pair uses new meshes.",
-                      RuntimeWarning, stacklevel=3)
+                      RuntimeWarning, stacklevel=5)
 
 
 def _number(value, label):
+    value = unmasked(value, label)
     if (np.asarray(value).dtype.kind not in "iuf" or np.ndim(value)
-            or not np.isfinite(value) or value < 0):
+            or not np.isfinite(float(value)) or value < 0):
         raise ValueError(f"{label} must be a nonnegative finite number")
     return float(value)
+
+
+@contextmanager
+def _open_pressure(item):
+    """Reject missing datasets and text that could be converted to numbers."""
+    with ExitStack() as stack:
+        try:
+            t, done = stack.enter_context(_open(item))
+            kind = t.p.dtype.kind
+        except (KeyError, TypeError, IndexError, AttributeError) as exc:
+            raise ValueError("invalid pressure table or missing dataset") from exc
+        if kind not in "iufc":
+            raise ValueError("pressure samples must be numeric")
+        yield t, done
+
+
+@contextmanager
+def _matched(inputs, frequency, max_shift, *, receivers=None):
+    """Open compatible tables and read one common frequency at a time."""
+    if len(inputs) > 2:
+        _distinct(inputs)
+    with ExitStack() as stack:
+        opened = [stack.enter_context(_open_pressure(item)) for item in inputs]
+        tables = [t for t, _ in opened]
+        if len(tables) > 2:
+            _check_setups(tables)
+        base = tables[0]
+        settings = _settings(base)
+        shift = np.zeros(len(base.positions))
+        for i, t in enumerate(tables):
+            if i and _settings(t) != settings:
+                raise ValueError("receiver_mode or rigid_plane_z differs between the tables")
+            for other in tables[:i]:
+                shift = np.maximum(shift, _match(t, other, max_shift))
+        indices = _frequency_indices(tables, frequency, False, False)
+        for (t, done), cols in zip(opened, indices):
+            if not done[cols].all():
+                raise ValueError("incomplete pressure table at a selected frequency")
+            _warn_selected(t, done, cols)
+
+        def samples():
+            rows = np.arange(len(base.positions)) if receivers is None else np.asarray(receivers)
+            sources = np.arange(len(base.doa))
+            for cols in zip(*indices):
+                values = [_pressure(t, done, col, rows, sources)
+                          for (t, done), col in zip(opened, cols)]
+                yield base.freqs[cols[0]], values
+
+        yield tables, shift, samples()
 
 
 def design_changes(before, after, *, checks=(), threshold_db=None, floor=0.,
@@ -159,44 +223,23 @@ def design_changes(before, after, *, checks=(), threshold_db=None, floor=0.,
     inputs = [before, after]
     for first, second in checks:
         inputs.extend([first, second])
-    if len(inputs) > 2:
-        _distinct(inputs)
     if threshold_db is not None:
         threshold_db = _number(threshold_db, "threshold_db")
         if len(inputs) == 2:
             raise ValueError("a threshold requires at least one additional pair of tables")
     if frequency is not None:
         frequency = _number(frequency, "frequency")
-    with ExitStack() as stack:
-        opened = [stack.enter_context(_open(item)) for item in inputs]
-        tables = [t for t, _ in opened]
-        if len(tables) > 2:
-            _check_setups(tables)
+    with _matched(inputs, frequency, max_shift) as (tables, shift, samples):
         base = tables[0]
-        settings = _settings(base)
-        shift = np.zeros(len(base.positions))
-        for i, t in enumerate(tables):
-            if i and _settings(t) != settings:
-                raise ValueError("receiver_mode or rigid_plane_z differs between the tables")
-            for other in tables[:i]:
-                shift = np.maximum(shift, _match(t, other, max_shift))
-        indices = _frequency_indices(tables, frequency, False, False)
-        for (t, done), cols in zip(opened, indices):
-            if not done[cols].all():
-                raise ValueError("incomplete pressure table at a selected frequency")
-            _warn_selected(t, done, cols)
-        receivers, sources = np.arange(len(base.positions)), np.arange(len(base.doa))
         az, el = base.az_el
         az = _azimuths(az)
         radii = None if base.sources is None else np.linalg.norm(base.sources, axis=1)
-        for cols in zip(*indices):
-            values = [_pressure(t, done, col, receivers, sources)
-                      for (t, done), col in zip(opened, cols)]
+        for hz, values in samples:
             delta, db, phase, low, high = _levels(values[::2], values[1::2], floor)
             for i, j in np.ndindex(delta.shape):
                 p, q = values[0][i, j], values[1][i, j]
                 x, y, z = base.positions[i]
-                yield dict(microphone=i + 1, source=j + 1, frequency_hz=base.freqs[cols[0]],
+                yield dict(microphone=i + 1, source=j + 1, frequency_hz=hz,
                            azimuth_deg=az[j], elevation_deg=el[j],
                            distance_m=None if radii is None else radii[j],
                            x_m=x, y_m=y, z_m=z, max_shift_m=shift[i],
