@@ -64,6 +64,17 @@ def _selection(hz, limit, chosen):
     return np.rint(np.linspace(0, len(hz) - 1, min(int(limit), len(hz)))).astype(int)
 
 
+def _body(mesh, receivers, pair, side):
+    try:
+        return _prepare(mesh, receivers, warn=False)
+    except ReceiverError as exc:
+        design = ("before", "after")[side]
+        point = receivers[exc.index]
+        raise ValueError(f"Pair {pair} ({design}), microphone {exc.index+1} "
+                         f"at {point} m {exc.reason}. Choose a point in air "
+                         "outside both designs.") from None
+
+
 def _models(levels, receivers):
     levels = tuple(tuple(pair) for pair in levels)
     if len(levels) != 3 or any(len(pair) != 2 for pair in levels):
@@ -73,14 +84,7 @@ def _models(levels, receivers):
     for pair in levels:
         bodies = []
         for i, mesh in enumerate(pair):
-            try:
-                body = _prepare(mesh, receivers, warn=False)
-            except ReceiverError as exc:
-                design = ("before", "after")[i]
-                point = receivers[exc.index]
-                raise ValueError(f"Pair {len(models)+1} ({design}), microphone {exc.index+1} "
-                                 f"at {point} m {exc.reason}. Choose a point in air "
-                                 "outside both designs.") from None
+            body = _body(mesh, receivers, len(models) + 1, i)
             bodies.append(body)
             if models and len(body.tris) <= len(models[-1][i].tris):
                 raise ValueError("increase the panel count for each design at every level")
@@ -102,12 +106,20 @@ def _overlap(pair):
     return any(t in first for t in triangles(pair[1]))
 
 
-def _separate(pair, hz, grid, paths, receivers, c, budget, highest):
+def _interior_points(pair, receivers, c, highest):
     # Keep the interior-point rule tied to the full band even for a single check.
-    for mesh, path in zip(pair, paths):
+    interior = []
+    for mesh in pair:
         warn_resolution(receivers, mesh.verts, mesh.tris, receiver=True)
-        points = chief_points(mesh, n=20, seed=0, rule="depth", use_gpu=False,
-                              verbose=False, k_max=2 * np.pi * float(highest) / c)
+        interior.append(chief_points(mesh, n=20, seed=0, rule="depth", use_gpu=False,
+                                     verbose=False, k_max=2 * np.pi * float(highest) / c))
+    return interior
+
+
+def _separate(pair, hz, grid, paths, receivers, c, budget, highest, *, interior=None):
+    if interior is None:
+        interior = _interior_points(pair, receivers, c, highest)
+    for mesh, path, points in zip(pair, paths, interior, strict=True):
         solve_table(mesh.verts, mesh.tris, mesh.centroids, mesh.normals, mesh.areas,
                     hz, grid, path, receivers=receivers, c=c,
                     chief_points=points if len(points) else None,

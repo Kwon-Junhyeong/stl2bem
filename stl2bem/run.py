@@ -80,6 +80,7 @@ def build_parser():
                "Compare responses with stl2bem compare table.h5 reference.h5. "
                "Measure signed differences with stl2bem changes before.h5 after.h5. "
                "Compare two microphones with stl2bem ratio table.h5 --mic 2 --reference 1. "
+               "Check an increase limit with stl2bem limits --help. "
                "Use stl2bem study --help to compare two models on three mesh pairs. "
                "Use stl2bem evaluate --help to add directions from saved adjoint rows.")
     g = p.add_argument_group("body")
@@ -356,6 +357,9 @@ def main(argv=None):
         if args and args[0] == "ratio":
             from .ratios import main as ratio
             return ratio(args[1:])
+        if args and args[0] == "limits":
+            from .limits import main as limits
+            return limits(args[1:])
         if args and args[0] == "compare":
             from .comparison import main as compare
             return compare(args[1:])

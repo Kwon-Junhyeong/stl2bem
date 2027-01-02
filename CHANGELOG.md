@@ -7,6 +7,12 @@
 - `pressure_ratios` and `stl2bem ratio` give the complex pressure ratio
   between two microphones and its change in level and phase across
   designs. The command can export samples to CSV.
+- `check_limits` and `stl2bem limits` test a one-sided limit on increases
+  in microphone level or in the level of a pressure ratio. Inspect the
+  evidence across two or more pairs of complete pressure tables.
+- `refine_limits` and `stl2bem limits --refine` add a finer pair of rigid
+  meshes. Check selected frequencies, resume from saved batches and
+  see which earlier violations still hold on the sampled grid.
 
 ### Fixed
 
