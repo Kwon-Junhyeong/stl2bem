@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- `design_changes` and `stl2bem changes` reject text in the pressure
+  dataset, including strings that look like numbers.
 - `design_changes` uses a consistent pressure magnitude at the weak-signal
   floor and divides magnitudes before taking logarithms to reduce
   rounding errors at a threshold.
