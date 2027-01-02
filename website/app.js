@@ -150,7 +150,7 @@ function inspect(key,id=-1,fromHero=false){
   $('#about').textContent=desc;
   $('#caseLabel').textContent=label;
   $('#cases').replaceChildren(...models[key].runs.map((r,j)=>new Option(r.label,j)));
-  $('#details').href='https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.13.0/docs/'+key+'.md';
+  $('#details').href='https://github.com/Kwon-Junhyeong/stl2bem/blob/v0.14.0/docs/'+key+'.md';
   detail=surface($('#model'),key,fromHero?hero.i:i);
   if(fromHero){detail.az=hero.az;detail.el=hero.el}
   $('#cases').value=detail.i;
