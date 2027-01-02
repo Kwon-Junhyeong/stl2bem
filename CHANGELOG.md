@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `pressure_ratios` and `stl2bem ratio` give the complex pressure ratio
+  between two microphones and its change in level and phase across
+  designs. The command can export samples to CSV.
+
 ### Fixed
 
 - `design_changes` and `stl2bem changes` reject text in the pressure
