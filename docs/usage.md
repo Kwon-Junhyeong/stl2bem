@@ -12,6 +12,50 @@ print(table.spectrum(0).shape)
 
 The stored array has shape `(2, 72, 1)`. The spectrum for a source on +x has shape `(2, 1)`. Each complex value is total pressure relative to the incident pressure at the phase origin.
 
+## Pressure ratios between microphones
+
+How does the pressure at B compare with A for the same wave? With stl2bem
+0.14.0 or later, use `ratio` on the quick start file. Microphone and
+source numbers start at one in both `ratio` and `pressure_ratios`.
+
+```bash
+stl2bem ratio sensor.h5 --mic 2 --reference 1 --csv ratios.csv
+```
+
+```python
+import stl2bem as bem
+
+rows = bem.pressure_ratios("sensor.h5", microphone=2, reference=1)
+for row in rows:
+    if row["source"] == 49:
+        print(row["before_db"], row["phase_deg"])
+```
+
+At source 49 (240°), the level of B/A is about −5.45 dB. The CSV gives
+the two complex pressures, their complex ratio, its level and its phase
+in degrees from −180 up to 180. Read `before_*` for a single table.
+The coordinates in metres refer to the first table in the phase frame.
+`original_microphone` and `original_reference` identify the input rows
+when you pass a selection from a larger Python table and the mapping is known.
+
+Pass a second table to measure the change in B/A between designs. Then
+`change_db` and `phase_deg` describe the new ratio divided by the old one.
+Keep both microphone positions fixed. The maximum allowed displacement
+defaults to 0.000001 m. Use `--max-shift` or `max_shift` in metres to
+change it. Use `--frequency` or `frequency` to select one stored frequency
+in Hz. Otherwise both tables must cover the same ordered frequencies.
+
+`--floor` applies to each original pressure magnitude. If either pressure
+is at or below the floor, the row is `weak`. Check `status` before using
+the ratio. A weak value on a check mesh also suppresses the comparison,
+even if both first-pair ratios are available. The raw pressures of the
+first pair remain in the CSV. A finite level and phase can describe a ratio
+too large or too small to store in complex double precision. In that case
+the two ratio components are empty.
+
+For a worked example with two designs and multiple meshes, see
+[checking an increase limit](#checking-an-increase-limit).
+
 ## Four microphones on a housing
 
 The remaining housing examples use a separate model. [Download the housing STL](../examples/array/housing.stl) and save [the four microphone positions](../examples/array/mics.csv) in the same folder. In that folder, run
@@ -1570,6 +1614,163 @@ can give +0.26 dB. Even the sign can change. Add the third pair with another
 `--check` to include it in the range. This sample range
 gives no bound on discretization error or on changes between frequencies.
 The threshold applies only to level. Check phase separately.
+
+### Checking an increase limit
+
+Can a pressure ratio increase when the pressure drops at both microphones?
+Save [screen.py](../examples/devices/screen.py) in an empty folder and run
+it with stl2bem 0.14.0 or later.
+
+```bash
+python screen.py
+```
+
+The two microphones sit 36 mm on either side of the centre of a rigid
+screen. Its width increases from 130 to 150 mm. At 4000 Hz and 55° azimuth
+the first mesh pair gives the following changes.
+
+| Quantity | Level change |
+|---|---:|
+| Microphone 1 | −4.06 dB |
+| Microphone 2 | −2.43 dB |
+| Microphone 2 relative to 1 | +1.64 dB |
+
+The reference pressure falls more than the numerator. The ratio increases.
+The table rounds each value separately. To inspect every direction at
+this frequency, run the following from the same folder.
+
+```bash
+stl2bem ratio screen/study/before-1.h5 screen/study/after-1.h5 --mic 2 --reference 1 --frequency 4000 --floor 0.01 --csv screen/ratios.csv
+```
+
+The design question is whether the level of this ratio increases by more
+than 0.25 dB **anywhere on the sampled grid**. First check the two complete
+pairs. Both cover eight frequencies and 72 directions.
+
+```bash
+stl2bem limits screen/study/before-1.h5 screen/study/after-1.h5 --check screen/study/before-2.h5 screen/study/after-2.h5 --mic 2 --reference 1 --limit-db 0.25 --floor 0.01
+```
+
+```python
+import stl2bem as bem
+
+result = bem.check_limits(
+    "screen/study/before-1.h5", "screen/study/after-1.h5",
+    checks=[("screen/study/before-2.h5", "screen/study/after-2.h5")],
+    microphone=2, reference=1, limit_db=.25, floor=.01,
+)
+print(result["status"])
+print(result["microphones"][0]["witness"])
+```
+
+Omit `reference` to test changes in individual microphone levels.
+Omit `microphone` to test every microphone except the reference.
+Unlike the two-sided `--threshold-db` in `changes` and `ratio`, this
+limit allows a decrease of any size. Use `ratio` with repeated `--check`
+pairs and `--threshold-db` for a two-sided test of each ratio change.
+Use `limits` for a one-sided summary. The latter requires at least two
+complete mesh pairs and defaults to zero allowed displacement.
+
+At each sample the [decision rule](method.md#limits-on-level-increases)
+extends each end of the observed range by one range width. The endpoints
+can be far outside the observed changes. The test applies to the samples
+and mesh levels you supply. It cannot establish convergence or rule out
+a larger change between frequencies or directions.
+
+| Status | What is known |
+|---|---|
+| `violation` | At least one expanded lower endpoint exceeds the limit. |
+| `within` | Every sample is usable and every expanded upper endpoint is at or below the limit. |
+| `unresolved` | No violation can be established and weak pressures or variation across meshes prevent a within result. |
+| `pending` | Further solves can still change the answer to the requested question. |
+
+### Rechecking a result on another mesh pair
+
+The second part of `screen.py` calls `refine_limits`. It adds a third
+pair and checks 1000 Hz first. At 30° azimuth the expanded lower endpoint
+falls from about +0.255 to +0.224 dB. The earlier evidence for exceeding
+0.25 dB disappears. In this example all 12 earlier violations at 1000 Hz
+are withdrawn. Other frequencies can still establish a violation.
+
+The script resumes at 4000 Hz and finds one. Open `screen/result.json`
+to see which frequencies were checked, which were skipped, and examples
+of the withdrawn decisions. The calculation stops with six frequencies
+untested on the third pair. It answers the increase question without
+finding the worst direction over the full grid.
+
+To start from STL or STEP files, use two **complete** pairs from the
+[plate study](#checking-a-model-change-at-three-resolutions). Run these
+commands after `python plate.py`. Each command uses the original design
+and the changed design in that order.
+
+```bash
+stl2bem limits plate/study/before-1.h5 plate/study/after-1.h5 --check plate/study/before-2.h5 plate/study/after-2.h5 --limit-db 0.5 --floor 0.01 --refine plate/before.stl plate/after.stl --units mm --edge 12 --out plate/checks --max-checks 1
+stl2bem limits plate/study/before-1.h5 plate/study/after-1.h5 --check plate/study/before-2.h5 plate/study/after-2.h5 --limit-db 0.5 --floor 0.01 --refine plate/before.stl plate/after.stl --units mm --edge 12 --out plate/checks --resume --goal all --json
+```
+
+Here the STL models are the coarse exports. The additional meshes come
+from splitting their triangles. The partial third pair in `plate/study`
+is a separate experiment and does not enter this check.
+
+Use the same two physical designs at every level. Each added mesh must
+have more triangles than any prior mesh of that design. Use a common
+unshifted frame and fixed exterior points. `--edge` gives an STL maximum or
+a STEP target in model units. Use `--max-triangles` to cap the mesh size.
+The supported setup is the rigid, double precision, near-integration
+plane-wave study with a single quadrature point, adjoint solves and
+increasing positive frequencies. The new direct solves run on the CPU.
+The interior-point rule uses the highest frequency of the **original**
+grid, even when checking a single sample. Inspect `use_chief` by pair.
+When no interior points were found, check for sensitivity to internal
+resonances. The workspace setting excludes dense matrices.
+
+| CLI | Python | What to compute |
+|---|---|---|
+| `--goal any` | `goal="any"` | One overall answer. Some microphones can still be pending. |
+| `--goal each` | `goal="each"` | An answer for each selected microphone. This is the default. |
+| `--goal all` | `goal="all"` | Every frequency, in increasing order. |
+| `--max-checks 1` | `max_checks=1` | At most one new frequency pair on this call. Zero creates the job and reports the next check. |
+| `--batch-size 3` | `batch_size=3` | Save up to three frequencies together before continuing. Applies to `all` and explicit frequencies. |
+| `--check-frequencies 1000 4000` | `check_frequencies=[1000, 4000]` | Only these frequencies, even if the goal is already met. Use instead of a count. |
+| `--order coverage` | `order="coverage"` | Try frequencies that can affect more selected microphones first. The default `high` tries higher frequencies first. |
+| `--resume` | `resume=True` | Verify and read completed pairs in the same directory. |
+
+Choose `any` if a single violation would rule out the design. Choose
+`each` to find out which microphones have evidence of a violation.
+Both modes can skip frequencies. Neither can establish a within result
+without testing every sample. For a full comparison, `all` can save time
+by preparing both models once for a group of frequencies. Checking one
+frequency at a time has extra setup and file costs.
+
+Keep the output directory private and use one writer. A batch contains
+one table per design. A stopped run retains complete batches. An interrupted
+batch must be computed again. With `--goal all --max-checks 7 --batch-size 3`,
+seven remaining frequencies are saved in groups of three, three and one.
+Without a batch size, `all` and `--check-frequencies` save the request
+as one batch. Adaptive checks save each frequency separately.
+The earlier full tables, meshes and sample axes must
+stay fixed. You may change the limit, floor, goal or reference on resume.
+The program reuses the interior points from the first completed batch.
+It checks them against the original inputs and every later batch, then
+recomputes the decision from stored pressures.
+
+For another mesh level, each earlier pair must cover the whole frequency
+grid in two files, one per design. Separate batches from one refinement
+are parts of a single mesh level. Passing them as separate `checks`
+would count the same meshes repeatedly. If you plan to use this pair
+in a later study, solve the full grid in one batch with `--goal all`.
+
+In Python, or with `--json` on the CLI, `finished` refers to the requested
+goal. `complete` means all frequencies have been checked on all pairs.
+A finished result can be unresolved. `checked_counts` covers only checked
+samples. `possible_violations` counts earlier witnesses at untested
+frequencies. `withdrawn` counts earlier witnesses that no longer qualify.
+`history` lists counts in the order of `microphones` and one withdrawal
+example per affected microphone and frequency. `largest_increase` gives
+the highest signed change across all combinations before expansion, only
+with full coverage and no weak sample at that microphone. A successful
+command exits with zero even for a violation. Use `status` to branch on
+the result.
 
 ### Sharing the unchanged surface
 

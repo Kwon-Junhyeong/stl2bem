@@ -1174,6 +1174,102 @@ A zero in either table excludes that pair from both statistics, increments `null
 and prevents the group from passing the requested limits. Near a null these
 statistics can be large even for a small absolute change in pressure.
 
+### Limits on level increases
+
+Fix a microphone, incident field and frequency. On mesh level $i$, let
+$z_i$ be the complex pressure or the ratio $p_{m,i}/p_{r,i}$ between
+a microphone $m$ and a reference $r$. Form this ratio using pressures
+from the **same** table. For two designs A and B the signed change in dB
+and the phase change are
+
+$$
+\Delta_{ij}=20\log_{10}\left|\frac{z_{B,j}}{z_{A,i}}\right|,\qquad
+\phi_{ij}=\arg(z_{B,j}\overline{z_{A,i}}).
+$$
+
+`pressure_ratios` gives the phase in degrees in $[-180,180)$ for the
+first pair. For level tests, combine every A mesh with every B mesh.
+Let $l=\min_{ij}\Delta_{ij}$, $h=\max_{ij}\Delta_{ij}$ and $w=h-l$.
+The endpoints used for a decision are $L=l-w$ and $U=h+w$. The extra
+width measures sensitivity to the available meshes. Even two fine
+meshes can share an error larger than this margin. A small denominator,
+an under-resolved edge or an irregular frequency can make the interval
+very wide.
+
+For microphone ratios, express the levels relative to the first A
+table before taking their extrema. This avoids subtracting two large
+logarithms for the initial change. Near unity the calculation uses the
+original binary pressure components to evaluate the fractional change
+in squared magnitude before taking the logarithm. Comparisons use the
+computed endpoints at double precision. A difference in the last digit
+can change a decision at a threshold.
+
+For the [one-sided test](usage.md#checking-an-increase-limit) at a
+nonnegative limit $T$, one sample with $L>T$ establishes a violation.
+A within result requires $U\le T$ at every sample. If any participating
+pressure magnitude is at or below the floor, that sample supports
+neither conclusion. For this test one can treat its endpoints as
+$-\infty$ and $+\infty$. In particular, a weak reference invalidates
+every ratio to that reference at this sample.
+
+**Why can a recheck skip frequencies?** Retain every earlier level,
+including every cross-mesh pairing. At a fixed sample $l$ can only
+decrease or stay constant, and $h$ can only increase or stay constant.
+Consequently $L$ cannot increase and $U$ cannot decrease. Weak samples
+remain weak. This gives three cases for a fixed set of microphones.
+
+- If an earlier violation exists, only earlier violations can still
+  exceed the limit under this rule. One surviving witness suffices.
+  If all are withdrawn, the answer is unresolved. An old violation
+  cannot turn into a within result by adding levels.
+- If every sample was within, a new level can make a sample uncertain
+  or weak. The answer then becomes unresolved. Otherwise all samples
+  must be checked again to retain the within result.
+- If the answer was unresolved, no new violation or within result is
+  possible under this rule.
+
+For `goal="each"` apply the argument to each selected microphone. For
+`goal="any"` apply it once to their union. One frequency solve covers
+all the directions and microphones. `order="coverage"` counts how many
+pending microphone decisions each frequency could affect. Neither this
+order nor the high-frequency order guarantees the fewest solves.
+
+The argument is about stored samples. It makes no assumption about
+smoothness between frequencies. It no longer applies if you discard
+coarser levels, change the grid or compare different observables.
+When the limit, floor or microphone selection changes, `refine_limits`
+starts the decision again from all earlier pressures.
+
+### A peak between two frequencies
+
+Even exact pressures at two frequencies can miss a violation between
+them. Increase the radius of a rigid sphere from 100 to 100.5 mm.
+Place two microphones 125 mm from the centre, at azimuths 0° and 30°.
+A plane wave arrives from the positive x axis. How much does the level
+of the second microphone relative to the first increase?
+
+```python
+import numpy as np
+from stl2bem.analytic import rigid_sphere
+
+angles = np.deg2rad([0, 30])
+points = .125 * np.column_stack((np.cos(angles), np.sin(angles), np.zeros(2)))
+
+def ratio(hz, radius):
+    k = 2 * np.pi * hz / 343
+    p = rigid_sphere(k, radius, points, [[1., 0., 0.]])
+    return p[1, 0] / p[0, 0]
+
+for hz in (3430, 3981, 4400):
+    change = 20 * np.log10(abs(ratio(hz, .1005) / ratio(hz, .1000)))
+    print(hz, round(change, 3))
+```
+
+The increase is 0.004 dB at 3430 Hz and 0.182 dB at 4400 Hz.
+At 3981 Hz it reaches 0.972 dB, above a 0.5 dB limit. This calculation
+uses the rigid sphere series without a surface mesh.
+A finer mesh alone cannot recover a missing frequency.
+
 ### Refinement by frequency
 
 For a fixed microphone and elevation, write $a,b,c$ for the pressure vectors
